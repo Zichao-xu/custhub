@@ -89,6 +89,7 @@ ok "inventory 文字能力栏带 NAT 类型" 'X r1 $M inventory "$T/r1" | grep -
 ok "对称型测出端口分配规律: 随机(MASQUERADE --random)" 'nat_of x | grep -q "端口分配: 随机" && X x $M netcheck "$T/x" --json | grep -q "\"alloc\":\"rand:"'
 ok "全锥那次的依据: 陌生地址发进来了" 'grep -q "NAT 类型: 全锥.*从没联系过的地址发进来了" "$T/x.log"'
 
+ok "可达节点用固定检测端口(监听 + 2)、判为没有 NAT" 'wait_for 30 sh -c "ip netns exec natt-r1 $M netcheck $T/r1 --json | grep -q \"\\\"map\\\":\\\"198.51.100.2:$((P+2))\\\"\""'
 echo "== 5 没有 NAT(p 直接在公网)"
 CUSTHUB_NATF_PORT=$((P+200)) X p $M run "$T/p" >>"$T/p.log" 2>&1 &
 wait_for 40 judged p

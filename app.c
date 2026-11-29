@@ -423,6 +423,7 @@ void ls_text(buf_t *o)
     add(o, "端口: %s\n", G.port_state[0] ? G.port_state : "检测中");
     if (G.port6_state[0]) add(o, "IPv6: %s\n", G.port6_state);
     add(o, "能力: %s\n", G.r4 && G.r6 ? "双栈" : G.r4 ? "公网" : G.r6 ? "IPv6" : G.punch[0] || G.upunch[0] ? "P2P" : "跳转");   /* 本机自己的能力(界面用, 和别人从记录里算的一致) */
+    if (G.nat) add(o, "NAT: %s\n", nat_code(G.nat));
     if (!G.r4 && G.punch_port) add(o, "打洞: %s\n", G.punch[0] ? G.punch : "没有可用的打洞端点(还在查, 或对称型 NAT)");
     if (G.ufd >= 0 && G.uin_state[0]) add(o, "UDP 入站: %s\n", G.uin_state);
     if (G.ufd >= 0 && !G.uin_ok) add(o, "UDP 打洞: %s\n", G.upunch[0] ? G.upunch : "没有可用的打洞端点(还在查, 可达节点 UDP 不通, 或对称型 NAT)");

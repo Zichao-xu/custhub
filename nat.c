@@ -16,6 +16,7 @@ static char ra[2][64], rm[2][64], hh[2][64], hn[2][32], who_full[32];
 static uint8_t nfull[8], nalt[8];
 static int64_t deadline, next_w, next_round = 5000;
 static int sent_w;
+static char seen[16][48]; static int nseen;   /* 检测端口问过映射的可达节点 IP(端口固定, 跨轮次都算联系过; 网络变了清掉) */
 /* 端口分配规律(对称型才测): 一口气开 NS 个临时端口、按顺序各给 R1 发 'W', 看 NAT 依次分的公网端口 */
 #define NS 5
 static int sfd[NS], slp[NS], smp[NS], s_re; static char symwhy[200];
@@ -79,7 +80,7 @@ void nat_alloc_judge(const int *lp, const int *mp, int n, char *code, size_t cca
     else { snprintf(code, ccap, "rand:%d-%d", lo, hi); snprintf(out, ocap, "端口分配: 随机(%d 个样本落在 %d~%d)", m, lo, hi); }
 }
 
-void nat_reset(void) { close_fd(); next_round = now_ms() + 5000; }
+void nat_reset(void) { close_fd(); nseen = 0; next_round = now_ms() + 5000; }
 
 static void finish(int t, const char *why, int64_t again)
 {
@@ -121,11 +122,14 @@ static void ask_filter(int64_t now)
     char m[160], hx[17];
     /* 陌生地址: 直连着的成员, 它的公网 IP 和问过的可达节点、本机都不同(局域网 / CGNAT 地址连着的看不出公网 IP, 不请) */
     int nh = 0;
-    for (int i = 0, pass = 0; pass < 2 && nh < 2; i = i + 1 < MAXC ? i + 1 : (pass++, 0)) {   /* 可达节点优先(UDP 一定开着) */
+    /* 不是可达节点的优先: 检测端口只问可达节点映射, 从没联系过它们(跨轮次、重启后都成立); 可达节点只用没问过的 */
+    for (int i = 0, pass = 0; pass < 2 && nh < 2; i = i + 1 < MAXC ? i + 1 : (pass++, 0)) {
         conn_t *c = &G.c[i]; char ch[64]; int cp;
-        if (!pass != !!ed_relay(c->peer) && c->state == C_UP) continue;
+        if (c->state == C_UP && (pass == 0) == !!ed_relay(c->peer)) continue;
         if (c->state != C_UP || c->closing || c->guest || !c->pm || !has_feat(c->peer, "uprobe") || hostport(c->addr, ch, sizeof ch, &cp) || addr_fam(c->addr) != 4 || ip_priv(ch)) continue;
         if (!strcmp(ch, mh) || !strcmp(ch, rh[0]) || !strcmp(ch, rh[1])) continue;
+        int was = 0; for (int k = 0; k < nseen; k++) if (!strcmp(seen[k], ch)) was = 1;
+        if (was) continue;
         int dup = 0; for (int k = 0; k < nh; k++) if (!strcmp(hh[k], ch)) dup = 1;
         if (dup) continue;
         snprintf(hn[nh], sizeof hn[0], "%s", c->pm->name); snprintf(hh[nh++], sizeof hh[0], "%s", ch);
@@ -246,8 +250,18 @@ void nat_tick(void)
     if (now < next_round) return;
     if (pick_relays() < 1) { next_round = now + 30000; return; }
     const char *e = getenv("CUSTHUB_NATF_PORT");
-    if (e) { port = atoi(e); fd = p_udp_bind(port); } else fd = bind_rand(&port);
+    char lh[64]; int lp = 0, fixed = 0;
+    if (e) { port = atoi(e); fd = p_udp_bind(port); }
+    else if (G.lfd >= 0 && !G.relay_off && !hostport(G.lspec, lh, sizeof lh, &lp) && lp > 0 && lp < 65534) {
+        /* 开着监听的: 固定用 监听端口 + 2, 本机防火墙放行它(和监听端口一样); 随机端口会被本机防火墙挡, 把全锥测成端口受限 */
+        static int opened; port = lp + 2;
+        if (opened != port) { p_open_udp(port); opened = port; }
+        fd = p_udp_bind(port); fixed = fd >= 0;
+        if (fd < 0) fd = bind_rand(&port);
+    } else fd = bind_rand(&port);
     if (fd < 0) { next_round = now + 60000; return; }
+    if (!fixed) nseen = 0;                               /* 随机端口: 每轮都是新的, 不用记 */
+    for (int k = 0; k < nr; k++) { char h[64]; int p; if (hostport(ra[k], h, sizeof h, &p)) continue; int d = 0; for (int j = 0; j < nseen; j++) if (!strcmp(seen[j], h)) d = 1; if (!d && nseen < 16) snprintf(seen[nseen++], sizeof seen[0], "%s", h); }
     memset(rm, 0, sizeof rm); memset(hh, 0, sizeof hh);
     got_full = got_alt = asked_full = asked_alt = 0; who_full[0] = 0;
     rnd(nfull, 8); rnd(nalt, 8);

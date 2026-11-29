@@ -201,6 +201,25 @@ void p_open_firewall(int port)
 #endif
 }
 
+void p_open_udp(int port)
+{
+#ifdef __linux__
+    char cmd[1200];
+    snprintf(cmd, sizeof cmd, "command -v iptables >/dev/null 2>&1 && { iptables -C INPUT -p udp --dport %d -j ACCEPT 2>/dev/null"
+             " || iptables -I INPUT 1 -p udp --dport %d -j ACCEPT; } >/dev/null 2>&1", port, port);
+    if (system(cmd)) { /* 没有 iptables 或没权限: 不影响 */ }
+    snprintf(cmd, sizeof cmd, "[ -x /sbin/fw4 ] && command -v uci >/dev/null 2>&1 && command -v nft >/dev/null 2>&1 && {"
+             " { [ \"$(uci -q get firewall.custhub_nat.dest_port)\" = %d ] && [ \"$(uci -q get firewall.custhub_nat.proto)\" = udp ]; } || { uci -q delete firewall.custhub_nat; uci set firewall.custhub_nat=rule;"
+             " uci set firewall.custhub_nat.name=custhub-nat; uci set firewall.custhub_nat.src=wan; uci set firewall.custhub_nat.proto=udp;"
+             " uci set firewall.custhub_nat.dest_port=%d; uci set firewall.custhub_nat.target=ACCEPT; uci commit firewall; };"
+             " nft list chain inet fw4 input_wan | grep -q 'udp dport %d .*accept' || nft insert rule inet fw4 input_wan udp dport %d counter accept comment custhub-nat; } >/dev/null 2>&1",
+             port, port, port, port);
+    if (system(cmd)) { /* 不是 fw4 的 OpenWrt: 不影响 */ }
+#else
+    (void)port;
+#endif
+}
+
 int64_t now_ms(void)
 {
     struct timespec ts;

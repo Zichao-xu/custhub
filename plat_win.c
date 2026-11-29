@@ -166,6 +166,8 @@ void p_open_firewall(int port)
     p_run(add, o, sizeof o, 20);
 }
 
+void p_open_udp(int port) { (void)port; }   /* 上面按程序放行了所有端口 */
+
 int64_t now_ms(void) { return (int64_t)GetTickCount64(); }
 
 int64_t wall_ms(void)
