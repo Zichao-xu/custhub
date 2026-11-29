@@ -8,7 +8,7 @@
  *   to    all | <节点公钥 base64> ...
  *   svc   sh file info port:* port:22,3389        (任意组合, 空格分开)
  *   from  2026-11-19T18:00:00Z           (UTC)
- *   until 2026-11-19T20:00:00Z           (until - from 不超过 1 天)
+ *   until 2026-11-19T20:00:00Z | never   (时长不限; never = 永久)
  *   --end--
  *   -----BEGIN SSH SIGNATURE----- …(主钥匙) */
 #include "mesh.h"
@@ -67,7 +67,7 @@ int pass_parse(const char *text, size_t len, const uint8_t master[32], pass_t *p
         }
         else if (!strcmp(k, "svc")) { if (strlen(v) >= sizeof p->svc) return why_(why, wcap, "通行证 svc 太长"); snprintf(p->svc, sizeof p->svc, "%s", v); }
         else if (!strcmp(k, "from")) p->from = utc_parse(v);
-        else if (!strcmp(k, "until")) p->until = utc_parse(v);
+        else if (!strcmp(k, "until")) p->until = !strcmp(v, "never") ? PASSNEVER : utc_parse(v);
         else if (!strcmp(k, "via")) return why_(why, wcap, "还不支持委派");
         else return why_(why, wcap, "通行证里有不认识的行");
     }
@@ -75,7 +75,6 @@ int pass_parse(const char *text, size_t len, const uint8_t master[32], pass_t *p
     if (!p->to_all && !p->nto) return why_(why, wcap, "通行证没有 to");
     if (!p->svc[0]) return why_(why, wcap, "通行证没有 svc");
     if (p->from < 0 || p->until < 0 || p->until <= p->from) return why_(why, wcap, "通行证有效期不对");
-    if (p->until - p->from > PASSLIFE) return why_(why, wcap, "通行证有效期超过 1 天");
     return 0;
 }
 
@@ -101,7 +100,7 @@ int pass_allows(const pass_t *p, const uint8_t who[32], const uint8_t node[32], 
 {
     if (memcmp(p->key, who, 32)) return why_(why, wcap, "通行证不是发给这台机器的");
     if (now_s + PASSSKEW < p->from) return why_(why, wcap, "通行证还没生效");
-    if (now_s - PASSSKEW >= p->until) return why_(why, wcap, "通行证已过期");
+    if (p->until != PASSNEVER && now_s - PASSSKEW >= p->until) return why_(why, wcap, "通行证已过期");
     if (node && !p->to_all) {
         int in = 0;
         for (int i = 0; i < p->nto && !in; i++) in = !memcmp(p->to[i], node, 32);

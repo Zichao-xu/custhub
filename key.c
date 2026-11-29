@@ -3,7 +3,7 @@
  *     --to    能进哪些机器(名单里的名字, 或节点公钥)
  *     --svc   能用哪些服务: sh(终端、跑命令、测速, 也含 file 和 info)  file(传文件)  info(只读看网络状况和日志)  port:*  port:22,3389(空格分开)
  *     --for   发给谁; 不写 = 本机节点自己, 直接写进 <目录>/pass。名单外的机器(访客)只能写公钥
- *     --hours 有效期小时数, 默认 2, 最长 24; 从现在起算(生效时间往前放 1 分钟, 免得对方时钟略快)
+ *     --hours 有效期小时数, 默认 2, 不设上限; 0 = 永久; 从现在起算(生效时间往前放 1 分钟, 免得对方时钟略快)
  *     --out   写到文件(否则 --for 别人时打印到标准输出)
  *   签完先用通行证模块自己验一遍, 验不过不输出 */
 #include "mesh.h"
@@ -22,6 +22,7 @@ static int key_of(const char *s, uint8_t out[32], int member_only)
 
 static void utc_fmt(int64_t t, char out[24])
 {
+    if (t == PASSNEVER) { snprintf(out, 24, "never"); return; }
     time_t tt = (time_t)t;
     struct tm *g = gmtime(&tt);
     if (!g) { snprintf(out, 24, "?"); return; }
@@ -45,7 +46,7 @@ size_t pass_sign(const uint8_t who[32], const char *tos, const char *svc, double
     static char body[PASSMAX]; static pass_t P;
     char whob[48], fs[24], us[24];
     b64_encode(who, 32, whob);
-    int64_t now = wall_ms() / 1000, from = now - 60, u = now + (int64_t)(hours * 3600);
+    int64_t now = wall_ms() / 1000, from = now - 60, u = hours > 0 ? now + (int64_t)(hours * 3600) : PASSNEVER;
     utc_fmt(from, fs); utc_fmt(u, us);
     int bl = snprintf(body, sizeof body, "custhub-pass v1\nkey %s\nto %s\nsvc %s\nfrom %s\nuntil %s\n--end--\n", whob, tos, svc, fs, us);
     if (bl <= 0 || (size_t)bl >= sizeof body || (size_t)bl >= cap) { snprintf(why, wcap, "通行证太长"); return 0; }
@@ -81,13 +82,13 @@ int cmd_pass(int argc, char **argv)
         else { dir = NULL; break; }
     }
     if (!dir || !to) {
-        fprintf(stderr, "用法: custhub key pass --to all|机器,… [--svc \"sh file info port:22\"(默认 sh)] [--for 名字|公钥] [--hours N(默认 2)] [--out 文件|-]\n"
+        fprintf(stderr, "用法: custhub key pass --to all|机器,… [--svc \"sh file info port:22\"(默认 sh)] [--for 名字|公钥] [--hours N(默认 2; 0 = 永久)] [--out 文件|-]\n"
                         "  不写 --for: 给本机, 直接生效; 写 --for: 存成 <名字>.pass, 发给对方, 对方 custhub pass <文件> 装上\n");
         return 2;
     }
     G.quiet = 1;
     if (mesh_conf_load(dir)) { fprintf(stderr, "读不了 %s 的节点配置(要有 node.key、conf 里的 master、trust)\n", dir); return 2; }
-    if (hours <= 0 || hours > 24) { fprintf(stderr, "--hours 要在 0~24 之间(通行证最长 1 天)\n"); return 2; }
+    if (hours < 0 || hours > 1e6) { fprintf(stderr, "--hours 要是 0(永久)或正的小时数\n"); return 2; }
     if (!ok_svc(svc)) { fprintf(stderr, "--svc 不对: 只认 sh、file、info、port:*、port:22,3389(空格分开)\n"); return 2; }
 
     uint8_t who[32]; char whob[48];
@@ -109,14 +110,15 @@ int cmd_pass(int argc, char **argv)
             tl += (size_t)snprintf(tos + tl, sizeof tos - tl, "%s%s", tl ? " " : "", kb);
         }
     }
-    static char text[PASSMAX]; char why[160], us[24]; int64_t until;
+    static char text[PASSMAX]; char why[160], us[24], ex[48]; int64_t until;
     size_t len = pass_sign(who, tos, svc, hours, text, sizeof text, &until, why, sizeof why);
     if (!len) { fprintf(stderr, "签不了: %s\n", why); return 1; }
     utc_fmt(until, us);
+    if (until == PASSNEVER) snprintf(ex, sizeof ex, "永久有效"); else snprintf(ex, sizeof ex, "%s 到期", us);
     char path[1300];
     if (!forw && !out) {                                  /* 给本机: 存进本机的通行证位置(几张并存) */
         if (pass_store(text, len, path, sizeof path)) { fprintf(stderr, "存不了: %s\n", path); return 1; }
-        fprintf(stderr, "通行证 → 本机(%s): 进 %s, 用 %s, %s 到期\n", path, to, svc, us);
+        fprintf(stderr, "通行证 → 本机(%s): 进 %s, 用 %s, %s\n", path, to, svc, ex);
         return 0;
     }
     if (forw && !out) {                                   /* 给别人: 默认存成 <名字>.pass(公钥给的叫 guest-<前 6 位>.pass) */
@@ -128,7 +130,7 @@ int cmd_pass(int argc, char **argv)
     }
     if (out && strcmp(out, "-")) {
         if (m_write(out, text, len)) { fprintf(stderr, "写不了 %s\n", out); return 1; }
-        fprintf(stderr, "通行证 → %s: 给 %s, 进 %s, 用 %s, %s 到期\n", out, forw ? forw : "本机", to, svc, us);
+        fprintf(stderr, "通行证 → %s: 给 %s, 进 %s, 用 %s, %s\n", out, forw ? forw : "本机", to, svc, ex);
         if (forw) fprintf(stderr, "  把这个文件发给对方, 对方执行: custhub pass %s\n", out);
     } else fwrite(text, 1, len, stdout);
     return 0;

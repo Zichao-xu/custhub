@@ -52,8 +52,12 @@ body "$ENG" "$A" sh $F $U | mkpass "$T/p4"
 sed 's/^to .*/to all/' "$T/p4" >"$T/p4x"
 chk 签名不对        "签完再改 to"                       "$T/p4x" "$ENG" "$B" sh
 
-body "$ENG" "$A" sh 2026-11-19T00:00:00Z 2026-11-20T00:00:01Z | mkpass "$T/p5"
-chk 超过\ 1\ 天     "有效期超过 1 天"                   "$T/p5" "$ENG" "$A" sh $(epoch 2026-11-19T01:00:00Z)
+body "$ENG" "$A" sh 2026-11-19T00:00:00Z 2027-11-19T00:00:00Z | mkpass "$T/p5"
+chk ok              "有效期一年(时长不设上限)"          "$T/p5" "$ENG" "$A" sh $(epoch 2027-06-01T00:00:00Z)
+chk 已过期          "一年的到期也会过期"                "$T/p5" "$ENG" "$A" sh $(epoch 2027-11-19T00:05:01Z)
+body "$ENG" "$A" sh $F never | mkpass "$T/p5n"
+chk ok              "until never: 永久"                  "$T/p5n" "$ENG" "$A" sh $(epoch 2099-01-01T00:00:00Z)
+chk 还没生效        "永久的也要过了 from"               "$T/p5n" "$ENG" "$A" sh $(( $(epoch $F) - 301 ))
 
 body "$ENG" "$A" sh $U $F | mkpass "$T/p6"
 chk 有效期不对      "until 早于 from"                    "$T/p6" "$ENG" "$A" sh
@@ -99,7 +103,10 @@ $M key --dir "$D" pass --for "$A" --to b --svc "file info" --out "$T/pf" 2>/dev/
 chk 这项服务 "file info 不含 sh"                "$T/pf" "$A" "$B" sh $NOWR
 mkdir -p "$T/g0"; G=$($M keygen "$T/g0")
 $M key --dir "$D" pass --for "$G" --to a --svc sh --out "$T/pg" 2>/dev/null && chk ok "--for 名单外的公钥(访客)" "$T/pg" "$G" "$A" sh $NOWR || ng "给访客签发失败"
-o=$($M key --dir "$D" pass --to a --svc sh --hours 25 2>&1);  echo "$o" | grep -q "最长 1 天" && ok "--hours 25 被拒" || ng "--hours 25 没拒: $o"
+$M key --dir "$D" pass --for "$A" --to b --svc sh --hours 24 --out "$T/p24" 2>/dev/null && chk ok "--hours 24 签得出来(原来卡在自检)" "$T/p24" "$A" "$B" sh $NOWR || ng "--hours 24 签不出来"
+$M key --dir "$D" pass --for "$A" --to b --svc sh --hours 720 --out "$T/p720" 2>/dev/null && chk ok "--hours 720(30 天)" "$T/p720" "$A" "$B" sh $((NOWR + 29*86400)) || ng "--hours 720 签不出来"
+o=$($M key --dir "$D" pass --for "$A" --to b --svc sh --hours 0 --out "$T/p0" 2>&1) && grep -q "^until never$" "$T/p0" && echo "$o" | grep -q "永久有效" && chk ok "--hours 0 = 永久" "$T/p0" "$A" "$B" sh $((NOWR + 3650*86400)) || ng "--hours 0: $o"
+o=$($M key --dir "$D" pass --to a --svc sh --hours -1 2>&1);  echo "$o" | grep -q "0(永久)或正的小时数" && ok "--hours -1 被拒" || ng "--hours -1 没拒: $o"
 o=$($M key --dir "$D" pass --to nobody --svc sh 2>&1);       echo "$o" | grep -q "名单里没有这台" && ok "--to 名单外的机器被拒" || ng "--to 名单外没拒: $o"
 o=$($M key --dir "$D" pass --to a --svc "ssh" 2>&1);         echo "$o" | grep -q "svc 不对" && ok "--svc 写错被拒" || ng "--svc 写错没拒: $o"
 

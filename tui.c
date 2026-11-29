@@ -589,14 +589,14 @@ static void act_sign(void)
     char ask[200]; snprintf(ask, sizeof ask, " 进 %s 的通行证, 给谁(回车 = 本机, 或名单里的名字): ", r->name);
     if (!prompt(ask, who, sizeof who)) return;
     if (!prompt(" 服务(sh / port:3389 / port:* , 空格分开): ", svc, sizeof svc) || !svc[0]) return;
-    if (!prompt(" 几小时(最长 24): ", hrs, sizeof hrs) || !hrs[0]) return;
+    if (!prompt(" 几小时(0 = 永久): ", hrs, sizeof hrs) || !hrs[0]) return;
     static char o[4096]; int rc;
     if (who[0]) rc = self_run(o, sizeof o, "key", "--dir", tdir, "pass", "--to", r->name, "--for", who, "--svc", svc, "--hours", hrs, (const char *)NULL);
     else rc = self_run(o, sizeof o, "key", "--dir", tdir, "pass", "--to", r->name, "--svc", svc, "--hours", hrs, (const char *)NULL);
     char l[400]; last_line(o, l, sizeof l);
     if (rc) { set_msg(1, "%s", l); return; }
     if (who[0]) pager(" 通行证签好了: 把文件发给对方, 对方 custhub pass <文件>", o);
-    else set_msg(0, "通行证签好了: 本机进 %s 用 %s, %s 小时(按 Enter 开 shell)", r->name, svc, hrs);
+    else set_msg(0, "通行证签好了: 本机进 %s 用 %s, %s(按 Enter 开 shell)", r->name, svc, atof(hrs) > 0 ? hrs : "永久");
 }
 
 static void act_remove(void)

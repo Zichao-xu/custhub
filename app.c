@@ -574,6 +574,7 @@ void pass_text(buf_t *o, const char *one, size_t olen)
         int64_t left = P.until - now;
         char st[60];
         if (P.from > now + PASSSKEW) snprintf(st, sizeof st, "还没生效");
+        else if (P.until == PASSNEVER) snprintf(st, sizeof st, "永久有效");
         else if (left <= 0) snprintf(st, sizeof st, "已过期");
         else snprintf(st, sizeof st, "还剩 %d 小时 %d 分", (int)(left / 3600), (int)(left % 3600 / 60));
         add(o, "%s进 %s, 用 %s, %s\n", one ? "已装上: " : "  ", tos, P.svc, st);

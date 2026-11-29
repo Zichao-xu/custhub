@@ -70,7 +70,7 @@ static void pass_slot(int k, char *p, size_t cap)
 }
 
 /* 解锁 = 能用: 主钥匙在 ssh-agent 里, 却没有对这次连接有效的通行证(过期 / 不含这台 / 不含这项服务)
- *   → 当场给本机签一张(进全部机器、全部服务、PASSAUTO_H 小时)存起来再用; 过期了下次连接再签
+ *   → 当场给本机签一张(进全部机器、全部服务、PASSAUTO_H 小时, 0 = 永久)存起来再用; 过期了下次连接再签
  *   主钥匙不在(上锁 / 没 agent)就什么都不做; 不缓存"不在", 刚解锁马上重试就能用(问一次本机 agent 只要几毫秒) */
 static int pass_auto(char *buf, size_t cap)
 {
@@ -80,7 +80,8 @@ static int pass_auto(char *buf, size_t cap)
     size_t n = pass_sign(G.id.ed, "all", "sh file info port:*", PASSAUTO_H, t, sizeof t, NULL, why, sizeof why);
     if (!n || n > cap) return 0;
     if (pass_store(t, n, slot, sizeof slot)) logf_("自动签的通行证存不了: %s", slot);
-    else logf_("主钥匙解锁着, 没有合适的通行证: 自动给本机签了一张(进全部机器、全部服务、%d 小时)", PASSAUTO_H);
+    else if (PASSAUTO_H > 0) logf_("主钥匙解锁着, 没有合适的通行证: 自动给本机签了一张(进全部机器、全部服务、%d 小时)", PASSAUTO_H);
+    else logf_("主钥匙解锁着, 没有合适的通行证: 自动给本机签了一张(进全部机器、全部服务、永久)");
     memcpy(buf, t, n);
     return (int)n;
 }

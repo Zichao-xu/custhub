@@ -53,7 +53,7 @@ mv "$T/x/pass" "$T/x/pass.off"; o=$($M exec "$T/x" r -- echo hi 2>&1); mv "$T/x/
 ok "没有 sh 通行证: 被拒" 'echo "$o" | grep -q "^── r  ✘ " && ! echo "$o" | grep -qx "hi"'
 mkdir -p "$T/px"; mv "$T"/x/pass* "$T/px/"; ssh-add -q "$T/master" 2>/dev/null
 o=$($M exec "$T/x" r -- echo hi 2>&1)
-ok "主钥匙解锁着、没有通行证: 自动给本机签一张, 照样跑成" 'echo "$o" | grep -qx "hi" && grep -q "自动给本机签了一张" "$T/x.log" && grep -q "^to all$" "$T/x/pass"'
+ok "主钥匙解锁着、没有通行证: 自动给本机签一张, 照样跑成" 'echo "$o" | grep -qx "hi" && grep -q "自动给本机签了一张" "$T/x.log" && grep -q "^to all$" "$T/x/pass" && grep -q "^until never$" "$T/x/pass"'
 ssh-add -q -D 2>/dev/null; rm -f "$T"/x/pass*
 o=$($M exec "$T/x" r -- echo hi 2>&1)
 ok "上锁后、没有通行证: 不自动签, 被拒" 'echo "$o" | grep -q "^── r  ✘ " && [ ! -e "$T/x/pass" ]'
