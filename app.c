@@ -214,6 +214,15 @@ static void split_info(const char *mi, char f[4][100])
     char *p = b; for (int k = 0; k < 4 && p; k++) { char *bar = k < 3 ? strchr(p, '|') : NULL; if (bar) *bar = 0; snprintf(f[k], 100, "%s", p); p = bar ? bar + 1 : NULL; }
 }
 
+static const char *cap_of(int v4, int v6, int punch, int json);
+/* 能力栏: 没有公网 IPv4 的后面带上 NAT 类型, 比如 "IPv6(全锥)" "P2P(端口受限)" */
+static const char *cap_nat(int v4, int v6, int punch, int nat)
+{
+    static char b[48];
+    if (v4 || !nat || nat == 1) return cap_of(v4, v6, punch, 0);
+    snprintf(b, sizeof b, "%s(%s)", cap_of(v4, v6, punch, 0), nat_short(nat));
+    return b;
+}
 static const char *cap_of(int v4, int v6, int punch, int json)
 {
     if (json) return v4 && v6 ? "dualstack" : v4 ? "public" : v6 ? "ipv6" : punch ? "p2p" : "relay";
@@ -276,7 +285,7 @@ void inventory_text(buf_t *o, int json)
 {
     int64_t now = now_ms(); int first = 1;
     if (json) add(o, "[");
-    else { cell(o, "名字", 6); cell(o, "状态", 4); cell(o, "机器名", 16); cell(o, "系统", 30); cell(o, "版本", 7); cell(o, "能力", 4); cell(o, "最近", 9); cell(o, "本机到它", 0); add(o, "\n"); }
+    else { cell(o, "名字", 6); cell(o, "状态", 4); cell(o, "机器名", 16); cell(o, "系统", 30); cell(o, "版本", 7); cell(o, "能力", 14); cell(o, "最近", 9); cell(o, "本机到它", 0); add(o, "\n"); }
     for (int t = 0; t < G.trust.n; t++) {
         member_t *m = &G.trust.m[t];
         int self = !memcmp(m->ed, G.id.ed, 32);
@@ -298,6 +307,7 @@ void inventory_text(buf_t *o, int json)
             add(o, ",\"platform\":"); json_str(o, f[0]); add(o, ",\"host\":"); json_str(o, f[1][0] ? f[1] : m->host);
             add(o, ",\"os\":"); json_str(o, f[2]); add(o, ",\"model\":"); json_str(o, f[3]);
             add(o, ",\"capability\":\"%s\",\"addr\":", cap_of(v4, v6, punch, 1)); json_str(o, addr);
+            add(o, ",\"nat\":\"%s\"", nat_code(self ? G.nat : r ? r->nat : 0));
             add(o, ",\"addr6\":"); json_str(o, self ? (G.r6 ? G.pub6 : "") : r && r->addr6[0] == '[' ? r->addr6 : "");
             add(o, ",\"features\":"); json_str(o, self ? FEATURES : r ? r->feats : "");
             add(o, ",\"last_seen_s\":%ld,\"link\":", self ? 0L : age);
@@ -308,7 +318,7 @@ void inventory_text(buf_t *o, int json)
         } else {
             char ag[24]; if (self) snprintf(ag, sizeof ag, "-"); else if (age < 0) snprintf(ag, sizeof ag, "从没见过"); else snprintf(ag, sizeof ag, "%lds 前", age);
             cell(o, m->name, 6); cell(o, self ? "本机" : online ? "在线" : "离线", 4); cell(o, f[1][0] ? f[1] : m->host[0] ? m->host : "-", 16);
-            cell(o, f[2][0] ? f[2] : "-", 30); cell(o, ver[0] ? ver : "-", 7); cell(o, online || self ? cap_of(v4, v6, punch, 0) : "-", 4); cell(o, ag, 9);
+            cell(o, f[2][0] ? f[2] : "-", 30); cell(o, ver[0] ? ver : "-", 7); cell(o, online || self ? cap_nat(v4, v6, punch, self ? G.nat : r ? r->nat : 0) : "-", 14); cell(o, ag, 9);
             cell(o, self ? "本机" : link[0] ? link : "-", 0); add(o, "\n");
         }
     }
@@ -349,6 +359,8 @@ void netcheck_json(buf_t *o)
     punch_desc(tp, up, sizeof tp);
     add(o, "},\"punch\":{\"tcp\":"); json_str(o, G.punch); add(o, ",\"udp\":"); json_str(o, G.upunch);
     add(o, ",\"tcp_state\":"); json_str(o, tp); add(o, ",\"udp_state\":"); json_str(o, up);
+    add(o, "},\"nat\":{\"type\":\"%s\",\"map\":", nat_code(G.nat)); json_str(o, G.nat ? G.nat_map : "");
+    add(o, ",\"why\":"); json_str(o, G.nat_why); add(o, ",\"alloc\":"); json_str(o, G.nat_alloc); add(o, ",\"tested_at\":%lld", (long long)(G.nat_at / 1000));
     add(o, "},\"links\":[");
     int first = 1;
     for (int i = 0; i < MAXC; i++) {
@@ -389,6 +401,7 @@ void netcheck_text(buf_t *o)
     add(o, "IPv6: %s\n", local_ip6(v6, sizeof v6) ? "本机没有公网 IPv6" : G.port6_state[0] ? G.port6_state : v6);
     punch_desc(tp, up, sizeof tp);
     add(o, "TCP 打洞: %s\nUDP 打洞: %s\n", tp, up);
+    nat_text(o);
     add(o, "直连:\n");
     for (int t = 0; t < G.trust.n; t++) {
         member_t *m = &G.trust.m[t]; char l[400] = ""; size_t ll = 0;
@@ -435,6 +448,7 @@ void ls_text(buf_t *o)
         if (r->eps[0]) { o->len--; add(o, " 端点=%s\n", r->eps); }
         if (r->punch[0]) { o->len--; add(o, " 打洞=%s\n", r->punch); }
         if (r->upunch[0]) { o->len--; add(o, " UDP打洞=%s\n", r->upunch); }
+        if (r->nat) { o->len--; add(o, " NAT=%s\n", nat_code(r->nat)); }
     }
 }
 

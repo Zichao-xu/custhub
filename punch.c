@@ -12,7 +12,7 @@
 static struct { int fd, st; char buf[600]; size_t n; int64_t t0; } Q = { -1, 0, "", 0, 0 };
 static char got[2][64], asked[2][64]; static int ngot, nask, sym_logged; static int64_t next_q;
 
-static int priv(const char *h)
+int ip_priv(const char *h)
 {
     unsigned a = 0, b = 0;
     if (sscanf(h, "%u.%u", &a, &b) != 2) return 1;
@@ -25,7 +25,7 @@ static void q_close(void) { if (Q.fd >= 0) p_close(Q.fd); Q.fd = -1; Q.st = 0; Q
 void punch_who_ans(int from, const char *addr)
 {
     char h[64]; int port;
-    if (from < 0 || from >= MAXC || !G.c[from].punch || hostport(addr, h, sizeof h, &port) || priv(h) || G.r4) return;
+    if (from < 0 || from >= MAXC || !G.c[from].punch || hostport(addr, h, sizeof h, &port) || ip_priv(h) || G.r4) return;
     if (!G.punch[0]) { logf_("打洞端点: %s(经 %s 的打洞链路查到)", addr, name_of(G.c[from].peer)); snprintf(G.punch, sizeof G.punch, "%s", addr); G.mypub_ms = 0; }
 }
 
@@ -71,7 +71,7 @@ static void stun_tick(int64_t now)
         if (r > 0) { Q.n += (size_t)r; if (Q.n < sizeof Q.buf - 1) return; }
         Q.buf[Q.n] = 0;
         const char *b = strstr(Q.buf, "\r\n\r\n"); char a[64] = "", h[64]; int port;
-        if (b && !strncmp(Q.buf, "HTTP/1.0 200", 12) && sscanf(b + 4, "%63s", a) == 1 && !hostport(a, h, sizeof h, &port) && !priv(h)) snprintf(got[ngot++], sizeof got[0], "%s", a);
+        if (b && !strncmp(Q.buf, "HTTP/1.0 200", 12) && sscanf(b + 4, "%63s", a) == 1 && !hostport(a, h, sizeof h, &port) && !ip_priv(h)) snprintf(got[ngot++], sizeof got[0], "%s", a);
         q_close();
         if (nask >= 2 || !pick()) round_done(now);
         return;
@@ -92,7 +92,7 @@ static char ua[8][64], ug[8][64]; static int nua, nug, usym; static int64_t udl,
 void punch_udp_reply(const char *from, const char *addr)
 {
     char h[64]; int port;
-    if (!udl || hostport(addr, h, sizeof h, &port) || priv(h) || nug >= 8) return;
+    if (!udl || hostport(addr, h, sizeof h, &port) || ip_priv(h) || nug >= 8) return;
     for (int k = 0; k < nua; k++) if (!strcmp(ua[k], from)) { snprintf(ug[nug++], sizeof ug[0], "%s", addr); ua[k][0] = 0; return; }
 }
 
@@ -138,7 +138,7 @@ static void ustun_tick(int64_t now)
     }
     for (int i = 0; i < MAXC && nua < 8; i++) {          /* UDP 已经打通的任何成员也能答(它那边看到的就是本机 UDP 的映射) */
         char rh[64]; int rp;
-        if (G.c[i].state != C_UP || !G.c[i].udp || hostport(G.c[i].addr, rh, sizeof rh, &rp) || priv(rh)) continue;
+        if (G.c[i].state != C_UP || !G.c[i].udp || hostport(G.c[i].addr, rh, sizeof rh, &rp) || ip_priv(rh)) continue;
         int dup = 0; for (int k = 0; k < nua; k++) if (!strcmp(ua[k], G.c[i].addr)) dup = 1;
         if (!dup) snprintf(ua[nua++], sizeof ua[0], "%s", G.c[i].addr);
     }
@@ -173,7 +173,7 @@ static void udp_links(int64_t now)
             int own = 0; for (int k = 0; k < nmine; k++) if (!strcmp(mine[k], h) && port == lp) own = 1;
             if (!own) { snprintf(eps[ne], sizeof eps[0], "%s", e); cand[nc++] = eps[ne++]; }
         }
-        if (r->upunch[0] && !hostport(r->upunch, h, sizeof h, &port) && !priv(h)) cand[nc++] = r->upunch;   /* 量出来的 UDP 映射先试 */
+        if (r->upunch[0] && !hostport(r->upunch, h, sizeof h, &port) && !ip_priv(h)) cand[nc++] = r->upunch;   /* 量出来的 UDP 映射先试 */
         if (r->relay && addr_fam(r->addr) == 4 && strcmp(r->addr, "-") && strcmp(r->addr, r->upunch)) cand[nc++] = r->addr;
         if (!nc) continue;
         const char *a = cand[UB[b].rr++ % nc];
@@ -220,7 +220,7 @@ void punch_tick(void)
     for (int i = 0; i < G.nr; i++) {
         rec_t *r = &G.r[i]; int port;
         if (!r->punch[0] || r->relay || !member_by_ed(r->ed) || !memcmp(r->ed, G.id.ed, 32)) continue;   /* 对方可达的照常拨, 不用打洞 */
-        if (conn_by_peer_fam(r->ed, 4) >= 0 || hostport(r->punch, h, sizeof h, &port) || priv(h)) continue;
+        if (conn_by_peer_fam(r->ed, 4) >= 0 || hostport(r->punch, h, sizeof h, &port) || ip_priv(h)) continue;
         int busy = 0; for (int k = 0; k < MAXC; k++) if (G.c[k].state != C_FREE && G.c[k].punch && !memcmp(G.c[k].peer, r->ed, 32)) busy = 1;
         if (busy) continue;
         char why[96]; int fd = p_dial_from(h, port, G.punch_port, why, sizeof why);

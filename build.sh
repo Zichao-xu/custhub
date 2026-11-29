@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 [ -n "${CUSTHUB_PREBUILT:-}" ] && [ "${1:-}" != release ] && [ -z "${OUT:-}${VER:-}${PLAT:-}" ] && [ -x mesh ] && exit 0   # 并行测试: 容器里已经编好一份, 各套别再编(同时写同一个文件会坏)
-CORE=(main.c util.c b64.c noise.c link.c hop.c disc.c qual.c punch.c udp.c bench.c file.c exec.c info.c events.c upnp.c app.c pass.c svc.c rel.c join.c kdf.c sh.c sig.c key.c sshsig.c tui.c
+CORE=(main.c util.c b64.c noise.c link.c hop.c disc.c qual.c punch.c nat.c udp.c bench.c file.c exec.c info.c events.c upnp.c app.c pass.c svc.c rel.c join.c kdf.c sh.c sig.c key.c sshsig.c tui.c
       vendor/monocypher.c vendor/monocypher-ed25519.c vendor/ikcp.c)
 CF=(-std=c99 -Wall -Wextra -Wno-unused-parameter)
 

@@ -454,7 +454,7 @@ void net_watch(void)
     for (int i = 0; i < MAXC; i++) if (G.c[i].state == C_UP) { G.c[i].ping_at = 0; G.c[i].last_tx = 0; }
     for (int t = 0; t < G.nt; t++) { G.t[t].next_try = G.t[t].next6 = 0; G.t[t].backoff = G.t[t].back6 = 1000; }
     G.probe_next = G.probe6_next = 0; G.mypub_ms = 0;
-    punch_reset(); upnp_reset();
+    punch_reset(); upnp_reset(); nat_reset();
 }
 
 /* 打洞的一条: 双方同时拨同一对地址, 合成一条 TCP; 公钥小的一方当 Noise 发起方, 另一方连通后转入等握手(punch_conn_ready) */
@@ -554,6 +554,7 @@ static void tick(void)
     disc_pend_tick();
     qual_tick();
     punch_tick();
+    nat_tick();
     if (!G.relay_off && (G.lfd < 0 || G.lfd6 < 0) && now - G.lretry_ms > 30000) { G.lretry_ms = now; relay_sync(); }
     for (int q = 0; q < MAXQ; q++) if (G.q[q].fd > 0 && now - G.q[q].born > 5000) { p_close(G.q[q].fd); G.q[q].fd = 0; }
 }

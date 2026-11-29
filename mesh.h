@@ -20,8 +20,8 @@
 #define MAXMSG    65535          /* 一条 Noise 消息 */
 #define CHUNK     16000          /* 一个 DATA 帧最多带的明文 */
 /* 本机支持的功能(记录里报给别人, |f=): 用到某个功能前先看对方有没有, 不按版本号猜(升级途中新旧混跑也不误判)
- * who: F_WHO 查映射  uprobe: UDP 入站验证  bench: 测速服务  file: 传文件服务  info: 远程只读查看  events: 事件 */
-#define FEATURES  "who,uprobe,bench,file,info,events"
+ * who: F_WHO 查映射  uprobe: UDP 入站验证  natf: 替别人测 NAT 过滤(F_UPROBE 带 alt = 另开端口发)  bench: 测速服务  file: 传文件服务  info: 远程只读查看  events: 事件 */
+#define FEATURES  "who,uprobe,bench,file,info,events,natf"
 #define WIN       (256 * 1024)   /* 每条流每个方向起步的在途额度(明文字节) */
 #define WINMAX    (8 * 1024 * 1024)   /* 收方把窗口长到的上限(高延迟线路: 延迟 x 带宽) */
 #define WINBUDGET (64L * 1024 * 1024) /* 所有流多给的窗口加起来的上限(防内存撑爆) */
@@ -74,6 +74,7 @@ typedef struct {
     char feats[160];              /* 自报支持的功能(逗号分开; 老版本没有 = 空) */
     char upunch[64];              /* 自报的 UDP 打洞端点(UDP 端口在公网上的映射) */
     char punch[64];               /* 自报的打洞端点(本机打洞端口在公网上的映射, 不同目的地映射不变时才报) */
+    int nat;                      /* 自报的 NAT 类型(nat.c; 0 = 没报) */
     char eps[200];                /* 自报的局域网端点 "10.0.0.5:8444,192.168.1.2:8444"(多端点: 别人都试一遍, 同一局域网的自然直连) */   /* info: 平台|机器名|系统|机型(空格换成 _), 跟在版本后面用 | 隔开 */
     char line[800];
 } rec_t;
@@ -168,6 +169,7 @@ typedef struct {
     int net_gen; int64_t net_changed;   /* 本机网络变化(地址变了)的次数 / 时刻: 各处地址缓存跟着刷新 */
     int ufd; char upunch[64];     /* UDP 链路(udp.c): socket / 本机 UDP 打洞端点 */
     char punch[64]; int punch_port;   /* 打洞(punch.c): 本机打洞端点 / 本机打洞用的本地端口 */
+    int nat; char nat_map[64], nat_why[360], nat_alloc[40]; int64_t nat_at;   /* nat_alloc: 端口分配规律 keep / seq:步长 / near:最小:最大 / rand:低-高 / ?(没测) / ""(锥型不测) */   /* NAT 类型(nat.c): 类型 / 测时的映射 / 依据 / 测的时刻(墙钟) */
     char ctl_token[33];           /* 控制口令牌: 每次启动随机生成, 写进 <目录>/ctl.token(只有 root / 管理员 / 本人读得到) */
 } g_t;
 extern g_t G;
@@ -361,7 +363,17 @@ int  cmd_exec(int argc, char **argv);                    /* exec.c */
 int  cmd_info(const char *dir, const char *target, const char *req);   /* app.c: 远程只读查看 */                 /* custhub inventory: 所有机器的基本信息(位置记录里的, 不连机器) */                            /* custhub netcheck: 本机网络状况 */
 void punch_desc(char *tcp, char *udp, size_t cap);       /* punch.c: TCP / UDP 打洞查映射的结果说明 */
 void net_watch(void);
-void punch_reset(void);                                  /* punch.c: 网络变了, 马上重查映射、重新打洞 */
+void punch_reset(void);
+int  ip_priv(const char *h);                             /* punch.c: 私网 / CGNAT / 0.x 地址 */
+/* nat.c: NAT 类型检测 */
+void nat_tick(void);
+void nat_reset(void);
+void nat_send_alt(const char *addr, const uint8_t *m, size_t n);
+void nat_text(buf_t *o);
+const char *nat_code(int t);
+int  nat_parse(const char *s);
+const char *nat_short(int t);
+void nat_alloc_judge(const int *lp, const int *mp, int n, char *code, size_t ccap, char *out, size_t ocap);                                  /* punch.c: 网络变了, 马上重查映射、重新打洞 */
 void upnp_reset(void);
 void upnp_repair(void);                                  /* upnp.c: 映射着却回连不通: 删掉重申请 */                                   /* upnp.c: 网络变了, 重新找路由器、重新映射 */                                    /* link.c: 本机网络变了(地址变化)就马上重查重连 */
 

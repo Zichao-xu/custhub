@@ -333,6 +333,8 @@ static int rec_parse(const char *line, size_t n, rec_t *r)
         if (se) { *se = 0; snprintf(r->eps, sizeof r->eps, "%s", se + 3); }
         char *sf = strstr(bar + 1, "|f=");
         if (sf) { *sf = 0; snprintf(r->feats, sizeof r->feats, "%s", sf + 3); }
+        char *sn = strstr(bar + 1, "|n=");               /* 机器信息后面: |n=NAT 类型 */
+        if (sn) { *sn = 0; r->nat = nat_parse(sn + 3); }
         snprintf(r->info, sizeof r->info, "%s", bar + 1);
     }
     snprintf(r->ver, sizeof r->ver, "%s", f[7]);
@@ -455,8 +457,9 @@ void disc_tick(void)
     }
     char pun[160] = ""; if (G.punch[0] && !G.r4) snprintf(pun, sizeof pun, "|p=%s", G.punch);
     if (G.upunch[0]) { size_t l = strlen(pun); snprintf(pun + l, sizeof pun - l, "|u=%s", G.upunch); }
-    snprintf(body, sizeof body, "%s %s %s %s %s|%s|f=%s%s%s%s", G.me_relay ? "relay" : "node",
-             G.r4 ? relay_addr() : G.r6 ? G.pub6 : "-", relays[0] ? relays : "-", status[0] ? status : "-", CH_VERSION, my_info(), FEATURES, eps, pun, six);
+    char nt[16] = ""; if (G.nat) snprintf(nt, sizeof nt, "|n=%s", nat_code(G.nat));
+    snprintf(body, sizeof body, "%s %s %s %s %s|%s%s|f=%s%s%s%s", G.me_relay ? "relay" : "node",
+             G.r4 ? relay_addr() : G.r6 ? G.pub6 : "-", relays[0] ? relays : "-", status[0] ? status : "-", CH_VERSION, my_info(), nt, FEATURES, eps, pun, six);
     if (strcmp(body, G.mybody) || now - G.mypub_ms > 20000) {
         uint64_t wall = (uint64_t)wall_ms();
         G.myseq = wall > G.myseq ? wall : G.myseq + 1;

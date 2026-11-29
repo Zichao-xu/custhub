@@ -101,12 +101,13 @@ void qual_uprobe_in(int from, const uint8_t *pl, size_t n)
     char t[120], addr[80], h[64]; int p;                /* "地址 暗号(16 位十六进制)" */
     if (n == 0 || n >= sizeof t) return;
     memcpy(t, pl, n); t[n] = 0;
-    char hex[20]; uint8_t m[9];
-    if (sscanf(t, "%79s %19s", addr, hex) != 2 || strlen(hex) != 16 || hostport(addr, h, sizeof h, &p)) return;
+    char hex[20], alt[8] = ""; uint8_t m[9];
+    if (sscanf(t, "%79s %19s %7s", addr, hex, alt) < 2 || strlen(hex) != 16 || hostport(addr, h, sizeof h, &p)) return;
     m[0] = 'Q';
     for (int k = 0; k < 8; k++) { unsigned v; if (sscanf(hex + 2 * k, "%2x", &v) != 1) return; m[k + 1] = (uint8_t)v; }
     (void)from;
-    udp_raw(addr, m, sizeof m);
+    if (!strcmp(alt, "alt") || G.ufd < 0) { nat_send_alt(addr, m, sizeof m); return; }   /* 测 NAT 过滤: 换个端口发; 本机没开 UDP 也临时开一个发 */
+    udp_raw(addr, m, sizeof m); udp_raw(addr, m, sizeof m);   /* 发两遍: 防丢一个包就误判 */
 }
 
 static void uprobe_tick(int64_t now)
