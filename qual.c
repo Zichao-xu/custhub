@@ -68,7 +68,7 @@ static void set_fam(int six, int on, const char *why)
     *f = on;
     if (on) logf_("可达: 对外地址 %s(%s)", six ? G.pub6 : relay_addr(), why);
     else logf_("%s不可达: %s", six ? "IPv6 " : "", why);
-    G.me_relay = G.r4 || G.r6;
+    G.me_relay = G.r4 || G.r6 || G.r4m;
     G.mypub_ms = 0;                                    /* 位置记录马上重发 */
 }
 static void set_relay(int on, const char *why) { set_fam(0, on, why); }
@@ -290,5 +290,5 @@ void qual_probe_in(int from, const uint8_t *pl, size_t n)
         if (p <= 0 || p > 65535) return;
         snprintf(addr, sizeof addr, strchr(host, ':') ? "[%s]:%d" : "%s:%d", host, p);
     }
-    probe_dial(addr, G.c[from].hs.rs, from);
+    probe_dial(addr, G.c[from].hs.rs, from, F_PROBEA);
 }

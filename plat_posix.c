@@ -201,23 +201,38 @@ void p_open_firewall(int port)
 #endif
 }
 
-void p_open_udp(int port)
+void p_open_port(int port, const char *proto, const char *tag)
 {
 #ifdef __linux__
-    char cmd[1200];
-    snprintf(cmd, sizeof cmd, "command -v iptables >/dev/null 2>&1 && { iptables -C INPUT -p udp --dport %d -j ACCEPT 2>/dev/null"
-             " || iptables -I INPUT 1 -p udp --dport %d -j ACCEPT; } >/dev/null 2>&1", port, port);
+    char cmd[1400];
+    snprintf(cmd, sizeof cmd, "command -v iptables >/dev/null 2>&1 && { iptables -C INPUT -p %s --dport %d -j ACCEPT 2>/dev/null"
+             " || iptables -I INPUT 1 -p %s --dport %d -j ACCEPT; } >/dev/null 2>&1", proto, port, proto, port);
     if (system(cmd)) { /* 没有 iptables 或没权限: 不影响 */ }
     snprintf(cmd, sizeof cmd, "[ -x /sbin/fw4 ] && command -v uci >/dev/null 2>&1 && command -v nft >/dev/null 2>&1 && {"
-             " { [ \"$(uci -q get firewall.custhub_nat.dest_port)\" = %d ] && [ \"$(uci -q get firewall.custhub_nat.proto)\" = udp ]; } || { uci -q delete firewall.custhub_nat; uci set firewall.custhub_nat=rule;"
-             " uci set firewall.custhub_nat.name=custhub-nat; uci set firewall.custhub_nat.src=wan; uci set firewall.custhub_nat.proto=udp;"
-             " uci set firewall.custhub_nat.dest_port=%d; uci set firewall.custhub_nat.target=ACCEPT; uci commit firewall; };"
-             " nft list chain inet fw4 input_wan | grep -q 'udp dport %d .*accept' || nft insert rule inet fw4 input_wan udp dport %d counter accept comment custhub-nat; } >/dev/null 2>&1",
-             port, port, port, port);
+             " { [ \"$(uci -q get firewall.%s.dest_port)\" = %d ] && [ \"$(uci -q get firewall.%s.proto)\" = %s ]; } || { uci -q delete firewall.%s; uci set firewall.%s=rule;"
+             " uci set firewall.%s.name=%s; uci set firewall.%s.src=wan; uci set firewall.%s.proto=%s;"
+             " uci set firewall.%s.dest_port=%d; uci set firewall.%s.target=ACCEPT; uci commit firewall; };"
+             " nft list chain inet fw4 input_wan | grep -q '%s dport %d .*accept' || nft insert rule inet fw4 input_wan %s dport %d counter accept comment %s; } >/dev/null 2>&1",
+             tag, port, tag, proto, tag, tag, tag, tag, tag, tag, proto, tag, port, tag, proto, port, proto, port, tag);
     if (system(cmd)) { /* 不是 fw4 的 OpenWrt: 不影响 */ }
 #else
-    (void)port;
+    (void)port; (void)proto; (void)tag;
 #endif
+}
+
+int p_listen_reuse(int port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    if (fd < 0) return -1;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#ifdef SO_REUSEPORT
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+#endif
+    struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 64)) { close(fd); return -1; }
+    p_nb(fd);
+    return fd;
 }
 
 int64_t now_ms(void)

@@ -113,7 +113,7 @@ void conn_close(int i, const char *why)
     if (c->probe_for && c->state != C_UP) {            /* 替别人测端口: 没连通 */
         int f = c->probe_for - 1; char m[140];
         snprintf(m, sizeof m, "no %s", why);
-        if (G.c[f].state == C_UP) conn_send(f, F_PROBEA, 0, m, strlen(m));
+        if (G.c[f].state == C_UP) conn_send(f, c->probe_ans ? c->probe_ans : F_PROBEA, 0, m, strlen(m));
         if (G.c[f].closing == 3) conn_finish(f);
     }
     if (G.probing && G.probe_conn == i) { G.probing = 0; if (G.probe_fam == 6) G.probe6_next = 0; else G.probe_next = 0; }   /* 回连测试请求跟着这条链路丢了: 马上换一条再请 */
@@ -140,6 +140,7 @@ static void dedupe(int i)
 {
     conn_t *c = &G.c[i];
     for (int j = 0; j < MAXC; j++) {
+        if (c->hold || G.c[j].hold) continue;        /* 保映射的那条和普通链路并存(它只为让 NAT 记住映射) */
         if (j == i || G.c[j].state != C_UP || memcmp(G.c[j].peer, c->peer, 32) || G.c[j].fam != c->fam || !G.c[j].udp != !c->udp) continue;   /* v4、v6、UDP 各留一条 */
         int drop = j;
         if (c->initiator != G.c[j].initiator) {        /* 双方各拨了一条: 两边按同一规则留, 不看当不算可达(否则两边各删一条, 反复重连) */
@@ -195,7 +196,9 @@ static void on_frame(int i, const uint8_t *f, size_t n)
     case F_PROBEA: qual_probe_ans(i, pl, pn); break;
     case F_WHO:   conn_send(i, F_WHOA, 0, G.c[i].addr, strlen(G.c[i].addr)); break;   /* 本机看对方是什么地址 */
     case F_UPROBE: qual_uprobe_in(i, pl, pn); break;
-    case F_WHOA:  { char a[80]; size_t k = pn < sizeof a - 1 ? pn : sizeof a - 1; memcpy(a, pl, k); a[k] = 0; punch_who_ans(i, a); } break;
+    case F_MPROBE: map_probe_in(i, pl, pn); break;
+    case F_MPROBEA: map_probe_ans(i, pl, pn); break;
+    case F_WHOA:  { char a[80]; size_t k = pn < sizeof a - 1 ? pn : sizeof a - 1; memcpy(a, pl, k); a[k] = 0; if (G.c[i].hold) map_who_ans(i, a); else punch_who_ans(i, a); } break;
     default:      hop_frame(i, type, sid, pl, pn); break;
     }
 }
@@ -293,7 +296,7 @@ static void on_msg(int i, uint8_t *m, size_t n)
         if (c->probe_for) {                              /* 替别人测端口: 握手成功 = 那个地址连得进来、确实是它 */
             int f = c->probe_for - 1; char m[100];
             snprintf(m, sizeof m, "ok %s", c->addr);
-            if (G.c[f].state == C_UP) conn_send(f, F_PROBEA, 0, m, strlen(m));
+            if (G.c[f].state == C_UP) conn_send(f, c->probe_ans ? c->probe_ans : F_PROBEA, 0, m, strlen(m));
             if (G.c[f].closing == 3) conn_finish(f);
             c->probe_for = 0; c->state = C_UP;
             conn_close(i, "回连测试完成");
@@ -454,7 +457,7 @@ void net_watch(void)
     for (int i = 0; i < MAXC; i++) if (G.c[i].state == C_UP) { G.c[i].ping_at = 0; G.c[i].last_tx = 0; }
     for (int t = 0; t < G.nt; t++) { G.t[t].next_try = G.t[t].next6 = 0; G.t[t].backoff = G.t[t].back6 = 1000; }
     G.probe_next = G.probe6_next = 0; G.mypub_ms = 0;
-    punch_reset(); upnp_reset(); nat_reset();
+    punch_reset(); upnp_reset(); nat_reset(); map_reset();
 }
 
 /* 打洞的一条: 双方同时拨同一对地址, 合成一条 TCP; 公钥小的一方当 Noise 发起方, 另一方连通后转入等握手(punch_conn_ready) */
@@ -505,12 +508,27 @@ static void take_inbound(int fd, const char *addr)
     hs_init(&G.c[i].hs, 0, G.id.xsec, G.id.x, NULL);
 }
 
+int link_hold(int fd, const uint8_t ed[32], const char *addr)
+{
+    member_t *pm = member_by_ed(ed);
+    if (!pm) { p_close(fd); return -1; }
+    int i = conn_alloc(fd, 1);
+    if (i < 0) { p_close(fd); return -1; }
+    conn_t *c = &G.c[i];
+    c->state = C_CONNECTING; c->hold = 1; c->fam = 4; c->pm = pm; memcpy(c->peer, ed, 32); c->target = -1;
+    snprintf(c->addr, sizeof c->addr, "%s", addr);
+    hs_init(&c->hs, 1, G.id.xsec, G.id.x, pm->x);
+    return i;
+}
+
 static void do_accept(int lfd)
 {
     char a[80];
     int fd = p_accept(lfd, a, sizeof a);
     if (fd >= 0) take_inbound(fd, a);
 }
+
+void link_accept(int lfd) { do_accept(lfd); }
 
 int listen_on(const char *spec)
 {
@@ -548,6 +566,7 @@ static void tick(void)
         dial(t, 0);
     }
     net_watch();
+    map_tick();
     events_tick();
     udp_sync();
     disc_tick();
@@ -606,16 +625,16 @@ void relay_sync(void)
 }
 
 /* 替 from 那条链路上的节点测端口: 拨 addr, 期望对方的静态公钥是 x; 结果在握手完成 / 失败时回给 from */
-int probe_dial(const char *addr, const uint8_t x[32], int from)
+int probe_dial(const char *addr, const uint8_t x[32], int from, int ans)
 {
     char host[64], why[96]; int port;
     if (hostport(addr, host, sizeof host, &port)) return -1;
     int fd = p_dial(host, port, 1, why, sizeof why);
-    if (fd < 0) { char m[140]; snprintf(m, sizeof m, "no %s", why); conn_send(from, F_PROBEA, 0, m, strlen(m)); return -1; }
+    if (fd < 0) { char m[140]; snprintf(m, sizeof m, "no %s", why); conn_send(from, ans, 0, m, strlen(m)); return -1; }
     int i = conn_alloc(fd, 1);
     if (i < 0) { p_close(fd); return -1; }
     conn_t *c = &G.c[i];
-    c->state = C_CONNECTING; c->probe_for = from + 1; c->fam = addr_fam(addr);
+    c->state = C_CONNECTING; c->probe_for = from + 1; c->probe_ans = ans; c->fam = addr_fam(addr);
     snprintf(c->addr, sizeof c->addr, "%s", addr);
     hs_init(&c->hs, 1, G.id.xsec, G.id.x, x);
     return 0;

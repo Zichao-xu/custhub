@@ -9,14 +9,14 @@
 #include <string.h>
 #include <stdarg.h>
 
-typedef struct { char name[32], code[8], key[48], addr[64], via[96], status[128], ver[16], host[64], plat[24], os[64], model[64]; int relay, rec, link, link4, link6, linku, self, punch, nat; long age; char addr6[80], tp[64], up[64]; } row_t;
+typedef struct { char name[32], code[8], key[48], addr[64], via[96], status[128], ver[16], host[64], plat[24], os[64], model[64]; int relay, rec, link, link4, link6, linku, self, punch, nat, mapped; long age; char addr6[80], tp[64], up[64]; } row_t;
 typedef struct { char code[8], key[48], from[80], host[64], plat[24], ver[16]; } pend_t;
 
 static row_t RW[MAXM]; static int nrw;
 static void set_info(row_t *r, const char *mi);
 static pend_t PD[32]; static int npd;
 static int mynat;                                         /* 本机 NAT 类型(ls 的 "NAT: …") */
-static char my6[200] = "", mycap[16] = "", mytp[200] = "", myup[200] = "";   /* 本机 IPv6 / 能力 / TCP、UDP 打洞(ls 的那几行) */        /* 本机能力(ls 的 "能力: …") */                            /* 本机 IPv6 那一行(ls 的 "IPv6: …") */
+static char my6[200] = "", mycap[32] = "", mytp[200] = "", myup[200] = "";   /* 本机 IPv6 / 能力 / TCP、UDP 打洞(ls 的那几行) */        /* 本机能力(ls 的 "能力: …") */                            /* 本机 IPv6 那一行(ls 的 "IPv6: …") */
 static char tdir[1200], tself[1200], me[64] = "?", info[200] = "", msg[600] = "", mykey[48] = "";
 static int unlocked, sel, top, rows = 24, cols = 80, msg_err;
 static int64_t t_ls, t_status, t_pend;
@@ -170,6 +170,7 @@ static void load_ls(void)
             if (up) sscanf(up + 11, "%63s", r->up);
             const char *v6 = strstr(ln, " IPv6=[");      /* IPv6 可达地址 */
             if (v6) sscanf(v6 + 6, "%79s", r->addr6);
+            r->mapped = strstr(ln, " 映射入口") != NULL;
             const char *nt = strstr(ln, " NAT=");         /* 自报的 NAT 类型 */
             if (nt) { char nc[16] = ""; sscanf(nt + 5, "%15s", nc); r->nat = nat_parse(nc); }
             snprintf(r->via, sizeof r->via, "%s", via); snprintf(r->status, sizeof r->status, "%s", st); snprintf(r->ver, sizeof r->ver, "%s", vr);
@@ -276,9 +277,9 @@ static void draw(void)
             cell(r->ver[0] ? r->ver : "-", 9);
             /* 能力: 每台按自己报的算(谁看都一样): 双栈 > 公网 > IPv6 > P2P(能打洞) > 跳转(只能中转) */
             int v4 = r->relay && addr_fam(r->addr) == 4, v6 = r->addr6[0] == '[';
-            const char *cap = r->self ? (mycap[0] ? mycap : "-") : !r->rec ? "-" : v4 && v6 ? "双栈" : v4 ? "公网" : v6 ? "IPv6" : r->punch ? "P2P" : "跳转";
+            const char *cap = r->self ? (mycap[0] ? mycap : "-") : !r->rec ? "-" : cap_name(v4 ? (r->mapped ? 2 : 1) : 0, v6, r->punch, 0);
             int nat = r->self ? mynat : r->nat; char capn[48];   /* 没有公网 IPv4 的后面带 NAT 类型, 同 inventory */
-            if (strcmp(cap, "-") && strcmp(cap, "公网") && strcmp(cap, "双栈") && nat >= 2) { snprintf(capn, sizeof capn, "%s(%s)", cap, nat_short(nat)); cap = capn; }
+            if (strcmp(cap, "-") && strncmp(cap, "公网", 6) && strncmp(cap, "双栈", 6) && nat >= 2) { snprintf(capn, sizeof capn, "%s(%s)", cap, nat_short(nat)); cap = capn; }
             cell(cap, 14);
             cell(conn, wcn);
             out("\x1b[0m\r\n");

@@ -222,6 +222,7 @@ static void split_info(const char *mi, char f[4][100])
 }
 
 static const char *cap_of(int v4, int v6, int punch, int json);
+static int my_v4(void);
 /* 能力栏: 没有公网 IPv4 的后面带上 NAT 类型, 比如 "IPv6(全锥)" "P2P(端口受限)" */
 static const char *cap_nat(int v4, int v6, int punch, int nat)
 {
@@ -230,11 +231,14 @@ static const char *cap_nat(int v4, int v6, int punch, int nat)
     snprintf(b, sizeof b, "%s(%s)", cap_of(v4, v6, punch, 0), nat_short(nat));
     return b;
 }
-static const char *cap_of(int v4, int v6, int punch, int json)
+/* v4: 0 = 没有 IPv4 入口, 1 = 固定公网, 2 = 映射公网(全锥 NAT 上保住的, 会变) */
+const char *cap_name(int v4, int v6, int punch, int json)
 {
-    if (json) return v4 && v6 ? "dualstack" : v4 ? "public" : v6 ? "ipv6" : punch ? "p2p" : "relay";
-    return v4 && v6 ? "双栈" : v4 ? "公网" : v6 ? "IPv6" : punch ? "P2P" : "跳转";
+    if (json) return v4 && v6 ? (v4 == 2 ? "dualstack_mapped" : "dualstack") : v4 ? (v4 == 2 ? "public_mapped" : "public") : v6 ? "ipv6" : punch ? "p2p" : "relay";
+    return v4 && v6 ? (v4 == 2 ? "双栈(映射)" : "双栈") : v4 ? (v4 == 2 ? "公网(映射)" : "公网") : v6 ? "IPv6" : punch ? "P2P" : "跳转";
 }
+static const char *cap_of(int v4, int v6, int punch, int json) { return cap_name(v4, v6, punch, json); }
+static int my_v4(void) { return G.r4 ? 1 : G.r4m ? 2 : 0; }
 
 /* 目标表达式: 逗号分开的名字或分组; 分组按机器自报的平台: @all @online @win @win7 @linux @android @mac(都不含本机)
  * 返回 0 时 out = "A-2 A-7"; 失败返回 -1, out = "ERR 原因" */
@@ -302,9 +306,9 @@ void inventory_text(buf_t *o, int json)
         int c = self ? -1 : conn_by_peer(m->ed);
         long age = r ? (long)((now - r->rx_ms) / 1000) : -1;
         int online = self || c >= 0 || (r && age < 150);
-        int v4 = self ? G.r4 : r && r->relay && addr_fam(r->addr) == 4, v6 = self ? G.r6 : r && r->addr6[0] == '[';
+        int v4 = self ? my_v4() : r && r->relay && addr_fam(r->addr) == 4 ? (r->mapped ? 2 : 1) : 0, v6 = self ? G.r6 : r && r->addr6[0] == '[';
         int punch = self ? (G.punch[0] || G.upunch[0]) : r && (r->punch[0] || r->upunch[0]);
-        const char *addr = self ? (G.r4 ? relay_addr() : "") : r && r->relay ? r->addr : "";
+        const char *addr = self ? (G.r4 ? relay_addr() : G.r4m ? G.map_addr : "") : r && r->relay ? r->addr : "";
         char link[160] = "";
         if (c >= 0) snprintf(link, sizeof link, "%s %dms %s", G.c[c].udp ? "UDP" : G.c[c].fam == 6 ? "TCP IPv6" : "TCP IPv4", G.c[c].rtt, G.c[c].addr);
         else if (!self && online) { int k = route(m->ed, NULL, 0); if (k >= 0) snprintf(link, sizeof link, "经 %s", name_of(G.c[k].peer)); }
@@ -354,7 +358,7 @@ void netcheck_json(buf_t *o)
 {
     char ips[16][48], tp[200], up[200], v6[64]; int ni = p_local_ipv4s(ips, 16);
     add(o, "{\"name\":"); json_str(o, G.name);
-    add(o, ",\"capability\":\"%s\",\"local_addrs\":[", G.r4 && G.r6 ? "dualstack" : G.r4 ? "public" : G.r6 ? "ipv6" : G.punch[0] || G.upunch[0] ? "p2p" : "relay");
+    add(o, ",\"capability\":\"%s\",\"local_addrs\":[", cap_of(my_v4(), G.r6, G.punch[0] || G.upunch[0], 1));
     for (int k = 0; k < ni; k++) { if (k) add(o, ","); json_str(o, ips[k]); }
     add(o, "],\"tcp_in\":{\"ok\":%s,\"addr\":", G.r4 ? "true" : "false"); json_str(o, G.r4 ? relay_addr() : "");
     add(o, ",\"state\":"); json_str(o, G.port_state);
@@ -368,7 +372,8 @@ void netcheck_json(buf_t *o)
     add(o, ",\"tcp_state\":"); json_str(o, tp); add(o, ",\"udp_state\":"); json_str(o, up);
     add(o, "},\"nat\":{\"type\":\"%s\",\"map\":", nat_code(G.nat)); json_str(o, G.nat ? G.nat_map : "");
     add(o, ",\"why\":"); json_str(o, G.nat_why); add(o, ",\"alloc\":"); json_str(o, G.nat_alloc); add(o, ",\"tested_at\":%lld", (long long)(G.nat_at / 1000));
-    add(o, "},\"links\":[");
+    add(o, "}"); map_json(o);
+    add(o, ",\"links\":[");
     int first = 1;
     for (int i = 0; i < MAXC; i++) {
         conn_t *c = &G.c[i];
@@ -399,7 +404,7 @@ void ping_json(buf_t *o, const uint8_t ed[32])
 void netcheck_text(buf_t *o)
 {
     char ips[16][48], tp[200], up[200], v6[64]; int ni = p_local_ipv4s(ips, 16);
-    add(o, "本机 %s, 能力: %s\n", G.name, G.r4 && G.r6 ? "双栈" : G.r4 ? "公网" : G.r6 ? "IPv6" : G.punch[0] || G.upunch[0] ? "P2P" : "跳转");
+    add(o, "本机 %s, 能力: %s\n", G.name, cap_of(my_v4(), G.r6, G.punch[0] || G.upunch[0], 0));
     add(o, "本机地址:"); for (int k = 0; k < ni; k++) add(o, " %s", ips[k]); add(o, "%s\n", ni ? "" : " (没有)");
     add(o, "TCP 入站: %s\n", G.port_state[0] ? G.port_state : "检测中");
     add(o, "UDP 入站: %s\n", G.ufd < 0 ? "没开 UDP" : G.uin_state[0] ? G.uin_state : G.upnp_port ? "UPnP 没映射上 UDP" : "没有映射(连不进来的靠打洞)");
@@ -409,6 +414,7 @@ void netcheck_text(buf_t *o)
     punch_desc(tp, up, sizeof tp);
     add(o, "TCP 打洞: %s\nUDP 打洞: %s\n", tp, up);
     nat_text(o);
+    map_text(o);
     add(o, "直连:\n");
     for (int t = 0; t < G.trust.n; t++) {
         member_t *m = &G.trust.m[t]; char l[400] = ""; size_t ll = 0;
@@ -429,7 +435,7 @@ void ls_text(buf_t *o)
         member_by_ed(G.id.ed) ? "" : ", 还没被批准");
     add(o, "端口: %s\n", G.port_state[0] ? G.port_state : "检测中");
     if (G.port6_state[0]) add(o, "IPv6: %s\n", G.port6_state);
-    add(o, "能力: %s\n", G.r4 && G.r6 ? "双栈" : G.r4 ? "公网" : G.r6 ? "IPv6" : G.punch[0] || G.upunch[0] ? "P2P" : "跳转");   /* 本机自己的能力(界面用, 和别人从记录里算的一致) */
+    add(o, "能力: %s\n", cap_of(my_v4(), G.r6, G.punch[0] || G.upunch[0], 0));   /* 本机自己的能力(界面用, 和别人从记录里算的一致) */
     if (G.nat) add(o, "NAT: %s\n", nat_code(G.nat));
     if (!G.r4 && G.punch_port) add(o, "打洞: %s\n", G.punch[0] ? G.punch : "没有可用的打洞端点(还在查, 或对称型 NAT)");
     if (G.ufd >= 0 && G.uin_state[0]) add(o, "UDP 入站: %s\n", G.uin_state);
@@ -446,7 +452,7 @@ void ls_text(buf_t *o)
     }
     add(o, "链路:\n");
     for (int i = 0; i < MAXC; i++) if (G.c[i].state == C_UP)
-        add(o, "  %-10s %s %s\n", name_of(G.c[i].peer), G.c[i].udp ? "UDP" : G.c[i].punch ? "打洞" : G.c[i].initiator ? "出站" : "入站", G.c[i].addr);
+        add(o, "  %-10s %s %s\n", name_of(G.c[i].peer), G.c[i].udp ? "UDP" : G.c[i].hold ? "保映射" : G.c[i].punch ? "打洞" : G.c[i].initiator ? "出站" : "入站", G.c[i].addr);
     add(o, "位置记录:\n");
     int64_t now = now_ms();
     for (int i = 0; i < G.nr; i++) {
@@ -457,6 +463,7 @@ void ls_text(buf_t *o)
         if (r->punch[0]) { o->len--; add(o, " 打洞=%s\n", r->punch); }
         if (r->upunch[0]) { o->len--; add(o, " UDP打洞=%s\n", r->upunch); }
         if (r->nat) { o->len--; add(o, " NAT=%s\n", nat_code(r->nat)); }
+        if (r->mapped) { o->len--; add(o, " 映射入口\n"); }
     }
 }
 

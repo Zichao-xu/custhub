@@ -25,8 +25,8 @@ static void push(const char *name, const char *type, const char *from, const cha
 
 static const char *cap_now(const uint8_t ed[32], rec_t *r)
 {
-    int v4 = r && r->relay && addr_fam(r->addr) == 4, v6 = r && r->addr6[0] == '[', pu = r && (r->punch[0] || r->upunch[0]);
-    (void)ed; return v4 && v6 ? "dualstack" : v4 ? "public" : v6 ? "ipv6" : pu ? "p2p" : "relay";
+    int v4 = r && r->relay && addr_fam(r->addr) == 4 ? (r->mapped ? 2 : 1) : 0, v6 = r && r->addr6[0] == '[', pu = r && (r->punch[0] || r->upunch[0]);
+    (void)ed; return cap_name(v4, v6, pu, 1);
 }
 
 static int online_now(const uint8_t ed[32], rec_t *r)    /* 有直连, 或 150 秒内收到过它的记录(测试可用 CUSTHUB_ONLINE_S 改) */
@@ -103,7 +103,7 @@ int events_check(const char *name, const char *cond, const char *val, char *out,
     if (!strcmp(cond, "online")) y = on;
     else if (!strcmp(cond, "offline")) y = !on;
     else if (!strcmp(cond, "version")) y = on && r && val && val[0] && ver_cmp(r->ver, val) >= 0;
-    else if (!strcmp(cond, "reachable")) { const char *c = on ? cap_now(m->ed, r) : ""; y = !strcmp(c, "public") || !strcmp(c, "dualstack") || !strcmp(c, "ipv6"); }
+    else if (!strcmp(cond, "reachable")) { const char *c = on ? cap_now(m->ed, r) : ""; y = !strncmp(c, "public", 6) || !strncmp(c, "dualstack", 9) || !strcmp(c, "ipv6"); }
     else if (!strcmp(cond, "direct")) y = conn_by_peer(m->ed) >= 0;
     else { snprintf(out, cap, "ERR 不认识的条件 %s(有 online offline version reachable direct)", cond); return -1; }
     snprintf(out, cap, "%s", y ? "yes" : "no");

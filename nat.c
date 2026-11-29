@@ -255,7 +255,7 @@ void nat_tick(void)
     else if (G.lfd >= 0 && !G.relay_off && !hostport(G.lspec, lh, sizeof lh, &lp) && lp > 0 && lp < 65534) {
         /* 开着监听的: 固定用 监听端口 + 2, 本机防火墙放行它(和监听端口一样); 随机端口会被本机防火墙挡, 把全锥测成端口受限 */
         static int opened; port = lp + 2;
-        if (opened != port) { p_open_udp(port); opened = port; }
+        if (opened != port) { p_open_port(port, "udp", "custhub_nat"); opened = port; }
         fd = p_udp_bind(port); fixed = fd >= 0;
         if (fd < 0) fd = bind_rand(&port);
     } else fd = bind_rand(&port);

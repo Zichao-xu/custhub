@@ -139,6 +139,18 @@ int p_listen(const char *host, int port)
     return (int)s;
 }
 
+int p_listen_reuse(int port)
+{
+    struct sockaddr_in a; int one = 1;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return -1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);   /* 和 p_dial_from 一样: 同一端口共用 */
+    memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons((u_short)port);
+    if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 64)) { closesocket(s); return -1; }
+    p_nb((int)s);
+    return (int)s;
+}
+
 int p_accept(int lfd, char *peer, size_t pcap)
 {
     struct sockaddr_storage sa; int l = sizeof sa;
@@ -166,7 +178,7 @@ void p_open_firewall(int port)
     p_run(add, o, sizeof o, 20);
 }
 
-void p_open_udp(int port) { (void)port; }   /* 上面按程序放行了所有端口 */
+void p_open_port(int port, const char *proto, const char *tag) { (void)port; (void)proto; (void)tag; }   /* 上面按程序放行了所有端口 */
 
 int64_t now_ms(void) { return (int64_t)GetTickCount64(); }
 

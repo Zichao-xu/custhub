@@ -20,8 +20,8 @@
 #define MAXMSG    65535          /* 一条 Noise 消息 */
 #define CHUNK     16000          /* 一个 DATA 帧最多带的明文 */
 /* 本机支持的功能(记录里报给别人, |f=): 用到某个功能前先看对方有没有, 不按版本号猜(升级途中新旧混跑也不误判)
- * who: F_WHO 查映射  uprobe: UDP 入站验证  natf: 替别人测 NAT 过滤(F_UPROBE 带 alt = 另开端口发)  lanport: 服务 port:<局域网IP:端口>(替访客连本机局域网里的设备)  bench: 测速服务  file: 传文件服务  info: 远程只读查看  events: 事件 */
-#define FEATURES  "who,uprobe,bench,file,info,events,natf,lanport"
+ * who: F_WHO 查映射  uprobe: UDP 入站验证  natf: 替别人测 NAT 过滤(F_UPROBE 带 alt = 另开端口发)  lanport: 服务 port:<局域网IP:端口>(替访客连本机局域网里的设备)  mprobe: 替别人回连测映射入口(F_MPROBE)  bench: 测速服务  file: 传文件服务  info: 远程只读查看  events: 事件 */
+#define FEATURES  "who,uprobe,bench,file,info,events,natf,lanport,mprobe"
 #define WIN       (256 * 1024)   /* 每条流每个方向起步的在途额度(明文字节) */
 #define WINMAX    (8 * 1024 * 1024)   /* 收方把窗口长到的上限(高延迟线路: 延迟 x 带宽) */
 #define WINBUDGET (64L * 1024 * 1024) /* 所有流多给的窗口加起来的上限(防内存撑爆) */
@@ -75,6 +75,7 @@ typedef struct {
     char upunch[64];              /* 自报的 UDP 打洞端点(UDP 端口在公网上的映射) */
     char punch[64];               /* 自报的打洞端点(本机打洞端口在公网上的映射, 不同目的地映射不变时才报) */
     int nat;                      /* 自报的 NAT 类型(nat.c; 0 = 没报) */
+    int mapped;                   /* 自报的 IPv4 地址是映射入口(全锥 NAT 上保住的, 会变), 不是固定公网 */
     char eps[200];                /* 自报的局域网端点 "10.0.0.5:8444,192.168.1.2:8444"(多端点: 别人都试一遍, 同一局域网的自然直连) */   /* info: 平台|机器名|系统|机型(空格换成 _), 跟在版本后面用 | 隔开 */
     char line[800];
 } rec_t;
@@ -98,6 +99,8 @@ typedef struct {
     int closing;                  /* 1 = 发完就断, 不收任何帧; 3 = 名单外节点的报到链路: 发了名单, 再等一会儿它的回连测试请求 */
     int probe_for;                /* 回连测试的拨号(本机替别人测): 请求方链路下标 + 1; 0 = 不是 */
     int probe_in;                 /* 对方拨过来只为测本机端口: 握手完就断 */
+    int probe_ans;                /* 替别人测完回哪种帧: F_PROBEA / F_MPROBEA */
+    int hold;                     /* 保映射的链路(map.c): 从打洞端口拨到可达节点的长连接, 不参与去重 */
     member_t *pm;                 /* 对方在名单里的那一行(握手后); 访客链路上可达节点这边是 NULL */
     int guest;                    /* 访客链路(design-v3 §0 第 11 条: 通行证即入场券): 可达节点这边 = 对方是名单外的持证人; 发起方这边 = 本机以访客身份挂上 */
     pass_t gp;                    /* 可达节点这边: 访客出示的通行证(只转发到它 to 里的机器, 到期断开) */
@@ -109,7 +112,7 @@ typedef struct {
     uint32_t next_sid;
 } conn_t;
 
-enum { F_PING = 1, F_PONG, F_REC, F_TRUST, F_OPEN, F_DATA, F_FIN, F_CLOSE, F_CREDIT, F_PENDQ, F_PENDA, F_PROBE, F_PROBEA, F_WHO, F_WHOA, F_UPROBE };   /* F_UPROBE: 请对方往本机 UDP 入站地址发个包(验证 UDP 入站) */   /* F_WHO: 你看我是什么地址(查映射, 任何直连的成员都能答) */
+enum { F_PING = 1, F_PONG, F_REC, F_TRUST, F_OPEN, F_DATA, F_FIN, F_CLOSE, F_CREDIT, F_PENDQ, F_PENDA, F_PROBE, F_PROBEA, F_WHO, F_WHOA, F_UPROBE, F_MPROBE, F_MPROBEA };   /* F_MPROBE: 请对方拨本机的映射入口(整个地址), 回 F_MPROBEA "ok 地址" / "no 原因"(map.c) */   /* F_UPROBE: 请对方往本机 UDP 入站地址发个包(验证 UDP 入站) */   /* F_WHO: 你看我是什么地址(查映射, 任何直连的成员都能答) */
 enum { S_FREE, S_FWD, S_INIT, S_RESP };
 typedef struct {
     int kind, conn, pair, fd, up, lfin, rfin;
@@ -170,6 +173,8 @@ typedef struct {
     int net_gen; int64_t net_changed;   /* 本机网络变化(地址变了)的次数 / 时刻: 各处地址缓存跟着刷新 */
     int ufd; char upunch[64];     /* UDP 链路(udp.c): socket / 本机 UDP 打洞端点 */
     char punch[64]; int punch_port;   /* 打洞(punch.c): 本机打洞端点 / 本机打洞用的本地端口 */
+    int r4m; char map_addr[64];   /* 映射公网(map.c): IPv4 入口验证过、在公布 / 当前入口 "IP:端口" */
+    int64_t map_seen_ms, map_ok_ms;   /* 入口最后一次确认(保映射的链路问到)、最后一次回连验证通过(墙钟毫秒) */
     int nat; char nat_map[64], nat_why[360], nat_alloc[40]; int64_t nat_at;   /* nat_alloc: 端口分配规律 keep / seq:步长 / near:最小:最大 / rand:低-高 / ?(没测) / ""(锥型不测) */   /* NAT 类型(nat.c): 类型 / 测时的映射 / 依据 / 测的时刻(墙钟) */
     char ctl_token[33];           /* 控制口令牌: 每次启动随机生成, 写进 <目录>/ctl.token(只有 root / 管理员 / 本人读得到) */
 } g_t;
@@ -292,7 +297,17 @@ void join_line(char *out, size_t cap);                    /* app.c: 一行接入
 const char *upnp_lan_ip(void);
 void qual_probe_in(int from, const uint8_t *pl, size_t n);   /* 别人请本机替它测端口 */
 void qual_probe_ans(int from, const uint8_t *pl, size_t n);  /* 本机请别人测的结果 */
-int  probe_dial(const char *addr, const uint8_t x[32], int from);   /* link.c: 替 from 拨 addr, 握手证明是对方 */
+int  probe_dial(const char *addr, const uint8_t x[32], int from, int ans);   /* link.c: 替 from 拨 addr, 握手证明是对方; 结果用 ans 帧回 */
+int  link_hold(int fd, const uint8_t ed[32], const char *addr);   /* link.c: 保映射的出站链路(fd 已从打洞端口拨出) */
+void link_accept(int lfd);                                /* link.c: 收一个入站(映射入口的监听也走这里) */
+/* map.c: 映射公网(全锥 NAT 后面的节点自己保住一个 IPv4 映射当公网入口) */
+void map_tick(void);
+void map_reset(void);
+void map_who_ans(int from, const char *addr);
+void map_probe_in(int from, const uint8_t *pl, size_t n);
+void map_probe_ans(int from, const uint8_t *pl, size_t n);
+void map_text(buf_t *o);
+void map_json(buf_t *o);
 const char *name_of(const uint8_t ed[32]);
 /* pass.c 通行证模块(纯判断, design-v3 §0 第 11 条) */
 int  pass_parse(const char *text, size_t len, const uint8_t master[32], pass_t *p, char *why, size_t wcap);   /* 验签 + 解析; 0 好 */
@@ -365,6 +380,7 @@ int  cmd_ctl(const char *dir, const char *line);
 void ls_text(buf_t *o);
 void ping_text(buf_t *o, const uint8_t ed[32]);          /* custhub ping: 到对端的各条链路、延迟、现在走哪条 */
 void netcheck_text(buf_t *o);
+const char *cap_name(int v4, int v6, int punch, int json);   /* app.c: 能力名(v4: 0 没有 / 1 固定公网 / 2 映射公网) */
 void netcheck_json(buf_t *o);
 void ping_json(buf_t *o, const uint8_t ed[32]);
 void inventory_text(buf_t *o, int json);
