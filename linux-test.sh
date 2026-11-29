@@ -3,7 +3,7 @@
 #   不给套名 = 全部; 只挂本目录(放在哪里都能跑); 各套并行跑(JOBS=并行数), 改全局网络设置的单独跑
 #   SYS_ADMIN: nat-test 要建网络命名空间(模拟路由器)
 set -e
-ALL="purity pass-test test role-test v6-test lan-test punch-test nat-test map-test fwd-test udp-test net-test decentral-test file-test exec-test alerts-test sh-test upnp-test rel-test join-test admin-test group-test tui-test android-test"
+ALL="purity pass-test test role-test v6-test lan-test punch-test nat-test map-test fwd-test dht-test udp-test net-test decentral-test file-test exec-test alerts-test sh-test upnp-test rel-test join-test admin-test group-test tui-test android-test"
 if [ "${1:-}" != inside ]; then
   cd "$(dirname "$0")"
   [ $# -gt 0 ] || set -- $ALL

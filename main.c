@@ -39,7 +39,7 @@ int cmd_mesh(int argc, char **argv)
     const char *c = argc > 1 ? argv[1] : "";
     /* sh / connect / ls / code 的节点目录可以省: 第一个参数不是节点目录就用默认的(用户模式装过就用它) */
     static char *av2[64];
-    if (argc >= 2 && argc < 62 && (!strcmp(c, "sh") || !strcmp(c, "connect") || !strcmp(c, "ls") || !strcmp(c, "code") || !strcmp(c, "line") || !strcmp(c, "ping") || !strcmp(c, "netcheck") || !strcmp(c, "bench") || !strcmp(c, "send") || !strcmp(c, "pull") || !strcmp(c, "inventory") || !strcmp(c, "exec") || !strcmp(c, "log") || !strcmp(c, "watch") || !strcmp(c, "wait") || !strcmp(c, "alerts") || !strcmp(c, "expose") || !strcmp(c, "forward")) &&
+    if (argc >= 2 && argc < 62 && (!strcmp(c, "sh") || !strcmp(c, "connect") || !strcmp(c, "ls") || !strcmp(c, "code") || !strcmp(c, "line") || !strcmp(c, "ping") || !strcmp(c, "netcheck") || !strcmp(c, "bench") || !strcmp(c, "send") || !strcmp(c, "pull") || !strcmp(c, "inventory") || !strcmp(c, "exec") || !strcmp(c, "log") || !strcmp(c, "watch") || !strcmp(c, "wait") || !strcmp(c, "alerts") || !strcmp(c, "expose") || !strcmp(c, "forward") || !strcmp(c, "dht")) &&
         (argc == 2 || !is_node_dir(argv[2]))) {
         av2[0] = argv[0]; av2[1] = argv[1]; av2[2] = (char *)node_default();
         for (int i = 2; i < argc; i++) av2[i + 1] = argv[i];
@@ -97,6 +97,24 @@ int cmd_mesh(int argc, char **argv)
         if (JSON) return cmd_ctl(argv[2], l);
         for (int k = 0; k < 4; k++) { if (k) { p_sleep_ms(1000); printf("\n"); } if (cmd_ctl(argv[2], l)) return 1; fflush(stdout); }
         return 0;
+    }
+    if (!strcmp(c, "dht") && argc >= 3) {                /* DHT 兜底: custhub dht(本机发布状态) / dht get <名字> / dht selftest */
+        if (argc == 3) return cmd_ctl(argv[2], "DHT");
+        if (argc == 4 && !strcmp(argv[3], "selftest")) return cmd_dht_selftest();
+        if (argc == 5 && !strcmp(argv[3], "get")) {
+            static char t[MAXTEXT]; int fd = ctl_open_raw(argv[2]); size_t n = 0; long r;
+            if (fd < 0 || p_send(fd, "TRUST\n", 6) != 6) return 1;
+            while (n < sizeof t - 1 && (r = p_recv(fd, t + n, sizeof t - 1 - n)) > 0) n += (size_t)r;
+            p_close(fd); t[n] = 0;
+            char *sv = NULL;
+            for (char *ln = m_tok(t, "\n", &sv); ln; ln = m_tok(NULL, "\n", &sv)) {
+                char k[8], nm[32], kb[48]; uint8_t ed[32];
+                if (sscanf(ln, "%7s %31s %47s", k, nm, kb) == 3 && (!strcmp(k, "relay") || !strcmp(k, "node")) && !strcmp(nm, argv[4]) && b64_decode(kb, strlen(kb), ed, 32) == 32)
+                    return cmd_dht_get(ed, nm);
+            }
+            fprintf(stderr, "名单里没有 %s\n", argv[4]); return 1;
+        }
+        fprintf(stderr, "用法: custhub dht              本机在 DHT 里的发布状态\n       custhub dht get <名字>     从公共 DHT 查这台的入口(不经 custhub 网络)\n       custhub dht selftest       用临时钥匙往公共 DHT 放一条再取回来, 看通不通\n"); return 2;
     }
     if (!strcmp(c, "expose") && argc >= 3) {             /* 服务转发, 服务端: custhub expose [del] [<端口 | 局域网IP:端口>] */
         char l[200];
@@ -229,6 +247,7 @@ int cmd_mesh(int argc, char **argv)
             "  custhub expose <端口 | 局域网IP:端口>        开放本机服务(或本机局域网里的设备)给别人转发; expose del 收回; expose 列出\n"
             "  custhub forward <本地端口> <名字> <端口 | 局域网IP:端口> [--lan]   连本机端口 = 连那台的服务(常驻; 要它的 port 通行证)\n"
             "  custhub forward del <本地端口> | forward     收回 / 列出\n"
+            "  custhub dht [get <名字> | selftest]          本机在公共 DHT 的发布状态 / 从 DHT 查某台入口(网络不通时的兜底) / 测 DHT 通不通\n"
             "  custhub bench <名字> [秒]                  到这台的上传 / 下载速度(要有它的 shell 通行证; 默认各 5 秒)\n"
             "  custhub key pass --to <机器,…> [--for <人>] [--svc \"sh file info port:N\"] [--hours 2]\n"
             "                                             签通行证; 不写 --for 是给自己, 直接生效\n"

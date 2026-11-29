@@ -36,6 +36,7 @@ void p_open_firewall(int port);             /* 算可达开监听后放行入站
 void p_open_port(int port, const char *proto, const char *tag);   /* 再放行一个端口入站: proto "udp" / "tcp", tag 是规则名(OpenWrt uci 节名); NAT 检测 / 映射入口用; Windows 已按程序放行, 什么都不做 */
 
 /* UDP(UPnP 找路由器用) */
+int  p_resolve4(const char *host, char *ip, size_t cap);   /* 域名 → IPv4 字面地址(阻塞, 只在偶尔用: DHT 引导节点); 0 成功 */
 int  p_udp_open(void);                      /* 非阻塞 UDP socket; 失败 -1 */
 int  p_udp_sendto(int fd, const char *host, int port, const void *b, size_t n);   /* 0 成功 */
 long p_udp_recv(int fd, void *b, size_t cap); /* >0 字节数; P_AGAIN; P_FAIL */

@@ -301,6 +301,19 @@ int  probe_dial(const char *addr, const uint8_t x[32], int from, int ans);   /* 
 int  link_hold(int fd, const uint8_t ed[32], const char *addr);   /* link.c: 保映射的出站链路(fd 已从打洞端口拨出) */
 void link_accept(int lfd);                                /* link.c: 收一个入站(映射入口的监听也走这里) */
 /* map.c: 映射公网(全锥 NAT 后面的节点自己保住一个 IPv4 映射当公网入口) */
+/* dht.c: DHT 兜底(BEP44) */
+void dht_tick(int lonely);
+void dht_step(void);
+void dht_text(buf_t *o);
+int  dht_busy(void);
+int  dht_fd(void);
+int  dht_get_start(const uint8_t k[32], void (*done)(int));
+int  dht_put_start(const uint8_t k[32], const uint8_t sk[64], const char *v, int64_t seq, void (*done)(int));
+const char *dht_result(int64_t *seq);
+int  dht_puts_ok(void);
+void dht_sha1(const uint8_t *m, size_t n, uint8_t out[20]);
+int  cmd_dht_get(const uint8_t k[32], const char *name);
+int  cmd_dht_selftest(void);
 void map_tick(void);
 void map_reset(void);
 void map_who_ans(int from, const char *addr);

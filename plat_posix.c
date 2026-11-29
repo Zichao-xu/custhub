@@ -532,6 +532,16 @@ int p_stdout_write(const void *b, size_t n)
 char **p_args_utf8(int argc, char **argv) { (void)argc; return argv; }
 
 /* ---------- UDP ---------- */
+int p_resolve4(const char *host, char *ip, size_t cap)
+{
+    struct addrinfo hints, *ai = NULL;
+    memset(&hints, 0, sizeof hints); hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host, NULL, &hints, &ai) || !ai) return -1;
+    int r = inet_ntop(AF_INET, &((struct sockaddr_in *)ai->ai_addr)->sin_addr, ip, (socklen_t)cap) ? 0 : -1;
+    freeaddrinfo(ai);
+    return r;
+}
+
 int p_udp_open(void)
 {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);

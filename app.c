@@ -147,6 +147,7 @@ void ctl_io(int qi)
         } else pass_text(&o, NULL, 0);
         put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
     }
+    if (f >= 1 && !strcmp(cmd, "DHT")) { buf_t o = { 0 }; dht_text(&o); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return; }
     if (f >= 1 && !strcmp(cmd, "EXPOSE")) {             /* 服务转发, 服务端: EXPOSE [add|del <端口 | 局域网IP:端口>] */
         buf_t o = { 0 }; fwd_expose(&o, f >= 3 ? a : NULL, f >= 3 ? b : ""); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
     }
@@ -415,6 +416,7 @@ void netcheck_text(buf_t *o)
     add(o, "TCP 打洞: %s\nUDP 打洞: %s\n", tp, up);
     nat_text(o);
     map_text(o);
+    dht_text(o);
     add(o, "直连:\n");
     for (int t = 0; t < G.trust.n; t++) {
         member_t *m = &G.trust.m[t]; char l[400] = ""; size_t ll = 0;

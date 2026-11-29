@@ -438,6 +438,8 @@ void disc_tick(void)
     }
     if (any_up) G.last_up_ms = now;
     lonely_tick(any_up, now);
+    { const char *e = getenv("CUSTHUB_MESH_LONELY_S"); long ls = e ? atol(e) : 60;
+      dht_tick(!any_up && now - G.last_up_ms >= ls * 1000); }   /* DHT: 发布本机入口; 孤立时查别人的(dht.c) */
     b64_encode(G.id.ed, 32, b64);
     /* 地址: IPv4 可达报 IPv4, 只有 IPv6 可达报 IPv6; IPv6 另外跟在机器信息后面(|6=地址, 有 IPv6 出口但连不进来 = -) */
     static char v6[64]; static int has6, v6_gen; static int64_t v6_at;
