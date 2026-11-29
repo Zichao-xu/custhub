@@ -76,7 +76,7 @@ static int raw_send(conn_t *c, const uint8_t *m, size_t n)
 {
     uint8_t h[2] = { (uint8_t)(n >> 8), (uint8_t)n };
     if (buf_add(&c->out, h, 2) || buf_add(&c->out, m, n)) return -1;
-    c->last_tx = now_ms();
+    c->last_tx = now_ms(); c->txb += (int64_t)n + 2;
     return 0;
 }
 
@@ -337,7 +337,7 @@ static void conn_read(int i)
 void conn_feed(int i, const uint8_t *tmp, size_t r)
 {
     conn_t *c = &G.c[i];
-    c->last_rx = now_ms();
+    c->last_rx = now_ms(); c->rxb += (int64_t)r;
     if (buf_add(&c->in, tmp, r)) { conn_close(i, "内存不足"); return; }
     if (c->state == C_HS && !c->initiator && !c->udp && c->in.len >= 4 && !memcmp(c->in.p, "GET ", 4)) {   /* 普通 HTTP 下载(rel.c): 握手第一条的长度头不会是 "GE" */
         if (c->in.len > 4096) { conn_close(i, "HTTP 请求太长"); return; }
@@ -537,6 +537,25 @@ int listen_on(const char *spec)
     return p_listen(host, port);
 }
 
+/* 链路因为没回音被断时留一行线索: 哪种链路、活了多久、收发了多少、最后一次收到是多久前、身上挂着几条流; UDP 再看对方的包到底还来不来(来了 = KCP 卡在丢包重传, 不来 = 路断了 / 对方出口变了) */
+static void conn_diag(int i)
+{
+    conn_t *c = &G.c[i]; int64_t now = now_ms(); int ns = 0;
+    for (int k = 0; k < MAXS; k++) if (G.s[k].kind != S_FREE && G.s[k].conn == i) ns++;
+    char u[200] = ""; if (c->udp) udp_diag(c->udp - 1, u, sizeof u);
+    logf_("链路诊断 %s: %s %s, 活了 %.1f 秒, 收 %lld / 发 %lld 字节, 最后收到在 %.1f 秒前, 待发 %lld 字节, 流 %d 条%s%s",
+          name_of(c->peer), c->udp ? "UDP" : c->fam == 6 ? "TCP IPv6" : "TCP IPv4", c->addr, (now - c->born) / 1000.0, (long long)c->rxb, (long long)c->txb, (now - c->last_rx) / 1000.0, (long long)c->out.len, ns, u[0] ? "; " : "", u);
+}
+
+/* 测试用: CUSTHUB_TEST_CUT_BYTES=N 成员链路收发满 N 字节就掐断(模拟传到一半断线), CUSTHUB_TEST_CUTS=次数 最多掐几次(默认 3) */
+static int test_cut(conn_t *c)
+{
+    static int64_t at = -1; static int left = -1;
+    if (at < 0) { const char *e = getenv("CUSTHUB_TEST_CUT_BYTES"), *k = getenv("CUSTHUB_TEST_CUTS"); at = e ? atoll(e) : 0; left = k ? atoi(k) : 3; }
+    if (at <= 0 || left <= 0 || !c->pm || c->rxb + c->txb < at) return 0;
+    left--; return 1;
+}
+
 static void tick(void)
 {
     int64_t now = now_ms();
@@ -548,7 +567,8 @@ static void tick(void)
         if (c->guest && !c->initiator && wall_ms() / 1000 - PASSSKEW >= c->gp.until) { conn_close(i, "访客通行证到期"); continue; }
         if (c->closing == 3 && now - c->born > 5000) conn_finish(i);    /* 报到链路等不到测试请求: 发完就断 */
         if (c->closing) { if (now - c->born > (c->probe_in ? 3000 : 20000)) conn_close(i, "报到完成"); continue; }
-        if (now - c->last_rx > 9000) { conn_close(i, "9 秒没有回音"); continue; }
+        if (now - c->last_rx > 9000) { conn_diag(i); conn_close(i, "9 秒没有回音"); continue; }
+        if (test_cut(c)) { conn_close(i, "测试: 掐断链路"); continue; }
         if (G.net_changed && now - G.net_changed > 3000 && c->last_rx < G.net_changed && now - G.net_changed < 15000) { conn_close(i, "本机网络变了, 这条没回音"); continue; }
         if (now - c->last_tx > 3000 || now - c->ping_at > 5000) {   /* 心跳带时间戳(测延迟); 有流量时也每 5 秒一次 */
             uint8_t ts[8]; for (int k = 0; k < 8; k++) ts[k] = (uint8_t)(now >> (56 - 8 * k));

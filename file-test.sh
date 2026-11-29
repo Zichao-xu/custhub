@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 传文件(本机多进程): custhub send / pull; 放进目录、中文和空格路径、断了续传、内容核对、权限
+# 传文件(本机多进程): custhub send / pull; 放进目录、中文和空格路径、断了续传、同一次调用里断了自动重连、内容核对、权限
 set -uo pipefail
 cd "$(dirname "$0")"
 ./build.sh >/dev/null || exit 1
@@ -23,7 +23,7 @@ done
 echo "listen 127.0.0.1:$PR" >>"$T/r/conf"; echo "listen 127.0.0.1:$PX" >>"$T/x/conf"
 . ./testlib.sh
 mkpass "$T/master" "$T/x/pass" "$(cat "$T/x.pub")" all "file"
-$M run "$T/r" &
+$M run "$T/r" & rp=$!
 $M run "$T/x" &
 wait_for 15 sh -c "$M ls $T/x | sed -n '/^链路/,/^位置/p' | grep -q '^  r '"
 mkdir -p "$T/far" "$T/near"
@@ -56,7 +56,47 @@ ok "断在半截: 对方留着没收完的部分(${psz} 字节), 目标文件还
 o=$($M send "$T/x" "$T/big.bin" r "$T/far/" 2>&1)
 ok "再执行同一条命令: 接着续传, 收完内容一样, 临时文件清掉" 'echo "$o" | grep -q "接着上次的" && [ "$(sum "$T/far/big.bin")" = "$(sum "$T/big.bin")" ] && ! ls "$T"/far/big.bin.*.custhub-part >/dev/null 2>&1'
 
-echo "== 4 权限"
+echo "== 4 断了自动重连(同一次调用里传完)"
+restart_r(){ kill $rp 2>/dev/null; wait $rp 2>/dev/null; env "$@" $M run "$T/r" & rp=$!; wait_for 15 sh -c "$M ls $T/x | sed -n '/^链路/,/^位置/p' | grep -q '^  r '"; }
+cuts(){ grep -c "链路断开 x: 测试: 掐断链路" "$T/r.log"; }
+head -c 40000000 /dev/urandom >"$T/c4.bin"
+restart_r CUSTHUB_TEST_CUT_BYTES=6000000 CUSTHUB_TEST_CUTS=3
+c0=$(cuts)
+o=$(CUSTHUB_SEND_DELAY_MS=5 $M send --json "$T/x" "$T/c4.bin" r "$T/far/" 2>/dev/null)
+ok "send 中途链路被掐断 $(( $(cuts) - c0 )) 次: 一次调用就传完, 内容一样, 不留半截" '[ $(( $(cuts) - c0 )) -ge 2 ] && echo "$o" | grep -q "\"ok\":true" && [ "$(sum "$T/far/c4.bin")" = "$(sum "$T/c4.bin")" ] && ! ls "$T"/far/c4.bin.*.custhub-part >/dev/null 2>&1'
+ok "--json 报重连次数和每次接着传的位置(都在 0 和文件大小之间)" 'echo "$o" | python3 -c "import json,sys; j=json.loads(sys.stdin.read()); r=j[\"resumes\"]; sys.exit(0 if j[\"reconnects\"]>=2 and j[\"resumed_from\"]==0 and len(r)>=2 and all(0<x<40000000 for x in r) else 1)"'
+ok "对方每次重连都是按落盘大小续传, 没有两边一起写(没有内容对不上)" '[ $(grep -c "收 .*c4.bin(40000000 字节, 续传)" "$T/r.log") -ge 2 ] && ! grep -q "对不上" "$T/r.log"'
+cp "$T/c4.bin" "$T/far/c5.bin"
+restart_r CUSTHUB_TEST_CUT_BYTES=6000000 CUSTHUB_TEST_CUTS=3
+c0=$(cuts)
+o=$(CUSTHUB_PULL_DELAY_MS=5 $M pull --json "$T/x" "$T/near/" r "$T/far/c5.bin" 2>/dev/null)
+ok "pull 中途链路被掐断 $(( $(cuts) - c0 )) 次: 一次调用就拉完, 内容一样, 不留半截" '[ $(( $(cuts) - c0 )) -ge 2 ] && echo "$o" | grep -q "\"ok\":true" && echo "$o" | grep -qE "\"reconnects\":[2-9]" && [ "$(sum "$T/near/c5.bin")" = "$(sum "$T/c4.bin")" ] && ! ls "$T"/near/c5.bin.*.custhub-part >/dev/null 2>&1'
+restart_r CUSTHUB_TEST_CUT_BYTES=6000000 CUSTHUB_TEST_CUTS=2
+o=$(CUSTHUB_SEND_DELAY_MS=5 $M send "$T/x" "$T/c4.bin" r "$T/far/c6.bin" 2>&1)
+ok "人看的输出: 说了断了在重连、最后说清楚中途断了几次" 'echo "$o" | grep -q "次重连" && echo "$o" | grep -q "都自动接上了" && [ "$(sum "$T/far/c6.bin")" = "$(sum "$T/c4.bin")" ]'
+
+echo "== 5 一直连不上就放弃(有上限), 提示再执行一次"
+restart_r
+CUSTHUB_FILE_RETRIES=2 CUSTHUB_SEND_DELAY_MS=20 $M send "$T/x" "$T/c4.bin" r "$T/far/c7.bin" >"$T/o5" 2>&1 & sp=$!
+wait_for 20 sh -c "[ \$(stat -c %s $T/far/c7.bin.*.custhub-part 2>/dev/null || echo 0) -gt 3000000 ]"
+kill $rp 2>/dev/null; wait $rp 2>/dev/null; t5=$(date +%s)
+wait $sp; rc5=$?; t5=$(( $(date +%s) - t5 ))
+ok "对方没了: 重连 2 次后退出(${t5} 秒, 失败码), 提示再执行一次会接着传" '[ $rc5 -ne 0 ] && [ $t5 -le 30 ] && grep -q "自动重连了 2 次还是不通; 再执行一次同样的命令会接着传" "$T/o5"'
+restart_r
+o=$($M send "$T/x" "$T/c4.bin" r "$T/far/c7.bin" 2>&1)
+ok "对方回来后再执行一次: 接着续传, 内容一样" 'echo "$o" | grep -q "接着上次的" && [ "$(sum "$T/far/c7.bin")" = "$(sum "$T/c4.bin")" ]'
+
+echo "== 6 旧版本对端(没报 fresume): send 和以前一样不自动重连"
+restart_r CUSTHUB_TEST_NOFEAT=fresume CUSTHUB_TEST_CUT_BYTES=6000000 CUSTHUB_TEST_CUTS=1
+wait_for 15 sh -c "$M ctl $T/x 'FEAT r fresume' | grep -qx no"
+o=$(CUSTHUB_SEND_DELAY_MS=5 $M send --json "$T/x" "$T/c4.bin" r "$T/far/c8.bin" 2>/dev/null)
+ok "断了直接退出, 提示再执行一次, reconnects=0" 'echo "$o" | grep -q "\"ok\":false" && echo "$o" | grep -q "\"reconnects\":0" && echo "$o" | grep -q "再执行一次"'
+restart_r CUSTHUB_TEST_NOFEAT=fresume
+o=$($M send "$T/x" "$T/c4.bin" r "$T/far/c8.bin" 2>&1)
+ok "再执行一次: 照旧续传完" 'echo "$o" | grep -q "接着上次的" && [ "$(sum "$T/far/c8.bin")" = "$(sum "$T/c4.bin")" ]'
+restart_r
+
+echo "== 7 权限"
 mv "$T/x/pass" "$T/x/pass.off"
 o=$($M send "$T/x" "$T/a.bin" r "$T/far/c.bin" 2>&1); mv "$T/x/pass.off" "$T/x/pass"
 ok "没有 file / sh 通行证的被拒, 对方不留文件" '[ ! -e "$T/far/c.bin" ] && echo "$o" | grep -qE "拒绝|通行证"'

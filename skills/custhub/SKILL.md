@@ -39,8 +39,8 @@ custhub exec <目标> [--json] [--timeout 秒] -- 命令…
 custhub send <本机文件> <名字> <对方路径>     # 对方路径是目录(或以 / \ 结尾)就放进去、同名
 custhub pull <本机路径> <名字> <对方文件>     # 本机路径是目录就放进去
 ```
-一次一个文件; 断了再执行同一条命令会续传; 传完核对哈希, 对不上不留文件; 中文和空格路径都行。要 `file` 或 `sh` 通行证。
-加 `--json`: 只在最后打一行 `{op, ok, name, path, bytes, resumed_from, ms, error}`, 不刷进度。
+一次一个文件; 传到一半断了会在同一次调用里自动重连续传(换路照选, 连续 6 次没进度才放弃; send 要对方 ≥0.3.64, pull 对方哪个版本都行), 放弃了再执行同一条命令也会续传; 传完核对哈希, 对不上不留文件; 中文和空格路径都行。要 `file` 或 `sh` 通行证。
+加 `--json`: 只在最后打一行 `{op, ok, name, path, bytes, resumed_from, reconnects, resumes, ms, error}`(resumed_from = 开始时接着以前留下的位置, reconnects = 这次中途自动重连几次, resumes = 每次重连接着传的位置), 不刷进度。
 
 ## 网络和诊断(只读本机, 不用问)
 - `custhub ping <名字> [--json]`: 到它的每条直连(TCP IPv4/IPv6、UDP)和延迟, 走哪条

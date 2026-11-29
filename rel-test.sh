@@ -71,6 +71,7 @@ curl -fsS "$H/releases/latest/download/custhub3.seed" | head -1 | grep -qx "cust
 c=$(curl -s -o /dev/null -w '%{http_code}' "$H/releases/download/v0.0.1/custhub3-0.0.1-t1"); c2=$(curl -s -o /dev/null -w '%{http_code}' "$H/../r/node.key")
 [ "$c" = 404 ] && [ "$c2" = 404 ] && ok "HTTP: 不是最新版的、清单外的一律 404" || ng "HTTP 404: $c $c2"
 up a && ok "HTTP 之后链路照常" || ng "a 断了"
+! grep -q "取 custhub3.release: 校验没过" "$T"/r.log "$T"/a.log "$T"/b.log && ok "清单只是不比手上的新: 不记校验没过(不刷屏)" || ng "清单刷屏: $(grep -c 'custhub3.release: 校验没过' "$T"/[rab].log | tr '\n' ' ')"
 
 echo "== 4 灰度"
 publish 0.0.3 "a"

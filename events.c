@@ -12,7 +12,7 @@
 typedef struct { long id; int64_t wall; char name[32], type[16], from[40], to[40]; } ev_t;
 static ev_t E[MAXE]; static long next_id = 1;
 static void add_s(buf_t *o, const char *s) { buf_add(o, s, strlen(s)); }
-static struct { uint8_t ed[32]; int seen, online, linkk; char ver[16], cap[12]; int64_t off_since, behind_since; int off_told, behind_told; } S[MAXM];
+static struct { uint8_t ed[32]; int seen, online, linkk; char ver[16], cap[24];   /* cap 要装得下最长的 "dualstack_mapped"(装不下会被截短, 每次比都"变了", 每 2 秒刷一条) */ int64_t off_since, behind_since; int off_told, behind_told; } S[MAXM];
 
 static void push(const char *name, const char *type, const char *from, const char *to)
 {

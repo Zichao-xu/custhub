@@ -91,9 +91,21 @@ int mtrust_parse(const char *text, size_t len, trust_t *t, const uint8_t master[
 
 static void recompute_role(void) { }                  /* 可达节点不再由名单决定(qual.c 自检) */
 
+/* 本机报给别人的功能: FEATURES; 测试用 CUSTHUB_TEST_NOFEAT=功能 装成不支持它(模拟旧版本对端) */
+const char *my_feats(void)
+{
+    static char b[200]; static int done;
+    if (done) return b;
+    done = 1; snprintf(b, sizeof b, "%s", FEATURES);
+    const char *e = getenv("CUSTHUB_TEST_NOFEAT"); size_t n = e ? strlen(e) : 0;
+    char *p = n ? strstr(b, e) : NULL;
+    if (p && (p == b || p[-1] == ',') && (p[n] == ',' || !p[n])) { if (p[n]) memmove(p, p + n + 1, strlen(p + n + 1) + 1); else if (p > b) p[-1] = 0; else *p = 0; }
+    return b;
+}
+
 int has_feat(const uint8_t ed[32], const char *f)
 {
-    const char *list = !memcmp(ed, G.id.ed, 32) ? FEATURES : NULL;
+    const char *list = !memcmp(ed, G.id.ed, 32) ? my_feats() : NULL;
     rec_t *r = list ? NULL : rec_by_ed(ed);
     if (!list) list = r ? r->feats : "";
     size_t n = strlen(f);
@@ -424,7 +436,7 @@ static void lonely_tick(int any_up, int64_t now)
 void disc_tick(void)
 {
     int64_t now = now_ms();
-    char relays[160] = "", status[320] = "", body[700], b64[48];
+    char relays[160] = "", status[320] = "", body[900], b64[48];
     int any_up = 0;
     for (int m = 0; m < G.trust.n; m++)                  /* 挂在 = 本机所有直连的成员(主动连的、对方连来的、打洞的、UDP): 别人选路时可以经本机中转 */
         if (memcmp(G.trust.m[m].ed, G.id.ed, 32) && conn_by_peer(G.trust.m[m].ed) >= 0 && strlen(relays) + strlen(G.trust.m[m].name) + 2 < sizeof relays) {
@@ -462,8 +474,22 @@ void disc_tick(void)
     char pun[160] = ""; if (G.punch[0] && !G.r4) snprintf(pun, sizeof pun, "|p=%s", G.punch);
     if (G.upunch[0]) { size_t l = strlen(pun); snprintf(pun + l, sizeof pun - l, "|u=%s", G.upunch); }
     char nt[24] = ""; if (G.r4m && !G.r4) snprintf(nt, sizeof nt, "|m=1"); if (G.nat) { size_t l = strlen(nt); snprintf(nt + l, sizeof nt - l, "|n=%s", nat_code(G.nat)); }
-    snprintf(body, sizeof body, "%s %s %s %s %s|%s%s|f=%s%s%s%s", G.me_relay ? "relay" : "node",
-             G.r4 ? relay_addr() : G.r4m ? G.map_addr : G.r6 ? G.pub6 : "-", relays[0] ? relays : "-", status[0] ? status : "-", CH_VERSION, my_info(), nt, FEATURES, eps, pun, six);
+    /* 整条记录 = "rec <公钥> <序号> " + 正文 + " <签名>", 收方(各版本)最多收 799 字节: 正文最多 RECBODY; 超了先去掉状态里的 ":up"(和"挂在"重复), 还超就状态写 - */
+    for (int pass = 0; pass < 3; pass++) {
+        if (pass == 1) {                                 /* 只留没连上的 */
+            char only[320] = ""; for (int t = 0; t < G.nt; t++) if (conn_by_peer(G.t[t].ed) < 0) {
+                char why[100]; snprintf(why, sizeof why, "%s", G.t[t].why); clean(why);
+                char item[140]; snprintf(item, sizeof item, "%s%s:%s", only[0] ? "," : "", G.t[t].name, why);
+                strncat(only, item, sizeof only - strlen(only) - 1);
+            }
+            snprintf(status, sizeof status, "%s", only);
+        }
+        if (pass == 2) status[0] = 0;
+        int bn = snprintf(body, sizeof body, "%s %s %s %s %s|%s%s|f=%s%s%s%s", G.me_relay ? "relay" : "node",
+             G.r4 ? relay_addr() : G.r4m ? G.map_addr : G.r6 ? G.pub6 : "-", relays[0] ? relays : "-", status[0] ? status : "-", CH_VERSION, my_info(), nt, my_feats(), eps, pun, six);
+        if (bn >= 0 && bn <= RECBODY) break;
+        static int told; if (pass == 2 && !told++) logf_("位置记录太长(%d 字节), 状态和后面的字段可能不全", bn);
+    }
     if (strcmp(body, G.mybody) || now - G.mypub_ms > 20000) {
         uint64_t wall = (uint64_t)wall_ms();
         G.myseq = wall > G.myseq ? wall : G.myseq + 1;

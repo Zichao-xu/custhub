@@ -64,6 +64,7 @@ ok "x 自己的能力也是公网(映射)" 'X x $M netcheck "$T/x" | grep -q "^�
 ok "inventory 文字: 公网(映射)" 'X y $M inventory "$T/y" | grep -E "^x " | grep -q "公网(映射)"'
 ok "y 拨 x 的入口直连上了" 'wait_for 30 y_direct "198.51.100.10:$((PX+10))"'
 ok "netcheck --json 有 map 段(在公布、刚确认)" 'X x $M netcheck "$T/x" --json | python3 -c "import json,sys; m=json.load(sys.stdin)[\"map\"]; sys.exit(0 if m[\"published\"] and 0 <= m[\"confirmed_s_ago\"] < 90 else 1)"'
+sleep 6; ok "y 那边 x 的能力事件不刷屏(公网(映射)存得下, 不会每 2 秒报一次变了)" '[ $(grep -c "事件: x capability" "$T/y.log") -le 3 ]'
 
 echo "== 2 模拟重拨: rt 换公网 IP"
 X rt ip addr del 198.51.100.10/24 dev e0; X rt ip addr add 198.51.100.11/24 dev e0

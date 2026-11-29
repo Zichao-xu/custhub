@@ -99,6 +99,7 @@ static int take_line(buf_t *in, char *out, size_t cap)
     return 0;
 }
 
+static void recv_more(int k);
 static void head(int k)
 {
     fs_t *x = &F[k];
@@ -131,8 +132,8 @@ static void head(int k)
         int n = 0; for (size_t i = 0; i < x->in.len; i++) if (x->in.p[i] == '\n') n++;
         if (n < 3) return;
         take_line(&x->in, l1, sizeof l1); take_line(&x->in, l2, sizeof l2); take_line(&x->in, l3, sizeof l3);
-        long long sz; char hx[80];
-        if (sscanf(l1, "PUT %lld %79s", &sz, hx) != 2 || sz < 0 || strlen(hx) != 64 || !name_ok(l3) || !l2[0]) { fail(x, "请求不对"); return; }
+        long long sz; char hx[80], ag[16] = "";
+        if (sscanf(l1, "PUT %lld %79s %15s", &sz, hx, ag) < 2 || sz < 0 || strlen(hx) != 64 || !name_ok(l3) || !l2[0]) { fail(x, "请求不对"); return; }
         x->size = sz; snprintf(x->hash, sizeof x->hash, "%s", hx);
         target_of(l2, l3, x->path, sizeof x->path);
         if (p_isdir(x->path)) { fail(x, "对方这个路径是目录"); return; }
@@ -140,6 +141,10 @@ static void head(int k)
         snprintf(x->part, sizeof x->part, "%s.%s.custhub-part", pth, hh);
         /* 同一个半截文件还有旧的接收没结束(发送方刚被掐断、马上又发): 先关掉旧的(缓冲写盘), 再按落盘的大小续传, 不然两边一起往里写 */
         for (int j = 0; j < MAXF; j++) if (j != k && F[j].used && F[j].st == FS_RECV && !strcmp(F[j].part, x->part)) { logf_("传文件: %s 重新开始传, 关掉上一次没收完的", x->path); fclose_(j); }
+        if (!strcmp(ag, "again") && p_fsize(x->part) < 0 && p_fsize(x->path) == x->size) {   /* 同一次调用里重连: 上次其实收齐了、只是 DONE 没送到, 不再从头传 */
+            char th[65];
+            if (!hash_file(x->path, -1, NULL, th) && !strcmp(th, x->hash)) { char r[80]; snprintf(r, sizeof r, "OK %lld\nDONE\n", (long long)x->size); reply(x, r); x->st = FS_DONE; logf_("传文件: %s 上次已经收好了", x->path); return; }
+        }
         int64_t have = p_fsize(x->part);                  /* 续传: 同一个文件没收完的部分 */
         if (have < 0 || have > x->size) have = 0;
         crypto_blake2b_init(&x->h, 32);
@@ -150,6 +155,7 @@ static void head(int k)
         char r[80]; snprintf(r, sizeof r, "OK %lld\n", (long long)have); reply(x, r);
         logf_("传文件: 收 %s(%lld 字节%s)", x->path, (long long)x->size, have ? ", 续传" : "");
         x->st = FS_RECV;
+        if (x->got >= x->size) recv_more(k);             /* 空文件 / 上次已经全落盘: 不等数据, 直接收尾 */
         return;
     }
     if (x->in.len > 2048) fail(x, "请求不对");
@@ -158,7 +164,7 @@ static void head(int k)
 static void recv_more(int k)
 {
     fs_t *x = &F[k];
-    if (!x->in.len) return;
+    if (!x->in.len && x->got < x->size) return;
     size_t n = x->in.len;
     if ((int64_t)n > x->size - x->got) n = (size_t)(x->size - x->got);
     if (n && fwrite(x->in.p, 1, n, (FILE *)x->f) != n) { fail(x, "对方写盘失败(满了?)"); return; }
@@ -218,31 +224,73 @@ void file_tick(void)
 }
 
 /* ---------- 客户端(custhub send / pull) ---------- */
+/* 断了自动重连: 同一次调用里重新 CONNECT(路照常选: 直连 / 打洞 / 中转), 按对方已落盘的部分(send)或本机的 .custhub-part(pull)接着传;
+ *   连续 RETRIES 次一点进度都没有才放弃(有进度就清零), 每次之间退避 1, 2, 4 … 最多 15 秒; 放弃时照旧提示"再执行一次会接着传"
+ *   send 要对方报 fresume(它重发 PUT 时会先关掉旧的接收, 不会两边一起写); 对方没报就和以前一样, 断了只提示重来
+ *   pull 只靠本机的半截文件, 对方是哪个版本都能重连
+ *   卡住也算断: STALL 毫秒(默认 120 秒)一个字节都没动就断开重连 */
 /* 结果: 人看的写 stderr / stdout; --json 时只在最后打一行 JSON 到 stdout */
-static int JS; static char ERR_[400];
+static int JS, HOLD; static char ERR_[400];          /* HOLD: 尝试中的错误先不打, 最后放弃时才打 */
+static int RECON, EVER; static int64_t FROM0 = -1;  /* RECON: 这次调用里重连了几次; EVER: 连上过对方的 file 服务(一开始就连不上的不重试, 和以前一样马上报); FROM0: 第一次连上时从哪接着传(以前的调用留下的) */
+static char RES_[400];                               /* 每次重连接着传的位置, JSON 数组内容 */
 static int bad(const char *fmt, const char *a)
 {
     snprintf(ERR_, sizeof ERR_, fmt, a ? a : "");
     size_t n = strlen(ERR_); while (n && ERR_[n - 1] == '\n') ERR_[--n] = 0;
-    if (!JS) fprintf(stderr, "%s\n", ERR_);
+    if (!JS && !HOLD) fprintf(stderr, "%s\n", ERR_);
     return 1;
 }
-static int result(const char *op, int rc, const char *who, const char *path, int64_t bytes, int64_t from, int64_t t0)
+static int result(const char *op, int rc, const char *who, const char *path, int64_t bytes, int64_t t0)
 {
     if (!JS) return rc;
-    buf_t o = { 0 }; char h[200];
+    buf_t o = { 0 }; char h[600];
     int n = snprintf(h, sizeof h, "{\"op\":\"%s\",\"ok\":%s,\"name\":", op, rc ? "false" : "true"); buf_add(&o, h, (size_t)n); json_str(&o, who);
     buf_add(&o, ",\"path\":", 8); json_str(&o, path ? path : "");
-    n = snprintf(h, sizeof h, ",\"bytes\":%lld,\"resumed_from\":%lld,\"ms\":%lld,\"error\":", (long long)bytes, (long long)from, (long long)(now_ms() - t0)); buf_add(&o, h, (size_t)n);
+    n = snprintf(h, sizeof h, ",\"bytes\":%lld,\"resumed_from\":%lld,\"reconnects\":%d,\"resumes\":[%s],\"ms\":%lld,\"error\":", (long long)bytes, (long long)(FROM0 < 0 ? 0 : FROM0), RECON, RES_, (long long)(now_ms() - t0)); buf_add(&o, h, (size_t)n);
     if (rc) json_str(&o, ERR_); else buf_add(&o, "null", 4);
     buf_add(&o, "}\n", 2); fwrite(o.p, 1, o.len, stdout); buf_free(&o);
     return rc;
 }
 
-static int line_in(int fd, char *out, size_t cap)
+static int stall_ms(void) { const char *e = getenv("CUSTHUB_FILE_STALL_MS"); int v = e ? atoi(e) : 0; return v > 0 ? v : 120000; }
+static int retries(void) { const char *e = getenv("CUSTHUB_FILE_RETRIES"); int v = e ? atoi(e) : -1; return v >= 0 ? v : 6; }
+
+static int wait_fd(int fd, short ev, int ms)          /* 0 = 就绪(或对方关了 / 出错, 交给下一步的读写看) */
+{
+    int64_t end = now_ms() + ms;
+    for (;;) {
+        pfd_t p = { fd, ev, 0 };
+        int left = (int)(end - now_ms()); if (left <= 0) return -1;
+        int r = p_poll(&p, 1, left);
+        if (r > 0) return 0;
+        if (r < 0) return -1;
+    }
+}
+/* 全部写出; -1 = 断了或卡住 */
+static int put_all_fd(int fd, const void *b, size_t n, int ms)
+{
+    const uint8_t *p = b;
+    while (n) {
+        long w = p_send(fd, p, n);
+        if (w > 0) { p += w; n -= (size_t)w; continue; }
+        if (w != P_AGAIN || wait_fd(fd, P_OUT, ms)) return -1;
+    }
+    return 0;
+}
+/* 读一点; >0 字节数, 0 对方关 / 出错, -1 卡住 */
+static long get_some(int fd, void *b, size_t n, int ms)
+{
+    for (;;) {
+        long r = p_recv(fd, b, n);
+        if (r > 0) return r;
+        if (r == 0 || r == P_FAIL) return 0;
+        if (wait_fd(fd, P_IN, ms)) return -1;
+    }
+}
+static int line_in(int fd, char *out, size_t cap, int ms)
 {
     size_t k = 0; char c;
-    while (k < cap - 1) { long r = p_recv(fd, &c, 1); if (r <= 0) return -1; if (c == '\n') break; out[k++] = c; }
+    while (k < cap - 1) { if (get_some(fd, &c, 1, ms) <= 0) return -1; if (c == '\n') break; out[k++] = c; }
     out[k] = 0; return 0;
 }
 
@@ -259,68 +307,157 @@ static void progress(int64_t done, int64_t total, int64_t t0, int fin)
     if (fin) fprintf(stderr, "\n");
 }
 
+static int peer_has(const char *dir, const char *who, const char *feat)   /* 问本机守护: 对方报没报这个功能(老守护不认这条命令 = 没有) */
+{
+    int fd = ctl_open_raw(dir);
+    if (fd < 0) return 0;
+    char l[200]; int n = snprintf(l, sizeof l, "FEAT %s %s\n", who, feat);
+    if (p_send(fd, l, (size_t)n) != n) { p_close(fd); return 0; }
+    char r[16] = ""; size_t k = 0;
+    while (k < sizeof r - 1) { long g = p_recv(fd, r + k, 1); if (g <= 0 || r[k] == '\n') break; k++; }
+    r[k] = 0; p_close(fd);
+    return !strcmp(r, "yes");
+}
+
+/* 一次尝试的结果 */
+enum { X_DONE, X_FATAL, X_BROKE };
+static const char *quiet_open(const char *dir, const char *who, int *fd)    /* 连对方的 file 服务; 失败返回原因(重连时不往 stderr 刷守护的话) */
+{
+    int q = G.quiet; if (RECON) G.quiet = 1;
+    *fd = ctl_open(dir, who, "file");
+    G.quiet = q;
+    if (*fd < 0) return "连不上";
+    p_nb(*fd);
+    return NULL;
+}
+
+/* 断了之后: 要不要再来一次(有进度就清零计数); 等一会儿 */
+/* 进度按对方确认的算: send 看对方回的 OK <已落盘>, pull 看本机半截文件; 推进了就清零 */
+static int FAILS; static int64_t BESTC = -1;
+static int again(int64_t now_at, int64_t size, int can)
+{
+    if (!can || !EVER) return 0;
+    if (++FAILS > retries()) return 0;
+    int wait = 1000 << (FAILS - 1 < 4 ? FAILS - 1 : 4); if (wait > 15000) wait = 15000;
+    RECON++;
+    if (!JS) fprintf(stderr, "  %s; 已传 %lld / %lld MB, %d 秒后第 %d 次重连…\n", ERR_, (long long)(now_at >> 20), (long long)(size >> 20), wait / 1000, RECON);
+    p_sleep_ms(wait);
+    return 1;
+}
+/* 放弃: 断线类的补上"再执行一次会接着传"和重连了几次, 这时才把原因打出来 */
+static int give_up(int r)
+{
+    char e[400]; snprintf(e, sizeof e, "%s", ERR_);
+    if (r == X_BROKE) {
+        char *k = strstr(e, "(再执行一次"); if (!k) k = strstr(e, ", 再执行一次"); if (k) *k = 0;
+        if (RECON) snprintf(ERR_, sizeof ERR_, "%s(自动重连了 %d 次还是不通; 再执行一次同样的命令会接着传)", e, RECON);
+        else snprintf(ERR_, sizeof ERR_, "%s(再执行一次同样的命令会接着传)", e);
+    }
+    if (!JS) fprintf(stderr, "%s\n", ERR_);
+    return 1;
+}
+static void note_from(int64_t from)
+{
+    if (from > BESTC) { BESTC = from; FAILS = 0; }
+    if (FROM0 < 0) { FROM0 = from; return; }
+    size_t l = strlen(RES_); if (l + 24 < sizeof RES_) snprintf(RES_ + l, sizeof RES_ - l, "%s%lld", l ? "," : "", (long long)from);
+}
+
+static int send_once(const char *dir, const char *local, const char *who, const char *rpath, int64_t size, const char *hx, int64_t *done)
+{
+    int fd, st = stall_ms();
+    if (quiet_open(dir, who, &fd)) { bad("连不上 %s(不在线、没通行证, 或对方不支持传文件)", who); return X_BROKE; }
+    char h[1600]; int n = snprintf(h, sizeof h, "PUT %lld %s%s\n%s\n%s\n", (long long)size, hx, RECON ? " again" : "", rpath, base_of(local));
+    if (put_all_fd(fd, h, (size_t)n, st)) { p_close(fd); bad("发不出去%s", ""); return X_BROKE; }
+    char l[700]; l[0] = 0;
+    if (line_in(fd, l, sizeof l, st)) { p_close(fd); bad("对方没回话(连接断了?)%s", ""); return X_BROKE; }
+    if (strncmp(l, "OK ", 3)) { p_close(fd); bad("对方拒绝: %s", strncmp(l, "ERR ", 4) ? l : l + 4); return X_FATAL; }
+    int64_t from = atoll(l + 3); note_from(from); *done = from; EVER = 1;
+    void *f = p_fopen(local, "rb");
+    if (!f || p_fseek64(f, from)) { if (f) fclose((FILE *)f); p_close(fd); bad("读不了 %s", local); return X_FATAL; }
+    if (from && !JS) fprintf(stderr, RECON ? "  接着 %lld MB 续传\n" : "  接着上次的 %lld MB 续传\n", (long long)(from >> 20));
+    static uint8_t b[FCHUNK]; size_t r; int64_t t0 = now_ms();
+    const char *dly = getenv("CUSTHUB_SEND_DELAY_MS");   /* 测试用: 每块之间停一下, 好在半截掐断 */
+    while (*done < size && (r = fread(b, 1, sizeof b, (FILE *)f)) > 0) {
+        if (dly) p_sleep_ms(atoi(dly));
+        if (put_all_fd(fd, b, r, st)) { fclose((FILE *)f); p_close(fd); bad("传到一半断了(再执行一次同样的命令会接着传)%s", ""); return X_BROKE; }
+        *done += (int64_t)r; progress(*done, size, t0, 0);
+    }
+    fclose((FILE *)f); progress(*done, size, t0, 1);
+    /* 最后一段还在路上(窗口最大 8MB, 慢线路上要一会儿), 等确认给足时间; 断了守护会关这条连接, 不用干等 */
+    if (line_in(fd, l, sizeof l, st * 5)) { p_close(fd); bad("对方没回确认(连接断了?), 再执行一次会续传%s", ""); return X_BROKE; }
+    p_close(fd);
+    if (strcmp(l, "DONE")) { bad("对方: %s", strncmp(l, "ERR ", 4) ? l : l + 4); return X_FATAL; }
+    return X_DONE;
+}
+
 int cmd_send(const char *dir, const char *local, const char *who, const char *rpath, int json)
 {
     JS = json; int64_t T0 = now_ms();
     int64_t size = p_fsize(local);
-    if (size < 0) return result("send", bad(p_isdir(local) ? "%s 是目录(一次只传一个文件)" : "本机没有这个文件: %s", local), who, rpath, 0, 0, T0);
+    if (size < 0) return result("send", bad(p_isdir(local) ? "%s 是目录(一次只传一个文件)" : "本机没有这个文件: %s", local), who, rpath, 0, T0);
     char hx[65]; if (p_stderr_tty()) fprintf(stderr, "  核对用的哈希…\r");
-    if (hash_file(local, -1, NULL, hx)) return result("send", bad("读不了 %s", local), who, rpath, 0, 0, T0);
-    int fd = ctl_open(dir, who, "file");
-    if (fd < 0) return result("send", bad("连不上 %s(不在线、没通行证, 或对方不支持传文件)", who), who, rpath, 0, 0, T0);
-    char h[1600]; int n = snprintf(h, sizeof h, "PUT %lld %s\n%s\n%s\n", (long long)size, hx, rpath, base_of(local));
-    if (p_send(fd, h, (size_t)n) != n) return result("send", bad("发不出去%s", ""), who, rpath, 0, 0, T0);
-    char l[700]; l[0] = 0;
-    if (line_in(fd, l, sizeof l) || strncmp(l, "OK ", 3)) { p_close(fd); return result("send", bad("对方拒绝: %s", strncmp(l, "ERR ", 4) ? l : l + 4), who, rpath, 0, 0, T0); }
-    int64_t from = atoll(l + 3);
-    void *f = p_fopen(local, "rb");
-    if (!f || p_fseek64(f, from)) return result("send", bad("读不了 %s", local), who, rpath, 0, 0, T0);
-    if (from && !JS) fprintf(stderr, "  接着上次的 %lld MB 续传\n", (long long)(from >> 20));
-    static uint8_t b[FCHUNK]; size_t r; int64_t done = from, t0 = now_ms();
-    const char *dly = getenv("CUSTHUB_SEND_DELAY_MS");   /* 测试用: 每块之间停一下, 好在半截掐断 */
-    while ((r = fread(b, 1, sizeof b, (FILE *)f)) > 0) {
-        if (dly) p_sleep_ms(atoi(dly));
-        if (p_send(fd, b, r) != (long)r) { fclose((FILE *)f); return result("send", bad("传到一半断了(再执行一次同样的命令会接着传)%s", ""), who, rpath, done, from, T0); }
-        done += (int64_t)r; progress(done, size, t0, 0);
+    if (hash_file(local, -1, NULL, hx)) return result("send", bad("读不了 %s", local), who, rpath, 0, T0);
+    int can = peer_has(dir, who, "fresume");             /* 对方会先关旧的接收才敢重连; 不支持就和以前一样只来一次 */
+    int64_t done = 0; HOLD = 1;
+    for (;;) {
+        int r = send_once(dir, local, who, rpath, size, hx, &done);
+        if (r == X_DONE) break;
+        if (r == X_FATAL || !again(done, size, can)) return result("send", give_up(r), who, rpath, done, T0);
     }
-    fclose((FILE *)f); progress(done, size, t0, 1);
-    if (line_in(fd, l, sizeof l)) return result("send", bad("对方没回确认(连接断了?), 再执行一次会续传%s", ""), who, rpath, done, from, T0);
-    p_close(fd);
-    if (strcmp(l, "DONE")) return result("send", bad("对方: %s", strncmp(l, "ERR ", 4) ? l : l + 4), who, rpath, done, from, T0);
     if (!JS) printf("已发到 %s: %s\n", who, rpath);
-    return result("send", 0, who, rpath, size, from, T0);
+    if (RECON && !JS) fprintf(stderr, "  (中途断了 %d 次, 都自动接上了)\n", RECON);
+    return result("send", 0, who, rpath, size, T0);
+}
+
+static int pull_once(const char *dir, const char *local, const char *who, const char *rpath, char *path, size_t pcap, int64_t *sz, int64_t *done, char *want)
+{
+    int fd, st = stall_ms();
+    if (quiet_open(dir, who, &fd)) { bad("连不上 %s(不在线、没通行证, 或对方不支持传文件)", who); return X_BROKE; }
+    char h[1200]; int n = snprintf(h, sizeof h, "GET\n%s\n", rpath);
+    if (put_all_fd(fd, h, (size_t)n, st)) { p_close(fd); bad("发不出去%s", ""); return X_BROKE; }
+    char l[700] = "", hx[80], nm[400]; long long size;
+    if (line_in(fd, l, sizeof l, st)) { p_close(fd); bad("对方没回话(连接断了?)%s", ""); return X_BROKE; }
+    if (sscanf(l, "OK %lld %79s %399[^\n]", &size, hx, nm) != 3) { p_close(fd); bad("对方: %s", strncmp(l, "ERR ", 4) ? l : l + 4); return X_FATAL; }
+    if (want[0] && strcmp(want, hx)) { p_close(fd); bad("对方的文件在传的过程中变了(再执行一次会从头拉新的)%s", ""); return X_FATAL; }
+    snprintf(want, 65, "%s", hx); *sz = size; EVER = 1;
+    char part[1200];
+    target_of(local, nm, path, pcap);
+    snprintf(part, sizeof part, "%s.%.8s.custhub-part", path, hx);
+    int64_t have = p_fsize(part);
+    if (have < 0 || have > size) have = 0;
+    note_from(have); *done = have;
+    void *f = p_fopen(part, have ? "ab" : "wb");
+    if (!f) { p_close(fd); bad("本机写不了 %s", part); return X_FATAL; }
+    if (have && !JS) fprintf(stderr, RECON ? "  接着 %lld MB 续传\n" : "  接着上次的 %lld MB 续传\n", (long long)(have >> 20));
+    n = snprintf(h, sizeof h, "FROM %lld\n", (long long)have);
+    if (put_all_fd(fd, h, (size_t)n, st)) { fclose((FILE *)f); p_close(fd); bad("发不出去%s", ""); return X_BROKE; }
+    static uint8_t b[FCHUNK]; long r = 1; int64_t t0 = now_ms();
+    const char *dly = getenv("CUSTHUB_PULL_DELAY_MS");   /* 测试用: 每块之间停一下(收得慢, 对方也发得慢), 好在半截掐断 */
+    while (*done < size && (r = get_some(fd, b, sizeof b, st)) > 0) {
+        if (dly) p_sleep_ms(atoi(dly));
+        if ((int64_t)r > size - *done) r = (long)(size - *done);
+        if (fwrite(b, 1, (size_t)r, (FILE *)f) != (size_t)r) { fclose((FILE *)f); p_close(fd); bad("本机写盘失败%s", ""); return X_FATAL; }
+        *done += r; progress(*done, size, t0, 0);
+    }
+    fclose((FILE *)f); p_close(fd); progress(*done, size, t0, 1);
+    if (*done < size) { bad("传到一半断了(再执行一次同样的命令会接着传)%s", ""); return X_BROKE; }
+    char got[65];
+    if (hash_file(part, -1, NULL, got) || strcmp(got, hx)) { p_remove(part); bad("收到的内容和原文件对不上(已丢弃, 重传一次)%s", ""); return X_FATAL; }
+    if (p_replace(part, path)) { bad("收齐了但放不到 %s(被占用? 没权限?)", path); return X_FATAL; }
+    return X_DONE;
 }
 
 int cmd_pull(const char *dir, const char *local, const char *who, const char *rpath, int json)
 {
     JS = json; int64_t T0 = now_ms();
-    int fd = ctl_open(dir, who, "file");
-    if (fd < 0) return result("pull", bad("连不上 %s(不在线、没通行证, 或对方不支持传文件)", who), who, local, 0, 0, T0);
-    char h[1200]; int n = snprintf(h, sizeof h, "GET\n%s\n", rpath);
-    if (p_send(fd, h, (size_t)n) != n) return result("pull", bad("发不出去%s", ""), who, local, 0, 0, T0);
-    char l[700] = "", hx[80], nm[400];
-    long long size;
-    if (line_in(fd, l, sizeof l) || sscanf(l, "OK %lld %79s %399[^\n]", &size, hx, nm) != 3) { p_close(fd); return result("pull", bad("对方: %s", strncmp(l, "ERR ", 4) ? l : l + 4), who, local, 0, 0, T0); }
-    char path[1100], part[1200];
-    target_of(local, nm, path, sizeof path);
-    snprintf(part, sizeof part, "%s.%.8s.custhub-part", path, hx);
-    int64_t have = p_fsize(part);
-    if (have < 0 || have > size) have = 0;
-    void *f = p_fopen(part, have ? "ab" : "wb");
-    if (!f) return result("pull", bad("本机写不了 %s", part), who, path, 0, 0, T0);
-    if (have && !JS) fprintf(stderr, "  接着上次的 %lld MB 续传\n", (long long)(have >> 20));
-    n = snprintf(h, sizeof h, "FROM %lld\n", (long long)have);
-    if (p_send(fd, h, (size_t)n) != n) { fclose((FILE *)f); return result("pull", bad("发不出去%s", ""), who, path, 0, have, T0); }
-    static uint8_t b[FCHUNK]; long r; int64_t done = have, t0 = now_ms();
-    while (done < size && (r = p_recv(fd, b, sizeof b)) > 0) {
-        if (fwrite(b, 1, (size_t)r, (FILE *)f) != (size_t)r) { fclose((FILE *)f); return result("pull", bad("本机写盘失败%s", ""), who, path, done, have, T0); }
-        done += r; progress(done, size, t0, 0);
+    char path[1100] = "", want[65] = ""; int64_t size = 0, done = 0; HOLD = 1;
+    for (;;) {
+        int r = pull_once(dir, local, who, rpath, path, sizeof path, &size, &done, want);
+        if (r == X_DONE) break;
+        if (r == X_FATAL || !again(done, size, 1)) return result("pull", give_up(r), who, path[0] ? path : local, done, T0);
     }
-    fclose((FILE *)f); p_close(fd); progress(done, size, t0, 1);
-    if (done < size) return result("pull", bad("传到一半断了(再执行一次同样的命令会接着传)%s", ""), who, path, done, have, T0);
-    char got[65];
-    if (hash_file(part, -1, NULL, got) || strcmp(got, hx)) { p_remove(part); return result("pull", bad("收到的内容和原文件对不上(已丢弃, 重传一次)%s", ""), who, path, done, have, T0); }
-    if (p_replace(part, path)) return result("pull", bad("收齐了但放不到 %s(被占用? 没权限?)", path), who, path, done, have, T0);
     if (!JS) printf("已拉到本机: %s\n", path);
-    return result("pull", 0, who, path, size, have, T0);
+    if (RECON && !JS) fprintf(stderr, "  (中途断了 %d 次, 都自动接上了)\n", RECON);
+    return result("pull", 0, who, path, size, T0);
 }

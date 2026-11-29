@@ -228,7 +228,7 @@ static int job_verify(const char *part)
         rel_t r;
         if (n <= 0 || rel_parse(t, (size_t)n, &r)) return -1;
         /* 只收比手上新的: 版本更高, 或同一版本重新签发(比如修了 sha512); 不够新就换下一个来源 */
-        if (R.ver[0] && (ver_cmp(r.ver, R.ver) < 0 || (!ver_cmp(r.ver, R.ver) && r.signed_at <= R.signed_at))) return -1;
+        if (R.ver[0] && (ver_cmp(r.ver, R.ver) < 0 || (!ver_cmp(r.ver, R.ver) && r.signed_at <= R.signed_at))) return -2;   /* 不比手上的新: 正常(没有新版本), 不算校验失败 */
         return 0;
     }
     FILE *f = fopen(part, "rb");
@@ -245,8 +245,10 @@ static void src_finished(int ok)                        /* 当前来源结束: o
 {
     char part[420]; snprintf(part, sizeof part, "%s.part", J.dst);
     job_stop_src();
-    if (ok && !job_verify(part) && !p_replace(part, J.dst)) { job_done(1); return; }
-    if (ok) { logf_("取 %s: 校验没过, 换下一个来源", J.asset); remove(part); }
+    int v = ok ? job_verify(part) : -1;
+    if (ok && !v && !p_replace(part, J.dst)) { job_done(1); return; }
+    if (ok && v != -2) logf_("取 %s: 校验没过, 换下一个来源", J.asset);   /* 清单只是不比本机新: 不记(每 30 秒问一次, 记了就刷屏) */
+    if (ok) remove(part);
     J.si++;
     job_try();
 }

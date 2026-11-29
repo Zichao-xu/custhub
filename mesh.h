@@ -18,10 +18,11 @@
 #define MAXR      128            /* 位置记录 */
 #define MAXTEXT   (32 * 1024)    /* 名单文件 */
 #define MAXMSG    65535          /* 一条 Noise 消息 */
+#define RECBODY   640            /* 位置记录正文最长: 整条 = "rec "(4) + 公钥(44) + 序号(最多 20) + 签名(88) + 空格 + 正文 ≤ 799(rec_t.line 800, 各版本一样) */
 #define CHUNK     16000          /* 一个 DATA 帧最多带的明文 */
 /* 本机支持的功能(记录里报给别人, |f=): 用到某个功能前先看对方有没有, 不按版本号猜(升级途中新旧混跑也不误判)
- * who: F_WHO 查映射  uprobe: UDP 入站验证  natf: 替别人测 NAT 过滤(F_UPROBE 带 alt = 另开端口发)  lanport: 服务 port:<局域网IP:端口>(替访客连本机局域网里的设备)  mprobe: 替别人回连测映射入口(F_MPROBE)  bench: 测速服务  file: 传文件服务  info: 远程只读查看  events: 事件 */
-#define FEATURES  "who,uprobe,bench,file,info,events,natf,lanport,mprobe"
+ * who: F_WHO 查映射  uprobe: UDP 入站验证  natf: 替别人测 NAT 过滤(F_UPROBE 带 alt = 另开端口发)  lanport: 服务 port:<局域网IP:端口>(替访客连本机局域网里的设备)  mprobe: 替别人回连测映射入口(F_MPROBE)  fresume: 传文件同一次调用里断了重连续传(重发 PUT 时先关旧的接收; 带 again 时目标已经一样就直接 DONE)  bench: 测速服务  file: 传文件服务  info: 远程只读查看  events: 事件 */
+#define FEATURES  "who,uprobe,bench,file,info,events,natf,lanport,mprobe,fresume"
 #define WIN       (256 * 1024)   /* 每条流每个方向起步的在途额度(明文字节) */
 #define WINMAX    (8 * 1024 * 1024)   /* 收方把窗口长到的上限(高延迟线路: 延迟 x 带宽) */
 #define WINBUDGET (64L * 1024 * 1024) /* 所有流多给的窗口加起来的上限(防内存撑爆) */
@@ -109,6 +110,7 @@ typedef struct {
     hs_t hs; cs_t tx, rx;
     buf_t in, out;
     int64_t born, last_rx, last_tx;
+    int64_t rxb, txb;             /* 这条链路收 / 发的字节(诊断用) */
     uint32_t next_sid;
 } conn_t;
 
@@ -149,7 +151,7 @@ typedef struct {
     int pq_fd, pq_wait; int64_t pq_deadline; buf_t pq_out;   /* 控制口上等着的"待批准"查询 */
     conn_t c[MAXC]; stream_t s[MAXS]; target_t t[MAXT]; int nt; ctlq_t q[MAXQ];
     rec_t r[MAXR]; int nr;
-    uint64_t myseq; char mybody[700]; int64_t mypub_ms;
+    uint64_t myseq; char mybody[900]; int64_t mypub_ms;
     int64_t last_up_ms, last_fb_ms;
     int dump;                     /* 调试: 可达节点把转发的 DATA 原样追加到 dir/dump */
     /* 可达自检(qual.c, design-v3 §0 第 14 条) */
@@ -255,6 +257,7 @@ const char *hint_addr6(const uint8_t ed[32]);
 void hint_note6(const uint8_t ed[32], const char *addr6);   /* 同上, IPv6 那个 */
 size_t hints_text(char *o, size_t cap);
 int  hint_import(const char *line);                       /* "<公钥> <v4|-> [<v6>]" 记进地址簿, 返回新增 / 变了几个 */                  /* 种子里的 "hint <公钥> <地址>" 行(只含名单成员) */
+const char *my_feats(void);                              /* 本机报的功能(FEATURES, 测试可去掉一项) */
 int  has_feat(const uint8_t ed[32], const char *f);      /* 对方(或本机)报了支持这个功能 */
 int  ed_relay(const uint8_t ed[32]);                      /* 是可达节点: 自己在记录里声明了, 或名单里带地址(种子线索) */
 /* qual.c: 可达自检 */
@@ -278,6 +281,7 @@ int  udp_dial(const uint8_t ed[32], const char *addr);
 void udp_send_conn(int i);
 void udp_free(int s);
 void udp_raw(const char *addr, const void *b, size_t n);                             /* 打洞链路连通: 本机是应答方就转入等握手; 1 = 已处理 */
+void udp_diag(int s, char *out, size_t cap);           /* UDP 链路诊断: 收到的包数、最后一个多久前、KCP 积压 / 重传 */
 int  me_seed(void);                                      /* 上次就是可达的(地址簿里有本机) / 名单里带地址的老种子: 免观察、先收报到 */
 void upnp_tick(void);                                    /* upnp.c */
 /* rel.c: 发布物 + 自升级 */

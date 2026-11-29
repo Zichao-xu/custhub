@@ -1,4 +1,5 @@
 /* 控制口(只听 127.0.0.1): 应用层从这里用网络
+ *   FEAT <名字> <功能>\n → yes\n | no\n(对方位置记录里报没报这个功能)
  *   CONNECT <名字|公钥> <端口|sh>\n → OK\n 之后就是一条通到对方服务(本机端口 / shell)的字节流; 失败 ERR 原因\n
  *   LS\n                          → 本机视角的网络状态
  *   TRUST\n                       → 当前成员名单原文
@@ -106,6 +107,11 @@ void ctl_io(int qi)
         if (resolve(a, ed)) { put_str(fd, "ERR 名单里没有这个节点\n"); p_close(fd); return; }
         if (f >= 3 && !strcmp(b, "json")) ping_json(&o, ed); else ping_text(&o, ed);
         put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
+    }
+    if (f == 3 && !strcmp(cmd, "FEAT")) {               /* 对方报没报某个功能: FEAT <名字> <功能> → yes / no(传文件决定能不能断了重连) */
+        uint8_t ed[32];
+        if (resolve(a, ed)) { put_str(fd, "ERR 名单里没有这个节点\n"); p_close(fd); return; }
+        put_str(fd, has_feat(ed, b) ? "yes\n" : "no\n"); p_close(fd); return;
     }
     if (f >= 2 && !strcmp(cmd, "TARGETS")) {             /* 目标表达式 → 名字列表(custhub exec 用) */
         char out[2048]; put_str(fd, targets_resolve(q->line + 8, out, sizeof out) ? out : out); put_str(fd, "\n"); p_close(fd); return;
@@ -321,7 +327,7 @@ void inventory_text(buf_t *o, int json)
             add(o, ",\"capability\":\"%s\",\"addr\":", cap_of(v4, v6, punch, 1)); json_str(o, addr);
             add(o, ",\"nat\":\"%s\"", nat_code(self ? G.nat : r ? r->nat : 0));
             add(o, ",\"addr6\":"); json_str(o, self ? (G.r6 ? G.pub6 : "") : r && r->addr6[0] == '[' ? r->addr6 : "");
-            add(o, ",\"features\":"); json_str(o, self ? FEATURES : r ? r->feats : "");
+            add(o, ",\"features\":"); json_str(o, self ? my_feats() : r ? r->feats : "");
             add(o, ",\"last_seen_s\":%ld,\"link\":", self ? 0L : age);
             if (c >= 0) { add(o, "{\"kind\":\"%s\",\"addr\":", G.c[c].udp ? "udp" : G.c[c].fam == 6 ? "tcp6" : "tcp4"); json_str(o, G.c[c].addr); add(o, ",\"rtt_ms\":%d}", G.c[c].rtt); }
             else if (link[0]) { add(o, "{\"kind\":\"relay\",\"via\":"); json_str(o, link + 4); add(o, "}"); }

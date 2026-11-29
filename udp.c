@@ -13,7 +13,7 @@
 
 #define MAXU MAXC
 #define UMTU 1200
-static struct { int used, conn; ikcpcb *k; char addr[64]; uint32_t conv; } U[MAXU];
+static struct { int used, conn; ikcpcb *k; char addr[64]; uint32_t conv; long rxn; int64_t rx_ms; } U[MAXU];   /* rxn / rx_ms: 收到的 KCP 包数、最后一个的时间(诊断用) */
 static char ubind[16];
 
 static int loss_drop(void)                               /* 测试用: CUSTHUB_UDP_LOSS=百分比, 发出去的包按比例丢 */
@@ -57,6 +57,15 @@ static int u_new(uint32_t conv, const char *addr)
         return s;
     }
     return -1;
+}
+
+void udp_diag(int s, char *out, size_t cap)
+{
+    if (s < 0 || s >= MAXU || !U[s].used) { snprintf(out, cap, "UDP 会话已经没了"); return; }
+    ikcpcb *k = U[s].k; uint32_t mx = 0;
+    for (struct IQUEUEHEAD *q = k->snd_buf.next; q != &k->snd_buf; q = q->next) { struct IKCPSEG *g = iqueue_entry(q, struct IKCPSEG, node); if (g->xmit > mx) mx = g->xmit; }
+    if (U[s].rxn) snprintf(out, cap, "对方 UDP 包收到 %ld 个, 最后一个在 %.1f 秒前; KCP 待发 %d 段, 最多重传 %u 次, rto %d ms%s", U[s].rxn, (now_ms() - U[s].rx_ms) / 1000.0, ikcp_waitsnd(k), (unsigned)mx, (int)k->rx_rto, k->state ? ", 判死" : "");
+    else snprintf(out, cap, "对方 UDP 包一个都没收到; KCP 待发 %d 段", ikcp_waitsnd(k));
 }
 
 void udp_free(int s)
@@ -146,6 +155,7 @@ void udp_io(void)
             if (i < 0) { udp_free(s); continue; }
             U[s].conn = i;
         }
+        U[s].rxn++; U[s].rx_ms = now_ms();
         ikcp_input(U[s].k, (const char *)p, n - 1);
         drain(s);
     }
