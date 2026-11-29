@@ -10,19 +10,20 @@ T=$(mktemp -d); trap 'kill $(jobs -p) 2>/dev/null; pkill -f "$T/fwd.py" 2>/dev/n
 pass=0; fail=0
 ok(){ if eval "$2"; then pass=$((pass+1)); echo "  ✔ $1"; else fail=$((fail+1)); echo "  ✘ $1"; fi; }
 wait_for(){ local s=$1; shift; for _ in $(seq $((s*4))); do "$@" >/dev/null 2>&1 && return 0; sleep 0.25; done; return 1; }
-base=${PORT_BASE:-$((20000 + RANDOM % 20000))}; PR=$base PR6=$((base+1)) PX=$((base+2)) ECHO=$((base+3))
+base=${PORT_BASE:-$((20000 + RANDOM % 20000))}; PR=$base PR6=$((base+1)) PX=$((base+2)) ECHO=$((base+3)) PZ=$((base+4))
 export CUSTHUB_IP6=::1 CUSTHUB_MESH_OBS_S=3 CUSTHUB_MESH_PROBE_S=600
 
 ssh-keygen -q -t ed25519 -N '' -C master -f "$T/master"
-for n in r a; do mkdir -p "$T/$n"; $M keygen "$T/$n" >"$T/$n.pub"; done
-{ echo "custhub-mesh-trust 1"; echo "node r $(cat "$T/r.pub") 127.0.0.1:$PR"; echo "node a $(cat "$T/a.pub")"; echo "--end--"; } >"$T/d"
+for n in r a z; do mkdir -p "$T/$n"; $M keygen "$T/$n" >"$T/$n.pub"; done
+{ echo "custhub-mesh-trust 1"; echo "node r $(cat "$T/r.pub") 127.0.0.1:$PR"; echo "node a $(cat "$T/a.pub")"; echo "node z $(cat "$T/z.pub")"; echo "--end--"; } >"$T/d"
 ssh-keygen -q -Y sign -f "$T/master" -n custhub-mesh-trust "$T/d"; cat "$T/d" "$T/d.sig" >"$T/t1"
-i=0; for n in r a; do i=$((i+1))
+i=0; for n in r a z; do i=$((i+1))
   printf 'master %s\nctl 127.0.0.1:%s\nallow %s\nlog %s\nupnp off\n' "$(cat "$T/master.pub")" $((base+10+i)) "$ECHO" "$T/$n.log" >"$T/$n/conf"
   cp "$T/t1" "$T/$n/trust"
 done
 printf 'listen 127.0.0.1:%s\nlisten6 [::1]:%s\nannounce6 [::1]:%s\n' $PR $PR6 $PX >>"$T/r/conf"
 echo "relay off" >>"$T/a/conf"
+echo "listen 0.0.0.0:$PZ" >>"$T/z/conf"
 cat >"$T/fwd.py" <<'EOF'
 import socket, sys, threading
 s = socket.socket(socket.AF_INET6); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("::1", int(sys.argv[1]))); s.listen(8)
@@ -93,6 +94,12 @@ B64R=$(cat "$T/r.pub")
 ok "a 的地址簿记下 r 的 IPv4 和 IPv6" 'grep -q "^$B64R 127.0.0.1:$PR \[::1\]:$PX$" "$T/a/peers"'
 $M key --dir "$T/r" seed --github o/r --out "$T/seed" 2>/dev/null
 ok "r 出的种子 hint 行带 IPv6" 'grep -q "^hint $B64R 127.0.0.1:$PR \[::1\]:$PX$" "$T/seed"'
+
+echo "== 6 本机眼下没有公网 IPv6 也照样监听所有 IPv6(拨号后才拿到的地址也连得进来)"
+CUSTHUB_IP6= $M run "$T/z" &
+wait_for 10 grep -q "监听 \[::\]:$PZ" "$T/z.log"
+ok "z(没有 IPv6 出口)监听 0.0.0.0 时也监听 [::]" 'grep -q "监听 \[::\]:$PZ" "$T/z.log"'
+ok "经 IPv6 连得上 z 的监听口" 'python3 -c "import socket,sys; socket.create_connection((\"::1\", int(sys.argv[1])), 3)" $PZ'
 
 echo "== 结果: 通过 $pass, 失败 $fail"
 [ $fail -eq 0 ] || { KEEP=1; tail -n 25 "$T"/*.log; }

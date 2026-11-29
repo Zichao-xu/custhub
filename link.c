@@ -554,7 +554,7 @@ static void tick(void)
     disc_pend_tick();
     qual_tick();
     punch_tick();
-    if (!G.relay_off && G.lfd < 0 && now - G.lretry_ms > 30000) { G.lretry_ms = now; relay_sync(); }
+    if (!G.relay_off && (G.lfd < 0 || G.lfd6 < 0) && now - G.lretry_ms > 30000) { G.lretry_ms = now; relay_sync(); }
     for (int q = 0; q < MAXQ; q++) if (G.q[q].fd > 0 && now - G.q[q].born > 5000) { p_close(G.q[q].fd); G.q[q].fd = 0; }
 }
 
@@ -586,12 +586,16 @@ void relay_sync(void)
         p_close(G.lfd); G.lfd = -1;
         logf_("停止监听 %s", G.lspec); G.lspec[0] = 0;
     }
-    char w6[80] = "", v6[64];                           /* 监听所有 IPv4 地址时也监听所有 IPv6(本机有 IPv6 才开得起来) */
+    char w6[80] = "";                                   /* 监听所有 IPv4 地址时也监听所有 IPv6: 不看本机眼下有没有公网 IPv6(拨号后才拿到的也要连得进来) */
+    static char w6_failed[80];                          /* 开不起来(内核关了 IPv6 / 指定的地址还没有)只记一次日志, 随 tick 半分钟重试 */
     if (G.relay_off) ;
     else if (G.listen6[0]) snprintf(w6, sizeof w6, "%s", G.listen6);
-    else if (!hostport(want, host, sizeof host, &port) && !strcmp(host, "0.0.0.0") && !local_ip6(v6, sizeof v6)) snprintf(w6, sizeof w6, "[::]:%d", port);
+    else if (!hostport(want, host, sizeof host, &port) && !strcmp(host, "0.0.0.0")) snprintf(w6, sizeof w6, "[::]:%d", port);
     if (G.lfd6 >= 0 && strcmp(w6, G.lspec6)) { p_close(G.lfd6); G.lfd6 = -1; logf_("停止监听 %s", G.lspec6); G.lspec6[0] = 0; }
-    if (w6[0] && G.lfd6 < 0 && (G.lfd6 = listen_on(w6)) >= 0) { snprintf(G.lspec6, sizeof G.lspec6, "%s", w6); logf_("监听 %s", w6); }
+    if (w6[0] && G.lfd6 < 0) {
+        if ((G.lfd6 = listen_on(w6)) >= 0) { snprintf(G.lspec6, sizeof G.lspec6, "%s", w6); logf_("监听 %s", w6); w6_failed[0] = 0; }
+        else if (strcmp(w6_failed, w6)) { snprintf(w6_failed, sizeof w6_failed, "%s", w6); logf_("监听 %s 失败(%s), 稍后再试", w6, p_strerr(p_lasterr())); }
+    }
     if (!want[0] || G.lfd >= 0) return;
     G.lfd = listen_on(want);
     if (G.lfd < 0) { logf_("监听 %s 失败, 稍后再试", want); return; }
