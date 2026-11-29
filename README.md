@@ -63,6 +63,19 @@ ssh -o ProxyCommand="custhub connect %h 22" A-2      # 对方有 sshd 时, 22 �
 
 `exec` 走 shell 服务（要 sh 通行证），可加 `--json`、`--timeout 秒`。输出去掉终端控制码；输出和退出码都一样的机器合成一组显示。全部退出码为 0 才返回 0。Windows 上命令交给 `cmd.exe /c`，代码页已切成 UTF-8。
 
+### 服务转发（把别的机器上的端口搬到本机）
+
+```sh
+custhub expose 8080                                  # 在服务端: 开放本机 8080
+custhub expose 192.168.1.10:80                       # 或开放本机局域网里的一台设备(路由器后面的 NAS 之类, 只认 IPv4 地址)
+custhub forward 18080 A-15 8080                      # 在访客端: 连本机 18080 = 连 A-15 的 8080(常驻, 重启照旧)
+custhub forward 18081 A-15 192.168.1.10:80 --lan     # --lan: 本机局域网里的别的设备也能用(默认只本机)
+custhub forward                                      # 列出: 监听状态、连过几次、最近一次的结果(拒绝会写原因)
+custhub forward del 18080 / custhub expose del 8080  # 收回(已经连着的不断)
+```
+
+流量自动走最好的路：IPv6 直连、打洞、UDP，都不行就经可达节点中转（端到端加密，中转看不到内容）。每条连接都带访客的通行证，服务是 `port:<端口>` 或 `port:<局域网IP:端口>`（`port:*` 都行），没有就被拒。开放和转发都写进 conf（`allow`、`forward` 行）。只做 TCP。
+
 ### 传文件
 
 ```sh
@@ -236,6 +249,7 @@ dist/release.sh <owner>/<repo> [--dry]               # 只发版: 编、签发�
 | `punch-test.sh` | TCP 打洞：查映射、端点随位置记录传开、两台不可达的同时拨直连（iptables 丢 RST 模拟 NAT） |
 | `udp-test.sh` | UDP 链路：查映射、打洞、KCP 上跑握手和帧；丢 20% 的包 1MB 原样到达 |
 | `v6-test.sh` | 双栈：IPv4、IPv6 分开算可达；两条链路热备，优先 IPv6，断了马上走 IPv4 |
+| `fwd-test.sh` | 服务转发：开放端口 / 局域网设备、本机端口转过去（含 1MB）、没开放 / 收回 / 没通行证被拒并写原因、重启后转发还在 |
 | `nat-test.sh` | 网络命名空间搭模拟路由器：全锥 / 地址受限 / 端口受限 / 对称 / 没有 NAT 各判一遍，别的机器 `inventory` 看到的一样 |
 | `net-test.sh` | 心跳测延迟、`ping` / `netcheck`、网络变化马上重连、高延迟下窗口自动调整 |
 | `decentral-test.sh` | 去中心化：唯一的可达节点关掉后经不可达节点中转；新机器向不可达节点报到 |
@@ -260,7 +274,7 @@ dist/release.sh <owner>/<repo> [--dry]               # 只发版: 编、签发�
 | 给人和 AI 的工具 | `exec.c`（多台跑命令）`file.c`（传文件）`bench.c`（测速）`info.c`（只读查看）`events.c`（事件、告警） |
 | 服务（shell / 端口 / 取包） | `svc.c` `sh.c` `rel.c` |
 | 通行证 | `pass.c` |
-| 连通（链路、转发、找人、自检、打洞、NAT 类型、UDP、UPnP） | `link.c` `hop.c` `disc.c` `qual.c` `punch.c` `nat.c` `udp.c` `upnp.c` |
+| 连通（链路、转发、找人、自检、打洞、NAT 类型、UDP、UPnP） | `link.c` `hop.c` `disc.c` `qual.c` `punch.c` `nat.c` `udp.c` `fwd.c` `upnp.c` |
 | 身份（握手、签名、口令派生） | `noise.c` `sig.c` `sshsig.c` `kdf.c` `b64.c` |
 | 部署 / 管理端 | `join.c` `key.c` |
 | 公用 | `util.c` |

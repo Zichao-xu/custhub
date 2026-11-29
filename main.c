@@ -39,7 +39,7 @@ int cmd_mesh(int argc, char **argv)
     const char *c = argc > 1 ? argv[1] : "";
     /* sh / connect / ls / code 的节点目录可以省: 第一个参数不是节点目录就用默认的(用户模式装过就用它) */
     static char *av2[64];
-    if (argc >= 2 && argc < 62 && (!strcmp(c, "sh") || !strcmp(c, "connect") || !strcmp(c, "ls") || !strcmp(c, "code") || !strcmp(c, "line") || !strcmp(c, "ping") || !strcmp(c, "netcheck") || !strcmp(c, "bench") || !strcmp(c, "send") || !strcmp(c, "pull") || !strcmp(c, "inventory") || !strcmp(c, "exec") || !strcmp(c, "log") || !strcmp(c, "watch") || !strcmp(c, "wait") || !strcmp(c, "alerts")) &&
+    if (argc >= 2 && argc < 62 && (!strcmp(c, "sh") || !strcmp(c, "connect") || !strcmp(c, "ls") || !strcmp(c, "code") || !strcmp(c, "line") || !strcmp(c, "ping") || !strcmp(c, "netcheck") || !strcmp(c, "bench") || !strcmp(c, "send") || !strcmp(c, "pull") || !strcmp(c, "inventory") || !strcmp(c, "exec") || !strcmp(c, "log") || !strcmp(c, "watch") || !strcmp(c, "wait") || !strcmp(c, "alerts") || !strcmp(c, "expose") || !strcmp(c, "forward")) &&
         (argc == 2 || !is_node_dir(argv[2]))) {
         av2[0] = argv[0]; av2[1] = argv[1]; av2[2] = (char *)node_default();
         for (int i = 2; i < argc; i++) av2[i + 1] = argv[i];
@@ -97,6 +97,23 @@ int cmd_mesh(int argc, char **argv)
         if (JSON) return cmd_ctl(argv[2], l);
         for (int k = 0; k < 4; k++) { if (k) { p_sleep_ms(1000); printf("\n"); } if (cmd_ctl(argv[2], l)) return 1; fflush(stdout); }
         return 0;
+    }
+    if (!strcmp(c, "expose") && argc >= 3) {             /* 服务转发, 服务端: custhub expose [del] [<端口 | 局域网IP:端口>] */
+        char l[200];
+        if (argc == 3) return cmd_ctl(argv[2], "EXPOSE");
+        if (argc == 4 && strcmp(argv[3], "del")) { snprintf(l, sizeof l, "EXPOSE add %s", argv[3]); return cmd_ctl(argv[2], l); }
+        if (argc == 5 && !strcmp(argv[3], "del")) { snprintf(l, sizeof l, "EXPOSE del %s", argv[4]); return cmd_ctl(argv[2], l); }
+        fprintf(stderr, "用法: custhub expose <端口 | 局域网IP:端口>   开放给别人经 custhub forward 用\n       custhub expose del <端口 | 局域网IP:端口>   收回\n       custhub expose            列出\n"); return 2;
+    }
+    if (!strcmp(c, "forward") && argc >= 3) {            /* 服务转发, 访客: custhub forward <本地端口> <机器> <端口 | 局域网IP:端口> [--lan] */
+        char l[260]; int lan = 0, w = 3;
+        for (int k = 3; k < argc; k++) { if (!strcmp(argv[k], "--lan")) lan = 1; else argv[w++] = argv[k]; }
+        argc = w;
+        if (argc == 3) return cmd_ctl(argv[2], "FWD");
+        if (argc == 5 && !strcmp(argv[3], "del")) { snprintf(l, sizeof l, "FWD del %s", argv[4]); return cmd_ctl(argv[2], l); }
+        if (argc == 6 && atoi(argv[3]) > 0) { snprintf(l, sizeof l, "FWD add %s:%d %s %s", lan ? "0.0.0.0" : "127.0.0.1", atoi(argv[3]), argv[4], argv[5]); return cmd_ctl(argv[2], l); }
+        fprintf(stderr, "用法: custhub forward <本地端口> <机器> <端口 | 局域网IP:端口> [--lan]   连本机端口 = 连那台的服务(常驻)\n"
+                        "       --lan: 本机局域网里的别的设备也能用(默认只本机)\n       custhub forward del <本地端口>   收回\n       custhub forward            列出\n"); return 2;
     }
     if (argc == 3 && !strcmp(c, "netcheck")) return cmd_ctl(argv[2], JSON ? "NETCHECK json" : "NETCHECK");
     if (argc == 4 && !strcmp(c, "netcheck")) return cmd_info(argv[2], argv[3], JSON ? "info:netcheck:json" : "info:netcheck");   /* 看别的机器的 netcheck(只读; 要 info 或 sh 通行证) */
@@ -209,6 +226,9 @@ int cmd_mesh(int argc, char **argv)
             "  custhub watch [--json] [--notify]           持续看事件(上线、离线、版本、能力、直连); --notify 离线太久、版本卡住、能力变差时弹通知\n"
             "  custhub alerts on|off|status                这台电脑、当前用户: 登录时自动后台看着, 有问题弹通知\n"
             "  custhub wait <名字> <online|offline|reachable|direct|version 版本> [--timeout 秒]   等到条件成立(返回 0), 超时返回 4\n"
+            "  custhub expose <端口 | 局域网IP:端口>        开放本机服务(或本机局域网里的设备)给别人转发; expose del 收回; expose 列出\n"
+            "  custhub forward <本地端口> <名字> <端口 | 局域网IP:端口> [--lan]   连本机端口 = 连那台的服务(常驻; 要它的 port 通行证)\n"
+            "  custhub forward del <本地端口> | forward     收回 / 列出\n"
             "  custhub bench <名字> [秒]                  到这台的上传 / 下载速度(要有它的 shell 通行证; 默认各 5 秒)\n"
             "  custhub key pass --to <机器,…> [--for <人>] [--svc \"sh file info port:N\"] [--hours 2]\n"
             "                                             签通行证; 不写 --for 是给自己, 直接生效\n"

@@ -147,6 +147,13 @@ void ctl_io(int qi)
         } else pass_text(&o, NULL, 0);
         put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
     }
+    if (f >= 1 && !strcmp(cmd, "EXPOSE")) {             /* 服务转发, 服务端: EXPOSE [add|del <端口 | 局域网IP:端口>] */
+        buf_t o = { 0 }; fwd_expose(&o, f >= 3 ? a : NULL, f >= 3 ? b : ""); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
+    }
+    if (f >= 1 && !strcmp(cmd, "FWD")) {                /* 服务转发, 访客: FWD [add <本地IP:端口> <机器> <端口 | 局域网IP:端口> | del <本地端口>] */
+        char x[64] = "", y[32] = "", z[96] = ""; sscanf(q->line, "%*s %*s %63s %31s %95s", x, y, z);
+        buf_t o = { 0 }; fwd_cmd(&o, f >= 2 ? a : NULL, x, y, z); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
+    }
     if (f >= 1 && !strcmp(cmd, "LS")) {
         buf_t o = { 0 }; ls_text(&o);
         put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;

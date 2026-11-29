@@ -89,7 +89,8 @@ static void init_fail(int si, const char *why)
 {
     stream_t *s = &G.s[si];
     char m[200]; int n = snprintf(m, sizeof m, "ERR %s\n", why);
-    if (s->fd >= 0 && p_send(s->fd, m, (size_t)n) < 0) { /* 客户端已走 */ }
+    if (s->fwd) fwd_note(s->fwd - 1, why);
+    else if (s->fd >= 0 && p_send(s->fd, m, (size_t)n) < 0) { /* 客户端已走 */ }
     logf_("连接 %s %s 失败: %s", name_of(s->dst), s->req, why);
     s_free(si);
 }
@@ -118,6 +119,15 @@ int hop_open_local(int fd, const uint8_t dst[32], const char *req)
     int si = s_alloc(S_INIT);
     if (si < 0) return -1;
     G.s[si].fd = fd; snprintf(G.s[si].req, sizeof G.s[si].req, "%s", req); memcpy(G.s[si].dst, dst, 32);
+    init_try(si);
+    return 0;
+}
+
+int hop_open_fwd(int fd, const uint8_t dst[32], const char *req, int k)
+{
+    int si = s_alloc(S_INIT);
+    if (si < 0) return -1;
+    G.s[si].fd = fd; G.s[si].fwd = k + 1; snprintf(G.s[si].req, sizeof G.s[si].req, "%s", req); memcpy(G.s[si].dst, dst, 32);
     init_try(si);
     return 0;
 }
@@ -162,7 +172,8 @@ static void ep_frame(int si, int type, const uint8_t *pl, size_t n)
                 init_fail(si, "对方身份不对"); return;
             }
             s->up = 1;
-            if (p_send(s->fd, "OK\n", 3) != 3) { st_close(si, "本地客户端已走"); return; }
+            if (s->fwd) fwd_note(s->fwd - 1, NULL);
+            else if (p_send(s->fd, "OK\n", 3) != 3) { st_close(si, "本地客户端已走"); return; }
             logf_("已连上 %s %s(经 %s%s)", name_of(s->dst), s->req, name_of(G.c[s->conn].peer), G.c[s->conn].fam == 6 ? ", IPv6" : "");
             return;
         }

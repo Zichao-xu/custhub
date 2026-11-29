@@ -20,8 +20,8 @@
 #define MAXMSG    65535          /* 一条 Noise 消息 */
 #define CHUNK     16000          /* 一个 DATA 帧最多带的明文 */
 /* 本机支持的功能(记录里报给别人, |f=): 用到某个功能前先看对方有没有, 不按版本号猜(升级途中新旧混跑也不误判)
- * who: F_WHO 查映射  uprobe: UDP 入站验证  natf: 替别人测 NAT 过滤(F_UPROBE 带 alt = 另开端口发)  bench: 测速服务  file: 传文件服务  info: 远程只读查看  events: 事件 */
-#define FEATURES  "who,uprobe,bench,file,info,events,natf"
+ * who: F_WHO 查映射  uprobe: UDP 入站验证  natf: 替别人测 NAT 过滤(F_UPROBE 带 alt = 另开端口发)  lanport: 服务 port:<局域网IP:端口>(替访客连本机局域网里的设备)  bench: 测速服务  file: 传文件服务  info: 远程只读查看  events: 事件 */
+#define FEATURES  "who,uprobe,bench,file,info,events,natf,lanport"
 #define WIN       (256 * 1024)   /* 每条流每个方向起步的在途额度(明文字节) */
 #define WINMAX    (8 * 1024 * 1024)   /* 收方把窗口长到的上限(高延迟线路: 延迟 x 带宽) */
 #define WINBUDGET (64L * 1024 * 1024) /* 所有流多给的窗口加起来的上限(防内存撑爆) */
@@ -121,6 +121,7 @@ typedef struct {
     long credit, unacked;         /* 还能发多少 / 已写给本地还没回额度的 */
     long win;                     /* 本机给对方的窗口(收方): 从 WIN 起, 本地消费得过来就翻倍, 最大 WINMAX */
     int tried[8], ntried;
+    int fwd;                      /* 服务转发(fwd.c)开的: 第几条 + 1; 本地连接是应用自己的, 不写控制口的 OK / ERR 那行 */
 } stream_t;
 
 typedef struct {
@@ -215,6 +216,15 @@ uint32_t conn_new_sid(int i);
 void hop_frame(int i, int type, uint32_t sid, const uint8_t *pl, size_t n);
 void hop_conn_down(int i);
 int  hop_open_local(int fd, const uint8_t dst[32], const char *req);
+int  hop_open_fwd(int fd, const uint8_t dst[32], const char *req, int k);   /* 服务转发: 同上, 结果报给 fwd_note */
+/* fwd.c: 服务转发 */
+void fwd_conf_line(const char *k, const char *v);
+int  fwd_lan_open(const char *spec, char *why, size_t wcap);
+void fwd_expose(buf_t *o, const char *op, const char *arg);
+void fwd_cmd(buf_t *o, const char *op, const char *a, const char *b, const char *c);
+void fwd_poll_add(pfd_t *p, int *np, int *map);
+void fwd_io(int k, short rev);
+void fwd_note(int k, const char *why);                   /* 转发的流: why NULL = 连上了, 否则失败原因 */
 void hop_poll_add(pfd_t *p, int *np, int *map);
 void hop_io(int si, short rev);
 int  route(const uint8_t dst[32], const int *avoid, int navoid);

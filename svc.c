@@ -44,6 +44,11 @@ int svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t ple
     if (!strncmp(req, "bench:", 6)) { int fd = bench_accept(req, why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strcmp(req, "file")) { int fd = file_accept(why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strncmp(req, "info:", 5)) { int fd = info_accept(req, why, wcap); if (fd >= 0) return fd; goto deny; }
+    if (!strncmp(req, "port:", 5) && strchr(req + 5, ':')) {   /* port:局域网IP:端口: 替访客连本机局域网里的设备(fwd.c) */
+        int fd = fwd_lan_open(req + 5, why, wcap);
+        if (fd >= 0) return fd;
+        goto deny;
+    }
     if (!strncmp(req, "port:", 5)) {
         char *e; long p = strtol(req + 5, &e, 10);
         if (e != req + 5 && !*e && p > 0 && p <= 65535) {

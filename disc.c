@@ -557,8 +557,9 @@ int mesh_conf_load(const char *dir)
         else if (!strcmp(k, "master")) have_master = !ssh_pub(v, G.master);
         else if (!strcmp(k, "allow")) {
             char *s2 = NULL;
-            for (char *x = m_tok(v, " ", &s2); x && G.nallow < 16; x = m_tok(NULL, " ", &s2)) G.allow[G.nallow++] = atoi(x);
+            for (char *x = m_tok(v, " ", &s2); x; x = m_tok(NULL, " ", &s2)) { if (strchr(x, ':')) fwd_conf_line("allow", x); else if (G.nallow < 16) G.allow[G.nallow++] = atoi(x); }
         }
+        else if (!strcmp(k, "forward")) fwd_conf_line("forward", v);
     }
     if (!have_master) { logf_("conf 里缺 master(主公钥)"); return -1; }
     static char tt[MAXTEXT];

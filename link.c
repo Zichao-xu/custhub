@@ -645,8 +645,8 @@ int mesh_run(const char *dir)
     }
     targets_sync();
     rel_start();
-    static pfd_t p[MAXC + MAXS + MAXQ + 2 * 16 + 8 + 8 + 8 + 8 + 8];
-    static int map[MAXC + MAXS + MAXQ + 2 * 16 + 8 + 8 + 8 + 8 + 8];
+    static pfd_t p[MAXC + MAXS + MAXQ + 2 * 16 + 8 + 8 + 8 + 8 + 8 + 16];
+    static int map[MAXC + MAXS + MAXQ + 2 * 16 + 8 + 8 + 8 + 8 + 8 + 16];
     for (;;) {
         int n = 0;
         if (G.lfd >= 0) { p[n].fd = G.lfd; p[n].ev = P_IN; map[n++] = -1; }
@@ -666,6 +666,7 @@ int mesh_run(const char *dir)
         info_poll_add(p, &n, map);
         rel_poll_add(p, &n, map);
         pkg_poll_add(p, &n, map);
+        fwd_poll_add(p, &n, map);
         int r = p_poll(p, n, udp_active() ? 20 : 300);   /* 有 UDP 链路: KCP 要 20ms 的节拍 */
         if (r < 0) { logf_("poll: %s", p_strerr(p_lasterr())); return 1; }
         for (int k = 0; r > 0 && k < n; k++) {
@@ -688,6 +689,7 @@ int mesh_run(const char *dir)
             else if (m >= 9000) info_io(m - 9000, rev);
             else if (m >= 8000) file_io(m - 8000, rev);
             else if (m >= 7000) bench_io(m - 7000, rev);
+            else if (m >= 6000) fwd_io(m - 6000, rev);
             else pkg_io(m - 5000, rev);
         }
         for (int i = 0; i < MAXC; i++) if (G.c[i].state != C_FREE && G.c[i].state != C_CONNECTING && G.c[i].out.len) conn_write(i);
