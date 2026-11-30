@@ -1,4 +1,4 @@
-/* 传文件(custhub send / pull): 对方内置 "file" 服务, 权限和 shell 一样(通行证里有 file 或 sh 都行)
+/* 传文件(custhub send / pull): 对方内置 "file" 服务(通行证里有 file 或 sh 都行; file + dir 行 = 只能在那个目录里, drop + dir = 只能往里投新文件)
  *   send:  客户端 "PUT <大小> <哈希>\n<对方路径>\n<文件名>\n"  → 服务端 "OK <从哪接着收>\n" | "ERR 原因\n"
  *          客户端发剩下的字节 → 服务端收齐、核对哈希、改名到位 → "DONE\n" | "ERR 原因\n"
  *   pull:  客户端 "GET\n<对方路径>\n" → 服务端 "OK <大小> <哈希> <文件名>\n" | "ERR 原因\n"
@@ -16,7 +16,8 @@
 #define FCHUNK 65536
 enum { FS_HEAD, FS_RECV, FS_SEND, FS_DONE };
 typedef struct {
-    int used, fd, st, get;
+    int used, fd, st, get, drop;  /* drop: 投递箱(通行证 svc 是 drop): 只能往 root 里放新文件, 不能取、不能覆盖 */
+    char root[1100];              /* 通行证 dir 行的真实路径: 只能在它里面(空 = 不限) */
     void *f; buf_t in, out;
     char path[1100], part[1200], hash[65];
     int64_t size, got, end;
@@ -62,14 +63,35 @@ static void target_of(const char *dst, const char *name, char *out, size_t cap)
 
 static int name_ok(const char *n) { return *n && strcmp(n, ".") && strcmp(n, "..") && !strchr(n, '/') && !strchr(n, '\\'); }
 
-/* ---------- 服务端(守护里) ---------- */
-int file_accept(char *why, size_t wcap)
+/* 限定目录: 路径要解开符号链接 / junction / .. 之后还在 root 里(root 已是真实路径)
+ *   相对路径(不以 / \ 或盘符开头)按 root 算, 拿到限定目录通行证的人不用知道它在对方机器上的绝对位置 */
+static int is_abs(const char *p) { return p[0] == '/' || p[0] == '\\' || (((p[0] | 32) >= 'a' && (p[0] | 32) <= 'z') && p[1] == ':'); }
+static void in_root(const fs_t *x, const char *p, char *out, size_t cap)
 {
+    if (x->root[0] && !is_abs(p)) snprintf(out, cap, "%s%c%s", x->root, p_sep(), p);
+    else snprintf(out, cap, "%s", p);
+}
+static int under_root(const fs_t *x, const char *p)    /* p 必须已存在 */
+{
+    char r[1100];
+    if (!x->root[0]) return 1;
+    if (p_realpath(p, r, sizeof r)) return 0;
+    size_t n = strlen(x->root);
+    if (strncmp(r, x->root, n)) return 0;
+    return !r[n] || r[n] == '/' || r[n] == '\\' || x->root[n - 1] == '/' || x->root[n - 1] == '\\';
+}
+
+/* ---------- 服务端(守护里) ---------- */
+int file_accept(const char *root, int drop, char *why, size_t wcap)
+{
+    char rr[1100] = "";
+    if (root && p_realpath(root, rr, sizeof rr)) { snprintf(why, wcap, "通行证限定的目录在本机不存在"); return -1; }
     for (int k = 0; k < MAXF; k++) if (!F[k].used) {
         int sp[2];
         if (p_pair(sp)) { snprintf(why, wcap, "开不了传文件通道"); return -1; }
         memset(&F[k], 0, sizeof F[k]);
         F[k].used = 1; F[k].fd = sp[1]; F[k].st = FS_HEAD; F[k].end = now_ms() + 30000;
+        snprintf(F[k].root, sizeof F[k].root, "%s", rr); F[k].drop = drop;
         return sp[0];
     }
     snprintf(why, wcap, "同时传的文件太多了");
@@ -111,6 +133,9 @@ static void head(int k)
         if (n < 2) return;
         take_line(&x->in, l1, sizeof l1); take_line(&x->in, l2, sizeof l2);
         x->get = 1;
+        if (x->drop) { fail(x, "这张通行证只能往对方投文件, 不能取"); return; }
+        { char t[1024]; in_root(x, l2, t, sizeof t); snprintf(l2, sizeof l2, "%s", t); }
+        if (x->root[0] && !under_root(x, l2)) { fail(x, "通行证只允许通行证限定的目录"); return; }
         x->size = p_fsize(l2);
         if (x->size < 0) { fail(x, p_isdir(l2) ? "对方路径是目录(一次只传一个文件)" : "对方没有这个文件"); return; }
         if (hash_file(l2, -1, NULL, x->hash)) { fail(x, "读不了这个文件"); return; }
@@ -135,8 +160,16 @@ static void head(int k)
         long long sz; char hx[80], ag[16] = "";
         if (sscanf(l1, "PUT %lld %79s %15s", &sz, hx, ag) < 2 || sz < 0 || strlen(hx) != 64 || !name_ok(l3) || !l2[0]) { fail(x, "请求不对"); return; }
         x->size = sz; snprintf(x->hash, sizeof x->hash, "%s", hx);
+        { char t[1024]; in_root(x, l2, t, sizeof t); snprintf(l2, sizeof l2, "%s", t); }
         target_of(l2, l3, x->path, sizeof x->path);
         if (p_isdir(x->path)) { fail(x, "对方这个路径是目录"); return; }
+        if (x->root[0]) {                                 /* 限定目录: 放文件的那个目录解开之后要在 root 里 */
+            char par[1100]; snprintf(par, sizeof par, "%s", x->path);
+            char *b = (char *)base_of(par);
+            if (b > par) b[-1] = 0;                       /* 去掉文件名(和它前面的分隔符) */
+            if (!par[0]) snprintf(par, sizeof par, "%c", p_sep());   /* 文件就在根目录下 */
+            if (!under_root(x, par)) { fail(x, "通行证只允许通行证限定的目录"); return; }
+        }
         char pth[1100], hh[16]; memcpy(pth, x->path, sizeof pth); memcpy(hh, x->hash, 8); hh[8] = 0;
         snprintf(x->part, sizeof x->part, "%s.%s.custhub-part", pth, hh);
         /* 同一个半截文件还有旧的接收没结束(发送方刚被掐断、马上又发): 先关掉旧的(缓冲写盘), 再按落盘的大小续传, 不然两边一起往里写 */
@@ -145,6 +178,7 @@ static void head(int k)
             char th[65];
             if (!hash_file(x->path, -1, NULL, th) && !strcmp(th, x->hash)) { char r[80]; snprintf(r, sizeof r, "OK %lld\nDONE\n", (long long)x->size); reply(x, r); x->st = FS_DONE; logf_("传文件: %s 上次已经收好了", x->path); return; }
         }
+        if (x->drop && p_fsize(x->path) >= 0) { fail(x, "对方已有同名文件(投递箱不覆盖)"); return; }
         int64_t have = p_fsize(x->part);                  /* 续传: 同一个文件没收完的部分 */
         if (have < 0 || have > x->size) have = 0;
         crypto_blake2b_init(&x->h, 32);

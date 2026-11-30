@@ -40,6 +40,7 @@ int  p_resolve4(const char *host, char *ip, size_t cap);   /* 域名 → IPv4 �
 int  p_udp_open(void);                      /* 非阻塞 UDP socket; 失败 -1 */
 int  p_udp_sendto(int fd, const char *host, int port, const void *b, size_t n);   /* 0 成功 */
 long p_udp_recv(int fd, void *b, size_t cap); /* >0 字节数; P_AGAIN; P_FAIL */
+int  p_dns_servers(char out[][48], int max);   /* 系统配置的 DNS 解析器(IPv4 字面地址); 返回个数 */
 int  p_udp_bind(int port);                   /* 非阻塞 UDP socket 绑 0.0.0.0:port(UDP 链路用); 失败 -1 */
 long p_udp_recvfrom(int fd, void *b, size_t cap, char *from, size_t fcap);   /* 同 p_udp_recv, from = "IP:端口" */
 int  p_local_ip(const char *peer_host, char *out, size_t cap);   /* 本机去 peer_host 时用的局域网地址; 0 成功 */
@@ -58,6 +59,7 @@ int64_t p_fsize(const char *path);                   /* 文件大小; 没有 / �
 int  p_isdir(const char *path);
 int  p_remove(const char *path);
 char p_sep(void);                                    /* 路径分隔符: '/' 或 '\\' */
+int  p_realpath(const char *path, char *out, size_t cap);   /* 真实路径(跟到底的符号链接 / junction 都解开, 绝对路径); 路径不存在 -1 */
 
 /* ---------- ssh-agent(持主钥匙的一方签名用; 私钥只在 agent 里, 不进本程序) ---------- */
 /* 把一条完整请求(含 4 字节长度)交给 agent, 读回一条回答(不含长度) → 回答字节数; 失败 -1, why 写原因 */
@@ -116,6 +118,7 @@ void p_sleep_ms(int ms);
  * 种类由 CUSTHUB_SVC_KIND=systemd|procd|launchd|task 可指定(测试用), 否则自动认 */
 void p_run_prepare(const char *dir);        /* 守护启动前: 安卓降到 adb 身份、补开机脚本; 别的系统什么也不做 */
 const char *p_conf_default(void);           /* 新接入时 conf 里默认加的行(安卓: relay off、upnp off) */
+int  p_sys_proxy(char *out, size_t cap);    /* 接入时探测装的人在用的 HTTP 代理 → "主机:端口"(没有 -1): 环境变量 HTTPS_PROXY / HTTP_PROXY(大小写都认); Windows 再看当前用户的系统代理 */
 int  p_service_install(const char *exe, const char *dir, char *why, size_t wcap);
 int  p_service_remove(const char *dir, char *why, size_t wcap);
 const char *p_service_kind(void);

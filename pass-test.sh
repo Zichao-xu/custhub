@@ -79,6 +79,31 @@ chk 没有\ svc       "缺 svc"                            "$T/p10" "$ENG" "$A" 
 head -c 100 "$T/p1" >"$T/p11"
 chk 不完整          "截断"                              "$T/p11" "$ENG" "$A" sh
 
+echo "== 收窄: 限定命令(cmd)、限定目录(dir)、投递箱(drop)"
+body "$ENG" "$A" cmd $F $U "cmd systemctl restart cups
+" | mkpass "$T/q1"
+chk "ok cmd"        "svc cmd + cmd 行: shell 放行但限定命令" "$T/q1" "$ENG" "$A" grant:sh
+chk 这项服务        "限定命令的不能测速"                 "$T/q1" "$ENG" "$A" grant:bench:up
+chk 这项服务        "限定命令的不能传文件"               "$T/q1" "$ENG" "$A" grant:file
+chk 这项服务        "限定命令的不能看日志"               "$T/q1" "$ENG" "$A" grant:info:log
+body "$ENG" "$A" cmd $F $U | mkpass "$T/q2"
+chk 要一起有        "svc 有 cmd 却没有 cmd 行"           "$T/q2" "$ENG" "$A" grant:sh
+body "$ENG" "$A" sh $F $U "cmd ls
+" | mkpass "$T/q3"
+chk 要一起有        "有 cmd 行但 svc 没 cmd(不许悄悄限定 sh)" "$T/q3" "$ENG" "$A" grant:sh
+body "$ENG" "$A" "file" $F $U "dir /srv/share
+" | mkpass "$T/q4"
+chk "ok dir"        "file + dir: 文件限定目录"           "$T/q4" "$ENG" "$A" grant:file
+chk 这项服务        "file + dir 不含 sh"                 "$T/q4" "$ENG" "$A" grant:sh
+body "$ENG" "$A" "drop" $F $U "dir /srv/inbox
+" | mkpass "$T/q5"
+chk "ok drop"       "drop + dir: 投递箱"                 "$T/q5" "$ENG" "$A" grant:file
+body "$ENG" "$A" "drop" $F $U | mkpass "$T/q6"
+chk 要有\ dir       "drop 没有 dir 行"                   "$T/q6" "$ENG" "$A" grant:file
+body "$ENG" "$A" "sh" $F $U | mkpass "$T/q7"
+chk ok              "sh 照旧包含 file / info / 测速"     "$T/q7" "$ENG" "$A" grant:file
+chk ok              "sh 包含测速"                        "$T/q7" "$ENG" "$A" grant:bench:up
+
 echo "== 签发(mesh pass)"
 eval "$(ssh-agent -s)" >/dev/null; trap 'kill $SSH_AGENT_PID $DP 2>/dev/null; rm -rf "$T"' EXIT
 D=$T/eng
@@ -109,6 +134,12 @@ o=$($M key --dir "$D" pass --for "$A" --to b --svc sh --hours 0 --out "$T/p0" 2>
 o=$($M key --dir "$D" pass --to a --svc sh --hours -1 2>&1);  echo "$o" | grep -q "0(永久)或正的小时数" && ok "--hours -1 被拒" || ng "--hours -1 没拒: $o"
 o=$($M key --dir "$D" pass --to nobody --svc sh 2>&1);       echo "$o" | grep -q "名单里没有这台" && ok "--to 名单外的机器被拒" || ng "--to 名单外没拒: $o"
 o=$($M key --dir "$D" pass --to a --svc "ssh" 2>&1);         echo "$o" | grep -q "svc 不对" && ok "--svc 写错被拒" || ng "--svc 写错没拒: $o"
+
+$M key --dir "$D" pass --for "$A" --to b --cmd "uptime" --out "$T/pc" 2>/dev/null && grep -q "^svc cmd$" "$T/pc" && grep -q "^cmd uptime$" "$T/pc" && chk "ok cmd" "--cmd: svc 默认 cmd、写进 cmd 行" "$T/pc" "$A" "$B" grant:sh $NOWR || ng "--cmd 签发: $(cat "$T/pc" 2>&1 | head -5)"
+$M key --dir "$D" pass --for "$A" --to b --svc drop --path /srv/inbox --out "$T/pd" 2>/dev/null && grep -q "^dir /srv/inbox$" "$T/pd" && chk "ok drop" "--svc drop --path: 投递箱" "$T/pd" "$A" "$B" grant:file $NOWR || ng "--path 签发失败"
+o=$($M key --dir "$D" pass --to a --svc drop 2>&1);           echo "$o" | grep -q "要给 --path" && ok "drop 不给 --path 被拒" || ng "drop 没 --path 没拒: $o"
+o=$($M key --dir "$D" pass --to a --svc sh --cmd ls 2>&1);   echo "$o" | grep -q "要一起给" && ok "--cmd 配 svc sh 被拒(不许悄悄变成限定)" || ng "--cmd + sh 没拒: $o"
+o=$($M key --dir "$D" pass --to a --svc "info" --path /x 2>&1); echo "$o" | grep -q "file 或 drop" && ok "--path 配不含文件服务的 svc 被拒" || ng "--path + info 没拒: $o"
 
 echo "== 本机存几张、custhub pass 装上 / 列出"
 CB=$(( ${PORT_BASE:-$((20000 + RANDOM % 20000))} + 500 ))   # custhub pass 经本机守护: 给 eng、a 起守护(不开监听、没有可达节点, 只为控制口)

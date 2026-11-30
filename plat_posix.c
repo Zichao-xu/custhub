@@ -328,6 +328,15 @@ void p_notify(const char *title, const char *msg)
 int p_isdir(const char *path) { struct stat st; return !stat(path, &st) && S_ISDIR(st.st_mode); }
 int p_remove(const char *path) { return remove(path); }
 char p_sep(void) { return '/'; }
+int p_realpath(const char *path, char *out, size_t cap)
+{
+    char *r = realpath(path, NULL);
+    if (!r) return -1;
+    int bad = strlen(r) >= cap;
+    if (!bad) snprintf(out, cap, "%s", r);
+    free(r);
+    return bad ? -1 : 0;
+}
 
 int p_pump_stdio(int fd)
 {
@@ -976,7 +985,39 @@ void p_run_prepare(const char *dir)
     (void)dir;
 #endif
 }
-const char *p_conf_default(void) { return is_android() ? "relay off\nupnp off\n" : ""; }   /* 手机默认只往外连, 不监听、不碰路由器 */
+const char *p_conf_default(void) { return is_android() ? "relay off\nupnp off\n" : ""; }
+
+/* 代理地址规整: 去掉 http:// 和末尾的 /; socks 之类不是 HTTP 代理, 不要 */
+static int proxy_norm(const char *v, char *out, size_t cap)
+{
+    if (!v || !*v) return -1;
+    if (strstr(v, "://") && strncmp(v, "http://", 7) && strncmp(v, "HTTP://", 7)) return -1;
+    if (!strncmp(v, "http://", 7) || !strncmp(v, "HTTP://", 7)) v += 7;
+    const char *at = strchr(v, '@'); if (at) v = at + 1;   /* 带账号密码的不支持认证, 只取地址(连得上就用, 不行会说代理不给接) */
+    size_t n = strcspn(v, "/ \t\r\n");
+    if (!n || n >= cap || !memchr(v, ':', n)) return -1;
+    memcpy(out, v, n); out[n] = 0;
+    return 0;
+}
+int p_dns_servers(char out[][48], int max)           /* /etc/resolv.conf 里的 IPv4 nameserver(OpenWrt 是 127.0.0.1 的 dnsmasq, 也行) */
+{
+    FILE *f = fopen("/etc/resolv.conf", "r");
+    if (!f) return 0;
+    char l[256]; int n = 0;
+    while (n < max && fgets(l, sizeof l, f)) {
+        char ip[64]; struct in_addr a;
+        if (sscanf(l, "nameserver %63s", ip) == 1 && inet_pton(AF_INET, ip, &a) == 1) snprintf(out[n++], 48, "%s", ip);
+    }
+    fclose(f);
+    return n;
+}
+int p_sys_proxy(char *out, size_t cap)
+{
+    static const char *k[] = { "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy" };
+    for (int i = 0; i < 4; i++) if (!proxy_norm(getenv(k[i]), out, cap)) return 0;
+    return -1;
+}
+   /* 手机默认只往外连, 不监听、不碰路由器 */
 
 int p_service_install(const char *exe, const char *dir, char *why, size_t wcap)
 {

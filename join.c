@@ -117,14 +117,17 @@ static int ask_state(const char *node, char *first, size_t fc, char *port, size_
 
 int cmd_join3(int argc, char **argv)
 {
+    const char *proxy_opt = NULL;
     const char *seedf = NULL, *repo = NULL; int wait_s = 600;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--seed") && i + 1 < argc) seedf = argv[++i];
         else if (!strcmp(argv[i], "--github") && i + 1 < argc) repo = argv[++i];
         else if (!strcmp(argv[i], "--wait") && i + 1 < argc) wait_s = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--user")) p_set_user_mode(1);
-        else { fprintf(stderr, "用法: custhub join --github owner/name | --seed 文件 [--user] [--wait 秒]\n"
-                               "  --user  用户模式(管理电脑): 装在自己家目录、用自己账号的登录项跑, 不要 root\n"); return 2; }
+        else if (!strcmp(argv[i], "--proxy") && i + 1 < argc) proxy_opt = argv[++i];
+        else { fprintf(stderr, "用法: custhub join --github owner/name | --seed 文件 [--user] [--wait 秒] [--proxy 主机:端口 | --proxy off]\n"
+                               "  --user   用户模式(管理电脑): 装在自己家目录、用自己账号的登录项跑, 不要 root\n"
+                               "  --proxy  直连不通时经这个 HTTP 代理出去(不给就探测装的人在用的代理; off = 不用)\n"); return 2; }
     }
     static char crepo[100];
     if (!seedf && !repo) {                              /* 重新接入 / 修复: 仓库取本机 conf 里的 github */
@@ -151,6 +154,8 @@ int cmd_join3(int argc, char **argv)
     static trust_t t;
     if (mtrust_parse(trust, strlen(trust), &t, G.master)) { fprintf(stderr, "种子名单验签不过\n"); return 1; }
     if (!repo) repo = srepo[0] ? srepo : NULL;
+    char sdns[130] = "";                                /* 种子里的 dns 行: DNS TXT 兜底的域名 */
+    { const char *d = strstr(seed, "\ndns "); if (d) { size_t l = strcspn(d + 5, "\n"); if (l < sizeof sdns) { memcpy(sdns, d + 5, l); sdns[l] = 0; } } }
 
     if (p_self_path(self, sizeof self)) { fprintf(stderr, "找不到本程序的路径\n"); return 1; }
     if (strcmp(self, exe) && copy_file(self, exe)) {
@@ -202,11 +207,21 @@ int cmd_join3(int argc, char **argv)
     const char *ctl = getenv("CUSTHUB_CTL");           /* 测试用: 本机已经有一份在跑时换个控制口 */
     int n = snprintf(nc, sizeof nc, "master %s\nctl %s\nlog %s\nhello %s %s %s\n", master_line, ctl && *ctl ? ctl : CTL_V3, logp, host, p_plat(), CH_VERSION);
     if (repo) n += snprintf(nc + n, sizeof nc - (size_t)n, "github %s\n", repo);
+    if (sdns[0]) n += snprintf(nc + n, sizeof nc - (size_t)n, "dnsseed %s\n", sdns);
     if (ol > 0) {
         char *sv = NULL;
         for (char *l = m_tok(oc, "\n", &sv); l; l = m_tok(NULL, "\n", &sv))
-            if (!strncmp(l, "relay ", 6) || !strncmp(l, "upnp ", 5) || !strncmp(l, "allow ", 6) || !strncmp(l, "listen ", 7) || !strncmp(l, "announce ", 9) || !strncmp(l, "release_base ", 13))
+            if (!strncmp(l, "relay ", 6) || !strncmp(l, "upnp ", 5) || !strncmp(l, "allow ", 6) || !strncmp(l, "listen ", 7) || !strncmp(l, "announce ", 9) || !strncmp(l, "release_base ", 13) ||
+                (!strncmp(l, "proxy ", 6) && !proxy_opt) || (!strncmp(l, "dnsseed ", 8) && !sdns[0]) || !strncmp(l, "dns_server ", 11))
                 n += snprintf(nc + n, sizeof nc - (size_t)n, "%s\n", l);
+    }
+    {   /* 代理: --proxy 给了照它; 没给、conf 里也没有, 就探测装的人在用的(只在直连不通时才经它, 配错了也不碍事) */
+        char px[100];
+        if (proxy_opt && strcmp(proxy_opt, "off")) { n += snprintf(nc + n, sizeof nc - (size_t)n, "proxy %s\n", proxy_opt); printf("  直连不通时经代理 %s 出去(conf 里的 proxy 行)\n", proxy_opt); }
+        else if (!proxy_opt && !strstr(nc, "\nproxy ") && !p_sys_proxy(px, sizeof px)) {
+            n += snprintf(nc + n, sizeof nc - (size_t)n, "proxy %s\n", px);
+            printf("  检测到本机在用代理 %s: 直连不通时经它出去(conf 里的 proxy 行, 不要就删掉或 --proxy off 重装)\n", px);
+        }
     }
     if (!strstr(nc, "\nrelay ")) n += snprintf(nc + n, sizeof nc - (size_t)n, "%s", p_conf_default());
     if (m_write(p, nc, (size_t)n)) { fprintf(stderr, "写不了 %s\n", p); return 1; }

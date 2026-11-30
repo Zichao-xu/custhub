@@ -36,13 +36,11 @@ int svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t ple
     ed_to_x(P.key, x);
     if (memcmp(x, rs, 32)) { snprintf(why, wcap, "通行证不是发给这台机器的"); goto deny; }
     memcpy(who, P.key, 32);
-    int okp = !pass_allows(&P, P.key, G.id.ed, !strncmp(req, "bench:", 6) ? "sh" : !strncmp(req, "info:", 5) ? "info" : req, wall_ms() / 1000, why, wcap);   /* 测速和 shell 同权限 */
-    if (!okp && !strncmp(req, "info:", 5)) okp = !pass_allows(&P, P.key, G.id.ed, "sh", wall_ms() / 1000, why, wcap);   /* 只读查看: 通行证里有 info 或 sh 都行 */
-    if (!okp && !strcmp(req, "file")) okp = !pass_allows(&P, P.key, G.id.ed, "sh", wall_ms() / 1000, why, wcap);    /* 传文件: 通行证里有 file 或 sh 都行 */
-    if (!okp) goto deny;
-    if (!strcmp(req, "sh")) { int fd = sh_accept(why, wcap); if (fd >= 0) return fd; goto deny; }
+    int g = pass_grant(&P, P.key, G.id.ed, req, wall_ms() / 1000, why, wcap);   /* 放行到什么程度: 完整 / 限定命令 / 限定目录 / 只能投 */
+    if (g < 0) goto deny;
+    if (!strcmp(req, "sh")) { int fd = sh_accept(g == PG_CMD ? P.cmd : NULL, why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strncmp(req, "bench:", 6)) { int fd = bench_accept(req, why, wcap); if (fd >= 0) return fd; goto deny; }
-    if (!strcmp(req, "file")) { int fd = file_accept(why, wcap); if (fd >= 0) return fd; goto deny; }
+    if (!strcmp(req, "file")) { int fd = file_accept(g == PG_DIR || g == PG_DROP ? P.dir : NULL, g == PG_DROP, why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strncmp(req, "info:", 5)) { int fd = info_accept(req, why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strncmp(req, "port:", 5) && strchr(req + 5, ':')) {   /* port:局域网IP:端口: 替访客连本机局域网里的设备(fwd.c) */
         int fd = fwd_lan_open(req + 5, why, wcap);
@@ -59,8 +57,12 @@ int svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t ple
     }
     snprintf(why, wcap, "不认识的服务");
 deny:
-    short_id(who, id);
-    logf_("拒绝 %s 开 %s: %s", member_by_ed(who) ? name_of(who) : id, req, why);
+    {   /* 记谁: 通行证里的公钥; 没有 / 验不过的通行证就用握手里的对方公钥查名单(名单外的记短 ID) */
+        member_t *m = member_by_ed(who);
+        if (!m) m = member_by_x(rs);
+        if (!m) { uint8_t z[32] = { 0 }; short_id(memcmp(who, z, 32) ? who : rs, id); }
+        logf_("访问 拒绝: %s 开 %s: %s", m ? m->name : id, req, why);
+    }
     return -1;
 }
 
@@ -77,7 +79,7 @@ static int pass_auto(char *buf, size_t cap)
     static char t[PASSMAX];
     char why[160], slot[1300];
     if (!member_by_ed(G.id.ed)) return 0;
-    size_t n = pass_sign(G.id.ed, "all", "sh file info port:*", PASSAUTO_H, t, sizeof t, NULL, why, sizeof why);
+    size_t n = pass_sign(G.id.ed, "all", "sh file info port:*", NULL, NULL, PASSAUTO_H, t, sizeof t, NULL, why, sizeof why);
     if (!n || n > cap) return 0;
     if (pass_store(t, n, slot, sizeof slot)) logf_("自动签的通行证存不了: %s", slot);
     else if (PASSAUTO_H > 0) logf_("主钥匙解锁着, 没有合适的通行证: 自动给本机签了一张(进全部机器、全部服务、%d 小时)", PASSAUTO_H);
@@ -96,9 +98,7 @@ int pass_load(const uint8_t *dst, const char *svc, char *buf, size_t cap)
         long n = m_read(p, t, sizeof t);
         if (n <= 0 || (size_t)n > cap) continue;
         if (pass_parse(t, (size_t)n, G.master, &P, why, sizeof why)) { if (fk < 0) fk = k; continue; }   /* 验不过的也可能是唯一一张: 交给对方说原因 */
-        if (!pass_allows(&P, G.id.ed, dst, svc && !strncmp(svc, "bench:", 6) ? "sh" : svc, now, why, sizeof why) ||
-            (svc && !strcmp(svc, "file") && !pass_allows(&P, G.id.ed, dst, "sh", now, why, sizeof why)) ||
-            (svc && !strncmp(svc, "info:", 5) && (!pass_allows(&P, G.id.ed, dst, "info", now, why, sizeof why) || !pass_allows(&P, G.id.ed, dst, "sh", now, why, sizeof why)))) { memcpy(buf, t, (size_t)n); return (int)n; }
+        if (!svc ? !pass_allows(&P, G.id.ed, dst, NULL, now, why, sizeof why) : pass_grant(&P, G.id.ed, dst, svc, now, why, sizeof why) >= 0) { memcpy(buf, t, (size_t)n); return (int)n; }
         if (fk < 0) fk = k;
     }
     if (dst) { int an = pass_auto(buf, cap); if (an) return an; }
@@ -110,7 +110,7 @@ int pass_load(const uint8_t *dst, const char *svc, char *buf, size_t cap)
 
 static int same_scope(const pass_t *a, const pass_t *b)
 {
-    if (memcmp(a->key, b->key, 32) || a->to_all != b->to_all || a->nto != b->nto || strcmp(a->svc, b->svc)) return 0;
+    if (memcmp(a->key, b->key, 32) || a->to_all != b->to_all || a->nto != b->nto || strcmp(a->svc, b->svc) || strcmp(a->cmd, b->cmd) || strcmp(a->dir, b->dir)) return 0;
     for (int i = 0; i < a->nto; i++) if (memcmp(a->to[i], b->to[i], 32)) return 0;
     return 1;
 }

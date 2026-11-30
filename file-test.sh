@@ -101,6 +101,47 @@ mv "$T/x/pass" "$T/x/pass.off"
 o=$($M send "$T/x" "$T/a.bin" r "$T/far/c.bin" 2>&1); mv "$T/x/pass.off" "$T/x/pass"
 ok "没有 file / sh 通行证的被拒, 对方不留文件" '[ ! -e "$T/far/c.bin" ] && echo "$o" | grep -qE "拒绝|通行证"'
 
+echo "== 8 限定目录(通行证 dir 行)"
+mkdir -p "$T/box/sub" "$T/outside"; ln -s "$T/outside" "$T/box/link"; echo secret >"$T/outside/o.txt"
+mv "$T/x/pass" "$T/x/pass.full"
+mkpass "$T/master" "$T/x/pass" "$(cat "$T/x.pub")" all "file" -60 3600 "dir $T/box"
+$M send "$T/x" "$T/a.bin" r "sub/" >/dev/null 2>&1
+ok "相对路径按限定目录算: sub/ → box/sub/a.bin" '[ "$(sum "$T/box/sub/a.bin")" = "$(sum "$T/a.bin")" ]'
+$M send "$T/x" "$T/a.bin" r "$T/box/abs.bin" >/dev/null 2>&1
+ok "限定目录里的绝对路径也行" '[ -e "$T/box/abs.bin" ]'
+o=$($M send "$T/x" "$T/a.bin" r "$T/far/out.bin" 2>&1)
+ok "目录外的绝对路径被拒, 不留文件" '[ ! -e "$T/far/out.bin" ] && echo "$o" | grep -q "限定的目录"'
+o=$($M send "$T/x" "$T/a.bin" r "../far/up.bin" 2>&1)
+ok "../ 往上逃被拒" '[ ! -e "$T/far/up.bin" ] && echo "$o" | grep -q "限定的目录"'
+o=$($M send "$T/x" "$T/a.bin" r "link/in.bin" 2>&1)
+ok "经符号链接逃出去被拒" '[ ! -e "$T/outside/in.bin" ] && echo "$o" | grep -q "限定的目录"'
+$M pull "$T/x" "$T/near/p8.bin" r "sub/a.bin" >/dev/null 2>&1
+ok "pull 限定目录里的文件" '[ "$(sum "$T/near/p8.bin")" = "$(sum "$T/a.bin")" ]'
+o=$($M pull "$T/x" "$T/near/" r "link/o.txt" 2>&1)
+ok "pull 经符号链接读目录外被拒" '[ ! -e "$T/near/o.txt" ] && echo "$o" | grep -q "限定的目录"'
+o=$($M pull "$T/x" "$T/near/" r "$T/far/b.bin" 2>&1)
+ok "pull 目录外的绝对路径被拒" 'echo "$o" | grep -q "限定的目录"'
+
+echo "== 9 投递箱(svc drop)"
+mkpass "$T/master" "$T/x/pass" "$(cat "$T/x.pub")" all "drop" -60 3600 "dir $T/box"
+$M send "$T/x" "$T/a.bin" r "./" >/dev/null 2>&1
+ok "投进去: box/a.bin" '[ "$(sum "$T/box/a.bin")" = "$(sum "$T/a.bin")" ]'
+echo changed >"$T/a2.txt"; cp "$T/a2.txt" "$T/abs-new.txt"
+o=$($M send "$T/x" "$T/a2.txt" r "abs.bin" 2>&1)
+ok "同名不覆盖" '[ "$(sum "$T/box/abs.bin")" = "$(sum "$T/a.bin")" ] && echo "$o" | grep -q "不覆盖"'
+o=$($M pull "$T/x" "$T/near/" r "a.bin" 2>&1)
+ok "不能取" 'echo "$o" | grep -q "只能往对方投"'
+o=$($M send "$T/x" "$T/a2.txt" r "$T/far/d.txt" 2>&1)
+ok "投递箱也限目录" '[ ! -e "$T/far/d.txt" ] && echo "$o" | grep -q "限定的目录"'
+mv "$T/x/pass.full" "$T/x/pass"
+
+echo "== 10 访问日志、日志轮转"
+ok "r 的日志里有 访问 开始 / 结束(带秒数、字节) / 拒绝" 'grep -q "访问 开始: x 凭通行证开本机 file" "$T/r.log" && grep -qE "访问 结束: x 开 file, [0-9]+ 秒, 收 [0-9]+ 字节 / 发 [0-9]+ 字节" "$T/r.log" && grep -q "访问 拒绝: x 开 file" "$T/r.log"'
+restart_r CUSTHUB_TEST_LOGMAX=20000
+for k in 1 2 3 4 5 6 7 8; do $M send "$T/x" "$T/a2.txt" r "$T/far/rot$k.txt" >/dev/null 2>&1; done
+ok "守护不重启也按大小换文件: 有 .1, 当前的不超上限多少" '[ -s "$T/r.log.1" ] && [ $(stat -c %s "$T/r.log") -lt 22000 ]'
+restart_r
+
 echo "== 结果: 通过 $pass, 失败 $fail"
 [ $fail -eq 0 ] || { KEEP=1; tail -n 15 "$T"/*.log; }
 [ $fail -eq 0 ]

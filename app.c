@@ -153,6 +153,7 @@ void ctl_io(int qi)
         } else pass_text(&o, NULL, 0);
         put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
     }
+    if (f >= 1 && !strcmp(cmd, "DNS")) { buf_t o = { 0 }; dns_text(&o); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return; }
     if (f >= 1 && !strcmp(cmd, "DHT")) { buf_t o = { 0 }; dht_text(&o); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return; }
     if (f >= 1 && !strcmp(cmd, "EXPOSE")) {             /* 服务转发, 服务端: EXPOSE [add|del <端口 | 局域网IP:端口>] */
         buf_t o = { 0 }; fwd_expose(&o, f >= 3 ? a : NULL, f >= 3 ? b : ""); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
@@ -167,12 +168,19 @@ void ctl_io(int qi)
     }
     uint8_t ed[32];
     if (f == 3 && !strcmp(cmd, "CONNECT")) {
+        int relayok = !strncmp(b, "relay+", 6);           /* 测速: 本机标记"经中转也测"(custhub bench --via-relay), 不发给对方 */
+        if (relayok) memmove(b, b + 6, strlen(b + 6) + 1);
         int port = atoi(b);
         char req[160];
         if (!strcmp(b, "sh")) snprintf(req, sizeof req, "sh");
         else if (!strncmp(b, "bench:", 6) || !strcmp(b, "file") || !strncmp(b, "info:", 5)) snprintf(req, sizeof req, "%s", b);
         else snprintf(req, sizeof req, "port:%d", port);
         if (resolve(a, ed)) { put_str(fd, "ERR 名单里没有这个节点\n"); p_close(fd); return; }
+        if (!strncmp(b, "bench:", 6) && !relayok && conn_by_peer(ed) < 0) {   /* 经中转测的是中转那台的带宽, 还占它的上行(它可能是客户的机器) */
+            char m[300];
+            snprintf(m, sizeof m, "ERR 到 %s 现在没有直连(要经别的机器中转): 测出来的是中转那台的带宽, 还会占它的上行; 可以先 custhub wait %s direct 等直连, 一定要测加 --via-relay\n", a, a);
+            put_str(fd, m); p_close(fd); return;
+        }
         const char *need = !strncmp(b, "bench:", 6) ? "bench" : !strcmp(b, "file") ? "file" : !strncmp(b, "info:", 5) ? "info" : NULL;
         if (need && !has_feat(ed, need)) {               /* 对方没报这个功能: 当场说清楚, 不去试 */
             rec_t *r = rec_by_ed(ed); char m[200];
@@ -584,6 +592,8 @@ void pass_text(buf_t *o, const char *one, size_t olen)
         else if (left <= 0) snprintf(st, sizeof st, "已过期");
         else snprintf(st, sizeof st, "还剩 %d 小时 %d 分", (int)(left / 3600), (int)(left % 3600 / 60));
         add(o, "%s进 %s, 用 %s, %s\n", one ? "已装上: " : "  ", tos, P.svc, st);
+        if (P.cmd[0]) add(o, "%s  shell 只能跑: %s\n", one ? "" : "  ", P.cmd);
+        if (P.dir[0]) add(o, "%s  文件只能在: %s\n", one ? "" : "  ", P.dir);
         if (one) { add(o, "现在可以: custhub sh %s\n", P.to_all ? "<机器>" : name_of(P.to[0])); return; }
         shown++;
     }

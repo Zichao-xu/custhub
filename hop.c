@@ -31,6 +31,9 @@ static long win_extra;                                  /* 所有流比起步多
 static void s_free(int si)
 {
     stream_t *s = &G.s[si];
+    if (s->kind == S_RESP && s->up)                     /* 访问日志: 每条放进来的流一行开始、一行结束, grep "访问" 就是谁什么时候用了本机什么 */
+        logf_("访问 结束: %s 开 %s, %lld 秒, 收 %lld 字节 / 发 %lld 字节", name_of(s->dst), s->req,
+              (long long)((now_ms() - s->born + 500) / 1000), (long long)s->nin, (long long)s->nout);
     if (s->win > WIN) win_extra -= s->win - WIN;
     if (s->fd >= 0) p_close(s->fd);
     buf_free(&s->lout);
@@ -148,8 +151,13 @@ static void resp_first(int si, const uint8_t *pl, size_t n)
     if (s->fd < 0) { st_close(si, why); return; }
     long w = hs_write2(&s->hs, NULL, 0, m2, &s->tx, &s->rx);
     conn_send(s->conn, F_DATA, s->sid, m2, (size_t)w);
-    s->up = 1;
-    logf_("%s 凭通行证开本机 %s(经 %s)", name_of(s->dst), s->req, name_of(G.c[s->conn].peer));
+    s->up = 1; s->born = now_ms();
+    {
+        conn_t *c = &G.c[s->conn]; char via[80];
+        if (!memcmp(c->peer, s->dst, 32)) snprintf(via, sizeof via, "直连 %s%s", c->udp ? "UDP" : "TCP", c->fam == 6 ? " IPv6" : "");
+        else snprintf(via, sizeof via, "经 %s 中转", name_of(c->peer));
+        logf_("访问 开始: %s 凭通行证开本机 %s(%s)", name_of(s->dst), s->req, via);
+    }
 }
 
 /* ---------- 端点收帧 ---------- */
@@ -313,7 +321,7 @@ void hop_io(int si, short rev)
         long w = p_send(s->fd, s->lout.p, s->lout.len);
         if (w == P_FAIL) { st_close(si, "本地写失败"); return; }
         if (w > 0) {
-            buf_eat(&s->lout, (size_t)w); s->unacked += w;
+            buf_eat(&s->lout, (size_t)w); s->unacked += w; s->nin += w;
             if (s->unacked >= 32 * 1024 || !s->lout.len) send_credit(s);
             if (s->rfin && !s->lout.len) p_shut_wr(s->fd);
         }
@@ -328,7 +336,7 @@ void hop_io(int si, short rev)
         else {
             long n = cs_seal(&s->tx, b, (size_t)r, ct);
             conn_send(s->conn, F_DATA, s->sid, ct, (size_t)n);
-            s->credit -= r;
+            s->credit -= r; s->nout += r;
         }
     }
     if (G.s[si].kind != S_FREE) ep_finish_check(si);

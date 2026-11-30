@@ -9,7 +9,7 @@ custhub 是一张去中心化的远程维护网络。每台机器有个名字(�
 ## 规矩(先看)
 - **在别人的机器上执行、传文件、测速之前, 先问人同意**(说清楚哪几台、做什么)。只读本机守护的命令(`inventory` `ls` `netcheck` `ping`)不用问。
 - 权限靠通行证。主钥匙解锁着时本机会自动给自己签(0.3.51 起), 所以被拒(`没有通行证` / `通行证…`)一般 = 主钥匙锁着。**不要自己解锁主钥匙或签证**, 告诉人「解锁一下」或缺哪台、什么服务, 由人签:
-  `custhub key pass --to A-2,A-7 --svc sh --hours 1`(人执行; 要先 `custhub key unlock`)。时长不设上限, `--hours 0` = 永久; 解锁时自动给本机签的是永久的。
+  `custhub key pass --to A-2,A-7 --svc sh --hours 1`(人执行; 要先 `custhub key unlock`)。给只需要做一件事的人签窄的: `--cmd "命令"`(shell 只能跑这一条)、`--svc file --path 目录`(文件只能在目录里)、`--svc drop --path 目录`(只能往里投新文件)。时长不设上限, `--hours 0` = 永久; 解锁时自动给本机签的是永久的。
 - 不要往 `custhub sh` 里灌按键再抠终端输出: 用 `exec`。
 
 ## 第一步: 看全局(一次调用)
@@ -47,11 +47,12 @@ custhub pull <本机路径> <名字> <对方文件>     # 本机路径是目录�
 - `custhub netcheck [--json]`: 本机能不能被连进来、UPnP、IPv6、打洞、到各台的延迟
 - `custhub log [--grep 关键字] [--lines N]`: 本机日志
 - `custhub ls`: 守护的原始状态(人看的)
-- `custhub bench <名字> [秒] [--json]`: 测上传 / 下载速度(会占对方带宽, **先问人**; 要 `sh` 通行证)
+- `custhub bench <名字> [秒] [--json] [--via-relay]`: 测上传 / 下载速度(会占对方带宽, **先问人**; 要 `sh` 通行证; 没有直连默认拒测, 经中转测的是中转那台的带宽、还占它上行, 别轻易加 --via-relay)
 
 ## 看别的机器(只读, 要 info 或 sh 通行证; 也算连别人的机器, 先问人)
 - `custhub netcheck <名字> [--json]`: 它的网络状况
 - `custhub log <名字> [--grep 关键字] [--lines N]`: 它的日志(只要含关键字的最后几行)
+  - `--grep 访问`: 谁什么时候用了它的什么(`访问 开始` / `访问 结束` 带时长和字节 / `访问 拒绝` 带原因)
 
 ## 等待和事件(不用自己写轮询)
 - `custhub wait <名字> online|offline|reachable|direct|version <版本> [--timeout 秒]`: 条件成立返回 0, 超时返回 4

@@ -106,6 +106,7 @@ void conn_close(int i, const char *why)
     for (int t = 0; t < G.nt; t++) if (G.t[t].conn == i) {
         target_t *tg = &G.t[t];
         tg->conn = -1;
+        if (c->state != C_UP) tg->dfail++;               /* 没连成(直拨 / 经代理都算): 配了代理时据此轮换 */
         snprintf(tg->why, sizeof tg->why, "%s", pending ? "已报到, 等批准" : why);
         tg->next_try = now_ms() + (pending ? PENDING_BACKOFF : tg->backoff);   /* 退避在 dial 里已经翻倍过 */
         if (pending) logf_("已向 %s 报到, 等批准(%lld 秒后再报)", tg->name, (long long)(PENDING_BACKOFF / 1000));
@@ -162,8 +163,8 @@ static void on_up(int i)
         if (G.relay_off || G.lfd < 0) conn_send(i, F_PROBE, 0, "-", 1);   /* 本机不算可达: 告诉可达节点不用等回连测试请求 */
         return;
     }
-    logf_("链路建立 %s(%s, %s%s)", name_of(c->peer), c->udp ? "UDP" : c->punch ? "打洞" : c->initiator ? "出站" : "入站", c->addr, c->guest ? ", 访客" : "");
-    for (int t = 0; t < G.nt; t++) if (G.t[t].conn == i) { G.t[t].backoff = 1000; snprintf(G.t[t].why, sizeof G.t[t].why, "up"); }
+    logf_("链路建立 %s(%s, %s%s%s)", name_of(c->peer), c->udp ? "UDP" : c->punch ? "打洞" : c->initiator ? "出站" : "入站", c->addr, c->proxy ? ", 经代理" : "", c->guest ? ", 访客" : "");
+    for (int t = 0; t < G.nt; t++) if (G.t[t].conn == i) { G.t[t].backoff = 1000; snprintf(G.t[t].why, sizeof G.t[t].why, "%s", c->proxy ? "up 经代理" : "up"); if (!c->proxy) G.t[t].dfail = 0; }
     for (int t = 0; t < G.nt; t++) if (G.t[t].conn6 == i) { G.t[t].back6 = 1000; snprintf(G.t[t].why6, sizeof G.t[t].why6, "up"); }
     G.last_up_ms = now_ms();
     dedupe(i);
@@ -317,6 +318,8 @@ static void on_msg(int i, uint8_t *m, size_t n)
     on_frame(i, pl, (size_t)r);
 }
 
+static void hs_start(int i);
+static void conn_write(int i);
 static const void *memmem_(const void *h, size_t hn, const void *n, size_t nn)
 {
     for (size_t i = 0; i + nn <= hn; i++) if (!memcmp((const char *)h + i, n, nn)) return (const char *)h + i;
@@ -339,6 +342,20 @@ void conn_feed(int i, const uint8_t *tmp, size_t r)
     conn_t *c = &G.c[i];
     c->last_rx = now_ms(); c->rxb += (int64_t)r;
     if (buf_add(&c->in, tmp, r)) { conn_close(i, "内存不足"); return; }
+    if (c->state == C_CONNECTING && c->proxy == 2) {   /* 代理的回话: 状态行 2xx 才算接上, 头收齐后才握手(代理在握手前不会转对方的字节) */
+        const uint8_t *e = memmem_(c->in.p, c->in.len, "\r\n\r\n", 4);
+        if (!e) { if (c->in.len > 4096) conn_close(i, "代理回话太长"); return; }
+        char st[80]; size_t sl = 0;
+        while (sl < sizeof st - 1 && sl < c->in.len && c->in.p[sl] != '\r') { st[sl] = (char)c->in.p[sl]; sl++; }
+        st[sl] = 0;
+        int code = 0; sscanf(st, "HTTP/%*s %d", &code);
+        if (code < 200 || code > 299) { char m[120]; snprintf(m, sizeof m, "代理不给接: %s", st); conn_close(i, m); return; }
+        buf_eat(&c->in, (size_t)(e + 4 - c->in.p));
+        c->proxy = 3;
+        hs_start(i);
+        conn_write(i);
+        return;
+    }
     if (c->state == C_HS && !c->initiator && !c->udp && c->in.len >= 4 && !memcmp(c->in.p, "GET ", 4)) {   /* 普通 HTTP 下载(rel.c): 握手第一条的长度头不会是 "GE" */
         if (c->in.len > 4096) { conn_close(i, "HTTP 请求太长"); return; }
         if (!memmem_(c->in.p, c->in.len, "\r\n\r\n", 4) && !memmem_(c->in.p, c->in.len, "\n\n", 2)) return;   /* 等请求头收齐 */
@@ -361,10 +378,33 @@ void conn_feed(int i, const uint8_t *tmp, size_t r)
 static void conn_write(int i)
 {
     conn_t *c = &G.c[i];
+    if (c->state == C_CONNECTING && c->proxy == 2) return;   /* 等代理回话 */
     if (c->state == C_CONNECTING) {
         int err = c->udp ? 0 : p_dial_result(c->fd);
-        if (err) { conn_close(i, p_strerr(err)); return; }
+        if (err) { conn_close(i, c->proxy ? "连不上代理" : p_strerr(err)); return; }
+        if (c->proxy == 1) {                            /* 连上代理了: 请它接到对方(HTTP CONNECT), 回 200 再握手 */
+            char rq[200]; int n = snprintf(rq, sizeof rq, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", c->addr, c->addr);
+            if (p_send(c->fd, rq, (size_t)n) != n) { conn_close(i, "代理不收请求"); return; }
+            c->proxy = 2; return;
+        }
         if (punch_conn_ready(i)) return;
+        hs_start(i);
+    }
+    if (c->udp) { udp_send_conn(i); return; }
+    while (c->out.len) {
+        long w = p_send(c->fd, c->out.p, c->out.len);
+        if (w == P_AGAIN) return;
+        if (w < 0) { conn_close(i, p_strerr(p_lasterr())); return; }
+        buf_eat(&c->out, (size_t)w);
+    }
+    /* 报到链路: 名单发完先半关, 等对方关或 5 秒后收(直接 close 可能把还没读完的数据变成 RST) */
+    if (c->closing == 1 && !c->out.len) { p_shut_wr(c->fd); c->closing = 2; }
+}
+
+static void hs_start(int i)                             /* 发起方: 发握手第一条 */
+{
+    conn_t *c = &G.c[i];
+    {
         c->state = C_HS;
         static uint8_t m1[PASSMAX + 512];
         static char pl[PASSMAX + 300]; char edb[48];
@@ -378,15 +418,6 @@ static void conn_write(int i)
         long n = hs_write1(&c->hs, (const uint8_t *)pl, (size_t)pn, m1);
         raw_send(c, m1, (size_t)n);
     }
-    if (c->udp) { udp_send_conn(i); return; }
-    while (c->out.len) {
-        long w = p_send(c->fd, c->out.p, c->out.len);
-        if (w == P_AGAIN) return;
-        if (w < 0) { conn_close(i, p_strerr(p_lasterr())); return; }
-        buf_eat(&c->out, (size_t)w);
-    }
-    /* 报到链路: 名单发完先半关, 等对方关或 5 秒后收(直接 close 可能把还没读完的数据变成 RST) */
-    if (c->closing == 1 && !c->out.len) { p_shut_wr(c->fd); c->closing = 2; }
 }
 
 static void dial(int t, int six)
@@ -420,12 +451,16 @@ static void dial(int t, int six)
         else { tg->next_try = now_ms() + tg->backoff; tg->backoff = tg->backoff < cap ? tg->backoff * 2 : cap; }
     }
     if (hostport(addr, host, sizeof host, &port)) { snprintf(why, wc, "地址不对: %s", addr); return; }
-    int fd = p_dial(host, port, 1, why, wc);
-    if (fd < 0) return;
+    /* 配了代理: 直拨连续失败 2 次起改经代理, 之后直拨 / 代理轮流(网络好了直拨还能回来); 只管 IPv4 那条 */
+    int via = !six && G.proxy[0] && tg->dfail >= 2 && tg->dfail % 2 == 0;
+    char ph[64]; int pp = 0;
+    if (via && hostport(G.proxy, ph, sizeof ph, &pp)) { snprintf(why, wc, "conf 里的 proxy 不对: %s", G.proxy); via = 0; }
+    int fd = via ? p_dial(ph, pp, 1, why, wc) : p_dial(host, port, 1, why, wc);
+    if (fd < 0) { if (!six) tg->dfail++; return; }
     int i = conn_alloc(fd, 1);
     if (i < 0) { p_close(fd); return; }
     conn_t *c = &G.c[i];
-    c->state = C_CONNECTING; c->target = t; c->fam = addr_fam(addr);
+    c->state = C_CONNECTING; c->target = t; c->fam = addr_fam(addr); c->proxy = via;
     snprintf(c->addr, sizeof c->addr, "%s", addr);
     member_t *pm = member_by_ed(tg->ed);
     if (!pm) { conn_close(i, "名单里没有"); return; }
@@ -694,7 +729,7 @@ int mesh_run(const char *dir)
         if (G.ufd >= 0) { p[n].fd = G.ufd; p[n].ev = P_IN; map[n++] = -4; }
         for (int i = 0; i < MAXC; i++) if (G.c[i].state != C_FREE && G.c[i].fd >= 0) {
             p[n].fd = G.c[i].fd;
-            p[n].ev = (short)(P_IN | (G.c[i].out.len || G.c[i].state == C_CONNECTING ? P_OUT : 0));
+            p[n].ev = (short)(P_IN | (G.c[i].out.len || (G.c[i].state == C_CONNECTING && G.c[i].proxy != 2) ? P_OUT : 0));   /* 等代理回话时只等读, 不然一直可写会空转 */
             map[n++] = i;
         }
         for (int q = 0; q < MAXQ; q++) if (G.q[q].fd > 0) { p[n].fd = G.q[q].fd; p[n].ev = P_IN; map[n++] = 1000 + q; }

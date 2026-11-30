@@ -39,7 +39,7 @@ int cmd_mesh(int argc, char **argv)
     const char *c = argc > 1 ? argv[1] : "";
     /* sh / connect / ls / code 的节点目录可以省: 第一个参数不是节点目录就用默认的(用户模式装过就用它) */
     static char *av2[64];
-    if (argc >= 2 && argc < 62 && (!strcmp(c, "sh") || !strcmp(c, "connect") || !strcmp(c, "ls") || !strcmp(c, "code") || !strcmp(c, "line") || !strcmp(c, "ping") || !strcmp(c, "netcheck") || !strcmp(c, "bench") || !strcmp(c, "send") || !strcmp(c, "pull") || !strcmp(c, "inventory") || !strcmp(c, "exec") || !strcmp(c, "log") || !strcmp(c, "watch") || !strcmp(c, "wait") || !strcmp(c, "alerts") || !strcmp(c, "expose") || !strcmp(c, "forward") || !strcmp(c, "dht")) &&
+    if (argc >= 2 && argc < 62 && (!strcmp(c, "sh") || !strcmp(c, "connect") || !strcmp(c, "ls") || !strcmp(c, "code") || !strcmp(c, "line") || !strcmp(c, "ping") || !strcmp(c, "netcheck") || !strcmp(c, "bench") || !strcmp(c, "send") || !strcmp(c, "pull") || !strcmp(c, "inventory") || !strcmp(c, "exec") || !strcmp(c, "log") || !strcmp(c, "watch") || !strcmp(c, "wait") || !strcmp(c, "alerts") || !strcmp(c, "expose") || !strcmp(c, "forward") || !strcmp(c, "dht") || !strcmp(c, "dns")) &&
         (argc == 2 || !is_node_dir(argv[2]))) {
         av2[0] = argv[0]; av2[1] = argv[1]; av2[2] = (char *)node_default();
         for (int i = 2; i < argc; i++) av2[i + 1] = argv[i];
@@ -98,6 +98,7 @@ int cmd_mesh(int argc, char **argv)
         for (int k = 0; k < 4; k++) { if (k) { p_sleep_ms(1000); printf("\n"); } if (cmd_ctl(argv[2], l)) return 1; fflush(stdout); }
         return 0;
     }
+    if (!strcmp(c, "dns") && argc == 3) return cmd_ctl(argv[2], "DNS");   /* DNS TXT 兜底: 状态 + 建议的记录 */
     if (!strcmp(c, "dht") && argc >= 3) {                /* DHT 兜底: custhub dht(本机发布状态) / dht get <名字> / dht selftest */
         if (argc == 3) return cmd_ctl(argv[2], "DHT");
         if (argc == 4 && !strcmp(argv[3], "selftest")) return cmd_dht_selftest();
@@ -167,18 +168,22 @@ int cmd_mesh(int argc, char **argv)
     }
     if (argc == 6 && !strcmp(c, "send")) return cmd_send(argv[2], argv[3], argv[4], argv[5], JSON);   /* custhub send 本机文件 A-2 对方路径 */
     if (argc == 6 && !strcmp(c, "pull")) return cmd_pull(argv[2], argv[3], argv[4], argv[5], JSON);   /* custhub pull 本机路径 A-2 对方文件 */
-    if ((argc == 4 || argc == 5) && !strcmp(c, "bench")) {   /* 测速: 上传、下载各测几秒(默认 5), 走平常的流(同样的加密、额度、选路) */
+    int VIA_RELAY = 0;
+    if (!strcmp(c, "bench")) { int w = 2; for (int r = 2; r < argc; r++) { if (!strcmp(argv[r], "--via-relay")) VIA_RELAY = 1; else argv[w++] = argv[r]; } argc = w; argv[argc] = NULL; }
+    if ((argc == 4 || argc == 5) && !strcmp(c, "bench")) {   /* 测速: 上传、下载各测几秒(默认 5), 走平常的流(同样的加密、额度、选路); 没有直连默认不测(--via-relay 才测) */
         int secs = argc == 5 ? atoi(argv[4]) : 5; if (secs < 1 || secs > 60) secs = 5;
+        const char *rp = VIA_RELAY ? "relay+" : "";
         char l[120]; snprintf(l, sizeof l, "PING %s", argv[3]);
         if (!JSON && cmd_ctl(argv[2], l)) return 1;
         static uint8_t z[65536]; memset(z, 0, sizeof z);
-        int fd = ctl_open(argv[2], argv[3], "bench:up");   /* 上传: 往对方灌, 对方收下就扔 */
+        char rq[40]; snprintf(rq, sizeof rq, "%sbench:up", rp);
+        int fd = ctl_open(argv[2], argv[3], rq);   /* 上传: 往对方灌, 对方收下就扔 */
         if (fd < 0) return 1;
         int64_t t0 = now_ms(), sent = 0;
         while (now_ms() - t0 < (int64_t)secs * 1000) { long w = p_send(fd, z, sizeof z); if (w <= 0) break; sent += w; }
         double up = sent / ((now_ms() - t0) / 1000.0) / 1048576.0;
         p_close(fd);
-        char rq[32]; snprintf(rq, sizeof rq, "bench:dn:%d", secs);
+        snprintf(rq, sizeof rq, "%sbench:dn:%d", rp, secs);
         fd = ctl_open(argv[2], argv[3], rq);               /* 下载: 对方尽力发, 收到底为止 */
         if (fd < 0) return 1;
         int64_t got = 0, t1 = 0; long r;
@@ -247,8 +252,9 @@ int cmd_mesh(int argc, char **argv)
             "  custhub expose <端口 | 局域网IP:端口>        开放本机服务(或本机局域网里的设备)给别人转发; expose del 收回; expose 列出\n"
             "  custhub forward <本地端口> <名字> <端口 | 局域网IP:端口> [--lan]   连本机端口 = 连那台的服务(常驻; 要它的 port 通行证)\n"
             "  custhub forward del <本地端口> | forward     收回 / 列出\n"
+            "  custhub dns                                  DNS TXT 兜底: 状态, 和该往自己域名里放的 TXT 记录\n"
             "  custhub dht [get <名字> | selftest]          本机在公共 DHT 的发布状态 / 从 DHT 查某台入口(网络不通时的兜底) / 测 DHT 通不通\n"
-            "  custhub bench <名字> [秒]                  到这台的上传 / 下载速度(要有它的 shell 通行证; 默认各 5 秒)\n"
+            "  custhub bench <名字> [秒] [--via-relay]    到这台的上传 / 下载速度(要有它的 shell 通行证; 默认各 5 秒; 没有直连默认不测)\n"
             "  custhub key pass --to <机器,…> [--for <人>] [--svc \"sh file info port:N\"] [--hours 2(0 = 永久)]\n"
             "                                             签通行证; 不写 --for 是给自己, 直接生效\n"
             "                                             写 --for 时存成 <人>.pass, 发给对方\n\n"
@@ -296,8 +302,14 @@ int cmd_passcheck(char **a)
         b64_decode(a[2], strlen(a[2]), who, 32) != 32 || (strcmp(a[3], "-") && b64_decode(a[3], strlen(a[3]), node, 32) != 32)) {
         fprintf(stderr, "参数不对\n"); return 2;
     }
-    if (pass_parse(t, n < 0 ? 0 : (size_t)n, master, &P, why, sizeof why) ||
-        pass_allows(&P, who, strcmp(a[3], "-") ? node : NULL, strcmp(a[4], "-") ? a[4] : NULL, atoll(a[5]), why, sizeof why)) {
+    if (pass_parse(t, n < 0 ? 0 : (size_t)n, master, &P, why, sizeof why)) { printf("%s\n", why); return 1; }
+    if (!strncmp(a[4], "grant:", 6)) {                   /* 服务层的判断: 放行到什么程度 */
+        int g = pass_grant(&P, who, strcmp(a[3], "-") ? node : NULL, a[4] + 6, atoll(a[5]), why, sizeof why);
+        if (g < 0) { printf("%s\n", why); return 1; }
+        printf("ok%s\n", g == PG_CMD ? " cmd" : g == PG_DIR ? " dir" : g == PG_DROP ? " drop" : "");
+        return 0;
+    }
+    if (pass_allows(&P, who, strcmp(a[3], "-") ? node : NULL, strcmp(a[4], "-") ? a[4] : NULL, atoll(a[5]), why, sizeof why)) {
         printf("%s\n", why); return 1;
     }
     printf("ok\n");

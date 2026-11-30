@@ -451,7 +451,8 @@ void disc_tick(void)
     if (any_up) G.last_up_ms = now;
     lonely_tick(any_up, now);
     { const char *e = getenv("CUSTHUB_MESH_LONELY_S"); long ls = e ? atol(e) : 60;
-      dht_tick(!any_up && now - G.last_up_ms >= ls * 1000); }   /* DHT: 发布本机入口; 孤立时查别人的(dht.c) */
+      dht_tick(!any_up && now - G.last_up_ms >= ls * 1000);     /* DHT: 发布本机入口; 孤立时查别人的(dht.c) */
+      dns_tick(!any_up && now - G.last_up_ms >= ls * 1000); }   /* DNS TXT: 孤立时查(dnsseed.c) */
     b64_encode(G.id.ed, 32, b64);
     /* 地址: IPv4 可达报 IPv4, 只有 IPv6 可达报 IPv6; IPv6 另外跟在机器信息后面(|6=地址, 有 IPv6 出口但连不进来 = -) */
     static char v6[64]; static int has6, v6_gen; static int64_t v6_at;
@@ -580,7 +581,10 @@ int mesh_conf_load(const char *dir)
         else if (!strcmp(k, "dump")) G.dump = atoi(v);
         else if (!strcmp(k, "relay")) G.relay_off = !strcmp(v, "off");
         else if (!strcmp(k, "upnp")) G.upnp_off = !strcmp(v, "off");
+        else if (!strcmp(k, "proxy")) { const char *h = strncmp(v, "http://", 7) ? v : v + 7; snprintf(G.proxy, sizeof G.proxy, "%s", h); char *e = strchr(G.proxy, '/'); if (e) *e = 0; }
         else if (!strcmp(k, "github")) snprintf(G.github, sizeof G.github, "%s", v);
+        else if (!strcmp(k, "dnsseed")) snprintf(G.dnsseed, sizeof G.dnsseed, "%s", v);
+        else if (!strcmp(k, "dns_server")) snprintf(G.dns_server, sizeof G.dns_server, "%s", v);
         else if (!strcmp(k, "release_base")) snprintf(G.relbase, sizeof G.relbase, "%s", v);
         else if (!strcmp(k, "hello")) snprintf(G.hello, sizeof G.hello, "%s", v);
         else if (!strcmp(k, "log")) log_open(v);

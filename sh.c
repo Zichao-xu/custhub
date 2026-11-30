@@ -18,6 +18,7 @@ typedef struct {
     int started, peof, sent_x, cli_gone, ein;
     int64_t exit_ms;
     buf_t in, to_s, to_p;
+    char forced[PASSLINE];        /* 限定命令(通行证 cmd 行): 不管工程师要什么, 只跑这一条 */
 } shs_t;
 static shs_t S[MAXSH];
 
@@ -36,13 +37,14 @@ static void sh_free(int k)
     memset(x, 0, sizeof *x);
 }
 
-int sh_accept(char *why, size_t wcap)
+int sh_accept(const char *forced, char *why, size_t wcap)
 {
     for (int k = 0; k < MAXSH; k++) if (!S[k].used) {
         int fd[2];
         if (p_pair(fd)) { snprintf(why, wcap, "开不了 shell 通道"); return -1; }
         memset(&S[k], 0, sizeof S[k]);
         S[k].used = 1; S[k].s = fd[1]; S[k].h = -1; S[k].pfd = -1;
+        if (forced) snprintf(S[k].forced, sizeof S[k].forced, "%s", forced);
         return fd[0];
     }
     snprintf(why, wcap, "shell 太多了");
@@ -63,6 +65,7 @@ static void on_frame(int k, int type, const uint8_t *p, size_t n)
         for (char *c = term; *c; c++) if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '.')) *c = 0;
         nl = strchr(t, '\n');
         const char *cmd = nl && nl[1] ? nl + 1 : NULL;
+        if (x->forced[0]) { if (cmd) logf_("限定命令的通行证: 不跑对方给的命令, 只跑 %s", x->forced); cmd = x->forced; }
         char why[96];
         x->h = p_pty_open(cmd, rows, cols, term, &x->pfd, why, sizeof why);
         x->started = 1;
@@ -73,7 +76,7 @@ static void on_frame(int k, int type, const uint8_t *p, size_t n)
             logf_("开 shell 失败: %s", why);
             return;
         }
-        logf_("开了 shell(%s, %dx%d)", cmd ? "命令" : "交互", cols, rows);
+        logf_("开了 shell(%s, %dx%d)", x->forced[0] ? "限定命令" : cmd ? "命令" : "交互", cols, rows);
         return;
     }
     if (type == 'D') buf_add(&x->to_p, p, n);

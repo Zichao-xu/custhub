@@ -6,7 +6,9 @@
  *   custhub-pass v1
  *   key   <发起方节点公钥 base64>
  *   to    all | <节点公钥 base64> ...
- *   svc   sh file info port:* port:22,3389        (任意组合, 空格分开)
+ *   svc   sh file info port:* port:22,3389 cmd drop   (任意组合, 空格分开)
+ *   cmd   <一条命令>                     (可选; svc 有 cmd 才要: 进 shell 只能跑这一条, 像 OpenSSH 的 ForceCommand)
+ *   dir   <目录>                         (可选; 文件服务只能在这个目录里: file = 读写, drop = 只能往里投新文件)
  *   from  2026-11-19T18:00:00Z           (UTC)
  *   until 2026-11-19T20:00:00Z | never   (时长不限; never = 永久)
  *   --end--
@@ -34,6 +36,7 @@ static int64_t utc_parse(const char *s)
     return days * 86400 + h * 3600 + mi * 60 + se;
 }
 
+static int svc_ok(const char *line, const char *req);
 static int why_(char *why, size_t wcap, const char *m) { if (why) snprintf(why, wcap, "%s", m); return -1; }
 
 int pass_parse(const char *text, size_t len, const uint8_t master[32], pass_t *p, char *why, size_t wcap)
@@ -68,6 +71,11 @@ int pass_parse(const char *text, size_t len, const uint8_t master[32], pass_t *p
         else if (!strcmp(k, "svc")) { if (strlen(v) >= sizeof p->svc) return why_(why, wcap, "通行证 svc 太长"); snprintf(p->svc, sizeof p->svc, "%s", v); }
         else if (!strcmp(k, "from")) p->from = utc_parse(v);
         else if (!strcmp(k, "until")) p->until = !strcmp(v, "never") ? PASSNEVER : utc_parse(v);
+        else if (!strcmp(k, "cmd") || !strcmp(k, "dir")) {   /* 老版本不认这两行, 整张拒: 收窄的通行证在老机器上不会变宽 */
+            char *d = !strcmp(k, "cmd") ? p->cmd : p->dir;
+            if (!*v || strlen(v) >= PASSLINE) return why_(why, wcap, "通行证 cmd / dir 不对");
+            snprintf(d, PASSLINE, "%s", v);
+        }
         else if (!strcmp(k, "via")) return why_(why, wcap, "还不支持委派");
         else return why_(why, wcap, "通行证里有不认识的行");
     }
@@ -75,6 +83,8 @@ int pass_parse(const char *text, size_t len, const uint8_t master[32], pass_t *p
     if (!p->to_all && !p->nto) return why_(why, wcap, "通行证没有 to");
     if (!p->svc[0]) return why_(why, wcap, "通行证没有 svc");
     if (p->from < 0 || p->until < 0 || p->until <= p->from) return why_(why, wcap, "通行证有效期不对");
+    if (svc_ok(p->svc, "cmd") != !!p->cmd[0]) return why_(why, wcap, "通行证 svc 的 cmd 和 cmd 行要一起有");
+    if (svc_ok(p->svc, "drop") && !p->dir[0]) return why_(why, wcap, "通行证 svc 有 drop 就要有 dir 行");
     return 0;
 }
 
@@ -108,4 +118,23 @@ int pass_allows(const pass_t *p, const uint8_t who[32], const uint8_t node[32], 
     }
     if (svc && !svc_ok(p->svc, svc)) return why_(why, wcap, "通行证不含这项服务");
     return 0;
+}
+
+/* 这张通行证给 req 放行到什么程度(服务层和本机挑通行证都用这一个):
+ *   PG_FULL 完整 / PG_CMD shell 只能跑 cmd 行 / PG_DIR 文件只能在 dir 里 / PG_DROP 文件只能往 dir 里投; <0 不放行(why)
+ *   sh 包含 file、info、测速; 测速只认 sh(cmd 不行, 免得限定命令的人拿它灌流量) */
+int pass_grant(const pass_t *p, const uint8_t who[32], const uint8_t node[32], const char *req, int64_t now_s, char *why, size_t wcap)
+{
+    if (pass_allows(p, who, node, NULL, now_s, why, wcap)) return -1;
+    int sh = svc_ok(p->svc, "sh");
+    if (!strncmp(req, "bench:", 6)) { if (sh) return PG_FULL; }
+    else if (!strncmp(req, "info:", 5)) { if (sh || svc_ok(p->svc, "info")) return PG_FULL; }
+    else if (!strcmp(req, "sh")) { if (sh) return PG_FULL; if (svc_ok(p->svc, "cmd")) return PG_CMD; }
+    else if (!strcmp(req, "file")) {
+        if (sh) return PG_FULL;
+        if (svc_ok(p->svc, "file")) return p->dir[0] ? PG_DIR : PG_FULL;
+        if (svc_ok(p->svc, "drop")) return PG_DROP;
+    }
+    else if (svc_ok(p->svc, req)) return PG_FULL;
+    return why_(why, wcap, "通行证不含这项服务");
 }

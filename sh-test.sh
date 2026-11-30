@@ -124,5 +124,23 @@ grep -q "size2 True" "$T/tty.out" && ok "工程师拉大窗口, 对方跟着变(
 grep -q "ctrlc True" "$T/tty.out" && grep -q "alive True" "$T/tty.out" && ok "Ctrl-C 只打断对方的命令, 会话还在" || ng "Ctrl-C: $(cat "$T/tty.out")"
 grep -q "exit 5" "$T/tty.out" && ok "交互退出码带回(5)" || ng "交互退出码: $(cat "$T/tty.out")"
 
+echo "== 6 限定命令(通行证 cmd)、测速不走中转、访问日志"
+o=$(t30 $M bench "$T/e" b 1 2>&1); c=$?
+[ $c != 0 ] && echo "$o" | grep -q "没有直连" && ok "没有直连(经 r 中转): bench 默认不测, 说清楚" || ng "经中转 bench 没拒: $c $o"
+o=$(t30 $M bench "$T/e" b 1 --via-relay 2>&1); c=$?
+[ $c = 0 ] && echo "$o" | grep -q "上传" && ok "--via-relay: 照测" || ng "--via-relay: $c $o"
+grep -q "访问 开始: e 凭通行证开本机 sh(经 r 中转)" "$T/b.log" && grep -qE "访问 结束: e 开 sh, [0-9]+ 秒, 收 [0-9]+ 字节 / 发 [0-9]+ 字节" "$T/b.log" && ok "b 的访问日志: 谁、开什么、经哪条路、多久、多少字节" || ng "访问日志: $(grep 访问 "$T/b.log" | tail -3)"
+mv "$T/e/pass" "$T/e/pass.full"; mv "$T/e/pass.1" "$T/e/pass1.full" 2>/dev/null
+$M key --dir "$T/e" pass --to b --cmd 'echo forced-$((40+2))' 2>/dev/null || ng "签限定命令失败"
+ssh-add -q -D 2>/dev/null                               # 上锁: 解锁着没合适的证会自动签一张全权的
+o=$(S -- echo wanted </dev/null | tr -d '\r')
+[ "$o" = "forced-42" ] && ok "限定命令: 不管要什么都只跑通行证里那条" || ng "限定命令输出: [$o]"
+o=$(S </dev/null 2>&1 | tr -d '\r')
+echo "$o" | grep -q "forced-42" && ok "要交互 shell 也只跑那条" || ng "交互: [$o]"
+grep -q "限定命令的通行证: 不跑对方给的命令" "$T/b.log" && ok "b 记下对方给的命令被忽略" || ng "没记"
+o=$(t30 $M bench "$T/e" b 1 --via-relay 2>&1); c=$?
+[ $c != 0 ] && ok "限定命令的通行证不能测速" || ng "限定命令测速了: $o"
+rm -f "$T/e/pass"; mv "$T/e/pass.full" "$T/e/pass"; mv "$T/e/pass1.full" "$T/e/pass.1" 2>/dev/null; ssh-add -q "$T/master" 2>/dev/null
+
 echo "== 结果: 通过 $pass, 失败 $fail"
 [ $fail = 0 ]

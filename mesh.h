@@ -84,9 +84,12 @@ typedef struct {
 /* ---------- 通行证(pass.c, design-v3 §0 第 11 条) ---------- */
 #define PASSMAX   4096           /* 通行证原文 */
 #define PASSTO    32             /* to 最多几台 */
+#define PASSLINE  512            /* cmd / dir 行最长 */
 #define PASSNEVER INT64_MAX      /* until never: 永久有效 */
 #define PASSSKEW  300            /* 时钟容差前后 5 分钟 */
-typedef struct { uint8_t key[32]; int to_all, nto; uint8_t to[PASSTO][32]; char svc[160]; int64_t from, until; } pass_t;
+typedef struct { uint8_t key[32]; int to_all, nto; uint8_t to[PASSTO][32]; char svc[160]; int64_t from, until;
+                 char cmd[PASSLINE], dir[PASSLINE]; } pass_t;   /* cmd: svc 有 cmd 时 shell 只能跑这一条; dir: 文件服务(file / drop)只能在这个目录里 */
+enum { PG_FULL = 0, PG_CMD, PG_DIR, PG_DROP };           /* pass_grant: 放行到什么程度(<0 = 不放行) */
 
 /* ---------- 链路 / 流 ---------- */
 enum { C_FREE, C_CONNECTING, C_HS, C_UP };
@@ -102,6 +105,7 @@ typedef struct {
     int probe_in;                 /* 对方拨过来只为测本机端口: 握手完就断 */
     int probe_ans;                /* 替别人测完回哪种帧: F_PROBEA / F_MPROBEA */
     int hold;                     /* 保映射的链路(map.c): 从打洞端口拨到可达节点的长连接, 不参与去重 */
+    int proxy;                    /* 经 HTTP 代理拨的(conf proxy): 1 = 在连代理, 2 = 等代理回 CONNECT, 3 = 通了; 这条看不出本机真实出口, 不拿来查映射 */
     member_t *pm;                 /* 对方在名单里的那一行(握手后); 访客链路上可达节点这边是 NULL */
     int guest;                    /* 访客链路(design-v3 §0 第 11 条: 通行证即入场券): 可达节点这边 = 对方是名单外的持证人; 发起方这边 = 本机以访客身份挂上 */
     pass_t gp;                    /* 可达节点这边: 访客出示的通行证(只转发到它 to 里的机器, 到期断开) */
@@ -127,11 +131,13 @@ typedef struct {
     long win;                     /* 本机给对方的窗口(收方): 从 WIN 起, 本地消费得过来就翻倍, 最大 WINMAX */
     int tried[8], ntried;
     int fwd;                      /* 服务转发(fwd.c)开的: 第几条 + 1; 本地连接是应用自己的, 不写控制口的 OK / ERR 那行 */
+    int64_t born, nin, nout;      /* 接收端访问日志: 开始时刻 / 对方送进本机的字节 / 本机送出去的字节 */
 } stream_t;
 
 typedef struct {
     uint8_t ed[32]; char name[32], addr[64], alt[64], why[96];   /* addr: 可达节点自报(没有就是名单); alt: 名单里的线索(与 addr 不同时轮流试) */
     int conn, flip; int64_t next_try, backoff;
+    int dfail;                    /* 直接拨连续失败几次(配了 proxy 时, 2 次起改经代理拨, 之后直拨 / 代理轮流) */
     char addr6[80], why6[96]; int conn6; int64_t next6, back6;   /* IPv6 那条(对方 IPv6 可达才有), 和 IPv4 那条同时挂着 */
     char ep[4][64]; int nep, direct;  /* 对方报的局域网端点; direct = 对方不可达, 只试端点(退避放长) */
 } target_t;
@@ -144,6 +150,7 @@ typedef struct {
     uint8_t master[32];
     trust_t trust; int me_relay;
     char listen[64], announce[64], ctl[64], fallback[256];
+    char proxy[96];               /* conf proxy 主机:端口: HTTP 代理(CONNECT), 直连不通时链路经它出去(客户机只能走代理上网时) */
     char hello[200];              /* 报到时自报的信息(机器名、通道公钥等), 管理员批准时对照用 */
     int allow[16], nallow;
     int lfd, cfd;
@@ -168,6 +175,7 @@ typedef struct {
     int upnp_udp;                 /* UDP 也映射上了: 外部端口(先试和 TCP 同一个, 占了就顺延; 0 = 没映射) */
     int uin_ok; char uin_state[200];   /* UDP 入站: 回连验证过(别人发到本机 UDP 映射的包收到了) / 结果说明 */
     char github[100];             /* conf: github 仓库(owner/name), 发布物从它的 Release 取 */
+    char dnsseed[128], dns_server[64];   /* conf dnsseed <域名>: 孤立时查它的 TXT 找人(dnsseed.c); dns_server <IP[:端口]>: 指定解析器(默认系统的) */
     char relbase[200];            /* conf: release_base <网址>, 发布物从这里取(自建发布源 / 镜像), 取代 GitHub 那一串 */
     char upnp_why[96];
     int quiet;                    /* 命令行工具: 没配日志文件时不往 stderr 打日志 */
@@ -307,6 +315,9 @@ void link_accept(int lfd);                                /* link.c: 收一个�
 /* map.c: 映射公网(全锥 NAT 后面的节点自己保住一个 IPv4 映射当公网入口) */
 /* dht.c: DHT 兜底(BEP44) */
 void dht_tick(int lonely);
+void dns_tick(int lonely);                              /* dnsseed.c: 孤立时查 conf dnsseed 域名的 TXT */
+void dns_text(buf_t *o);
+int  dns_parse_txt(const uint8_t *b, size_t n, uint16_t id, void (*cb)(const char *txt, void *u), void *u);
 void dht_step(void);
 void dht_text(buf_t *o);
 int  dht_busy(void);
@@ -330,11 +341,12 @@ const char *name_of(const uint8_t ed[32]);
 int  pass_parse(const char *text, size_t len, const uint8_t master[32], pass_t *p, char *why, size_t wcap);   /* 验签 + 解析; 0 好 */
 /* who 用这张通行证进 node(NULL = 只问能不能进网)、用 svc("sh" / "port:<n>", NULL = 不问服务)行不行; 0 行 */
 int  pass_allows(const pass_t *p, const uint8_t who[32], const uint8_t node[32], const char *svc, int64_t now_s, char *why, size_t wcap);
+int  pass_grant(const pass_t *p, const uint8_t who[32], const uint8_t node[32], const char *req, int64_t now_s, char *why, size_t wcap);   /* PG_*, <0 不放行 */
 /* svc.c 服务层: 发起方(握手证明的 x25519 公钥 rs)带着请求和通行证要开服务 → 本地 fd(非阻塞); -1 拒绝(why 写原因)
  *   who 填发起方 ed25519 公钥(取自通行证) */
 int  svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t plen, uint8_t who[32], char *why, size_t wcap);
 /* sh.c: sh 服务 */
-int  sh_accept(char *why, size_t wcap);                  /* 新会话 → 交给连通层的本地 fd */
+int  sh_accept(const char *forced, char *why, size_t wcap);   /* 新会话 → 交给连通层的本地 fd; forced: 限定命令(通行证 cmd 行), NULL = 照工程师给的 */
 void sh_poll_add(pfd_t *p, int *np, int *map);           /* map 编号 3000 起 */
 /* events.c: 事件(watch / wait / 告警) */
 void events_tick(void);
@@ -351,7 +363,7 @@ void info_io(int k, short rev);
 void info_tick(void);
 void log_tail(buf_t *o, int lines, const char *key);
 /* file.c: 传文件 */
-int  file_accept(char *why, size_t wcap);
+int  file_accept(const char *root, int drop, char *why, size_t wcap);   /* root: 只能在这个目录里(NULL 不限); drop: 只能往里投新文件 */
 void file_poll_add(pfd_t *p, int *np, int *map);         /* map 编号 8000 起 */
 void file_io(int k, short rev);
 void file_tick(void);
@@ -384,7 +396,7 @@ const char *node_default(void);                          /* 默认节点目录(�
 #define PASSSLOTS 8              /* 本机存的通行证: <目录>/pass, pass.1 … pass.7 */
 int  pass_load(const uint8_t *dst, const char *svc, char *buf, size_t cap);   /* 发起方: 挑一张对 dst + 服务有效的(dst NULL: 没过期就行); 没有返回 0 */
 int  pass_store(const char *text, size_t len, char *slot, size_t scap);       /* 存进 <目录>: 同对象同范围的替换, 否则空位 / 过期的 / 最早到期的; 0 成功 */
-size_t pass_sign(const uint8_t who[32], const char *tos, const char *svc, double hours, char *text, size_t cap, int64_t *until, char *why, size_t wcap);   /* key.c: 问 ssh-agent 里的主钥匙签一张, 签完自验; 签不了返回 0 */
+size_t pass_sign(const uint8_t who[32], const char *tos, const char *svc, const char *cmd, const char *dir, double hours, char *text, size_t cap, int64_t *until, char *why, size_t wcap);   /* key.c: 问 ssh-agent 里的主钥匙签一张, 签完自验; 签不了返回 0 */
 #define PASSAUTO_H 0             /* 主钥匙解锁着、没有合适的通行证时, 给本机自动签的有效小时数(0 = 永久) */
 int  cmd_pass_local(int argc, char **argv);              /* custhub pass [文件]: 装上 / 列出本机通行证(经本机守护) */
 void pass_text(buf_t *o, const char *one, size_t olen);  /* 通行证一览(守护里用) */

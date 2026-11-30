@@ -34,21 +34,25 @@ static int ok_svc(const char *s)
     char b[200]; snprintf(b, sizeof b, "%s", s);
     char *sv = NULL; int n = 0;
     for (char *t = m_tok(b, " ", &sv); t; t = m_tok(NULL, " ", &sv), n++) {
-        if (!strcmp(t, "sh") || !strcmp(t, "file") || !strcmp(t, "info") || !strcmp(t, "port:*")) continue;
+        if (!strcmp(t, "sh") || !strcmp(t, "file") || !strcmp(t, "info") || !strcmp(t, "port:*") || !strcmp(t, "cmd") || !strcmp(t, "drop")) continue;
         if (strncmp(t, "port:", 5) || !t[5]) return 0;
         for (const char *c = t + 5; *c; c++) if (!((*c >= '0' && *c <= '9') || *c == ',')) return 0;
     }
     return n > 0;
 }
 
-size_t pass_sign(const uint8_t who[32], const char *tos, const char *svc, double hours, char *text, size_t cap, int64_t *until, char *why, size_t wcap)
+size_t pass_sign(const uint8_t who[32], const char *tos, const char *svc, const char *cmd, const char *dir, double hours, char *text, size_t cap, int64_t *until, char *why, size_t wcap)
 {
-    static char body[PASSMAX]; static pass_t P;
+    static char body[PASSMAX], extra[2 * PASSLINE + 16]; static pass_t P;
     char whob[48], fs[24], us[24];
     b64_encode(who, 32, whob);
     int64_t now = wall_ms() / 1000, from = now - 60, u = hours > 0 ? now + (int64_t)(hours * 3600) : PASSNEVER;
     utc_fmt(from, fs); utc_fmt(u, us);
-    int bl = snprintf(body, sizeof body, "custhub-pass v1\nkey %s\nto %s\nsvc %s\nfrom %s\nuntil %s\n--end--\n", whob, tos, svc, fs, us);
+    int el = 0;                                           /* 收窄的两行(可选): cmd 限定命令, dir 限定目录 */
+    if (cmd && *cmd) el += snprintf(extra + el, sizeof extra - (size_t)el, "cmd %s\n", cmd);
+    if (dir && *dir) el += snprintf(extra + el, sizeof extra - (size_t)el, "dir %s\n", dir);
+    extra[el] = 0;
+    int bl = snprintf(body, sizeof body, "custhub-pass v1\nkey %s\nto %s\nsvc %s\n%sfrom %s\nuntil %s\n--end--\n", whob, tos, svc, extra, fs, us);
     if (bl <= 0 || (size_t)bl >= sizeof body || (size_t)bl >= cap) { snprintf(why, wcap, "通行证太长"); return 0; }
 
     uint8_t tbs[256], req[512], resp[512], sig[64];
@@ -70,7 +74,7 @@ size_t pass_sign(const uint8_t who[32], const char *tos, const char *svc, double
 
 int cmd_pass(int argc, char **argv)
 {
-    const char *dir = NULL, *to = NULL, *svc = "sh", *forw = NULL, *out = NULL; double hours = 2;
+    const char *dir = NULL, *to = NULL, *svc = NULL, *forw = NULL, *out = NULL, *cmd = NULL, *rdir = NULL; double hours = 2;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--to") && v) { to = v; i++; }
@@ -78,18 +82,32 @@ int cmd_pass(int argc, char **argv)
         else if (!strcmp(a, "--for") && v) { forw = v; i++; }
         else if (!strcmp(a, "--out") && v) { out = v; i++; }
         else if (!strcmp(a, "--hours") && v) { hours = atof(v); i++; }
+        else if (!strcmp(a, "--cmd") && v) { cmd = v; i++; }
+        else if (!strcmp(a, "--path") && v) { rdir = v; i++; }
         else if (!dir && a[0] != '-') dir = a;
         else { dir = NULL; break; }
     }
     if (!dir || !to) {
         fprintf(stderr, "用法: custhub key pass --to all|机器,… [--svc \"sh file info port:22\"(默认 sh)] [--for 名字|公钥] [--hours N(默认 2; 0 = 永久)] [--out 文件|-]\n"
+                        "                       [--cmd \"命令\"(进 shell 只能跑这一条; svc 默认 cmd)] [--path 目录(文件只能在这里; svc 用 file 或 drop = 只能往里投)]\n"
                         "  不写 --for: 给本机, 直接生效; 写 --for: 存成 <名字>.pass, 发给对方, 对方 custhub pass <文件> 装上\n");
         return 2;
     }
     G.quiet = 1;
     if (mesh_conf_load(dir)) { fprintf(stderr, "读不了 %s 的节点配置(要有 node.key、conf 里的 master、trust)\n", dir); return 2; }
     if (hours < 0 || hours > 1e6) { fprintf(stderr, "--hours 要是 0(永久)或正的小时数\n"); return 2; }
-    if (!ok_svc(svc)) { fprintf(stderr, "--svc 不对: 只认 sh、file、info、port:*、port:22,3389(空格分开)\n"); return 2; }
+    if (!svc) svc = cmd ? "cmd" : "sh";
+    if (!ok_svc(svc)) { fprintf(stderr, "--svc 不对: 只认 sh、file、info、cmd、drop、port:*、port:22,3389(空格分开)\n"); return 2; }
+    {
+        char b[200]; snprintf(b, sizeof b, " %s ", svc);
+        int hcmd = strstr(b, " cmd ") != NULL, hdrop = strstr(b, " drop ") != NULL, hfile = strstr(b, " file ") != NULL, hsh = strstr(b, " sh ") != NULL;
+        if (hcmd != !!cmd) { fprintf(stderr, "--cmd 和 svc 里的 cmd 要一起给\n"); return 2; }
+        if (cmd && (strchr(cmd, '\n') || strchr(cmd, '\r') || strlen(cmd) >= PASSLINE)) { fprintf(stderr, "--cmd 不能换行, 最长 %d 字节\n", PASSLINE - 1); return 2; }
+        if (hdrop && !rdir) { fprintf(stderr, "svc 有 drop(投递箱)就要给 --path\n"); return 2; }
+        if (rdir && !hdrop && !hfile) { fprintf(stderr, "--path 只管文件服务: svc 要有 file 或 drop\n"); return 2; }
+        if (rdir && hsh) fprintf(stderr, "注意: svc 里有 sh, 能进 shell 就能碰全盘, --path 只是摆设\n");
+        if (rdir && (strchr(rdir, '\n') || strchr(rdir, '\r') || strlen(rdir) >= PASSLINE)) { fprintf(stderr, "--path 不能换行, 最长 %d 字节\n", PASSLINE - 1); return 2; }
+    }
 
     uint8_t who[32]; char whob[48];
     if (!forw) memcpy(who, G.id.ed, 32);
@@ -111,7 +129,7 @@ int cmd_pass(int argc, char **argv)
         }
     }
     static char text[PASSMAX]; char why[160], us[24], ex[48]; int64_t until;
-    size_t len = pass_sign(who, tos, svc, hours, text, sizeof text, &until, why, sizeof why);
+    size_t len = pass_sign(who, tos, svc, cmd, rdir, hours, text, sizeof text, &until, why, sizeof why);
     if (!len) { fprintf(stderr, "签不了: %s\n", why); return 1; }
     utc_fmt(until, us);
     if (until == PASSNEVER) snprintf(ex, sizeof ex, "永久有效"); else snprintf(ex, sizeof ex, "%s 到期", us);
@@ -436,12 +454,13 @@ loaded:
         return 0;
     }
     if (!strcmp(c, "seed")) {
-        const char *repo = G.github[0] ? G.github : NULL, *out = NULL;
-        for (int i = 1; i + 1 < k; i++) { if (!strcmp(av[i], "--github")) repo = av[++i]; else if (!strcmp(av[i], "--out")) out = av[++i]; }
+        const char *repo = G.github[0] ? G.github : NULL, *out = NULL, *dns = G.dnsseed[0] ? G.dnsseed : NULL;
+        for (int i = 1; i + 1 < k; i++) { if (!strcmp(av[i], "--github")) repo = av[++i]; else if (!strcmp(av[i], "--out")) out = av[++i]; else if (!strcmp(av[i], "--dns")) dns = av[++i]; }
         if (!repo) { fprintf(stderr, "要 --github 仓库(本机 conf 里也没有)\n"); return 2; }
         char ml[200]; master_line(ml, sizeof ml);
         static char s[MAXTEXT + 512 + MAXM * 200], hs[MAXM * 200]; hints_text(hs, sizeof hs);   /* 附本机地址簿里的可达地址 */
-        int n = snprintf(s, sizeof s, "custhub-seed v1\nmaster %s\ngithub %s\n%s--trust--\n", ml, repo, hs);
+        char dl[160] = ""; if (dns && strcmp(dns, "-")) snprintf(dl, sizeof dl, "dns %s\n", dns);   /* DNS TXT 兜底的域名(老版本的 join 不看多的行) */
+        int n = snprintf(s, sizeof s, "custhub-seed v1\nmaster %s\ngithub %s\n%s%s--trust--\n", ml, repo, dl, hs);
         memcpy(s + n, G.trust.text, G.trust.tlen);
         size_t tl = (size_t)n + G.trust.tlen;
         if (out) { if (m_write(out, s, tl)) { fprintf(stderr, "写不了 %s\n", out); return 1; } fprintf(stderr, "种子 → %s(名单 v%ld)\n", out, G.trust.ver); }

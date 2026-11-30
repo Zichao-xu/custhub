@@ -28,20 +28,27 @@ void buf_eat(buf_t *b, size_t n)
 void buf_free(buf_t *b) { free(b->p); b->p = NULL; b->len = b->cap = 0; }
 
 
-/* 日志: conf 里给了 log 就写文件(超过 1MB 换到 .1), 否则 stderr */
-static FILE *logfp; static char logp[600];
+/* 日志: conf 里给了 log 就写文件, 否则 stderr
+ *   超过 1MB 换到 .1(只留一份旧的): 启动时查一次, 写的时候也按已写字节数查(守护常年不重启, 小闪存的机器不能一直涨) */
+static long logmax(void) { const char *e = getenv("CUSTHUB_TEST_LOGMAX"); return e && atol(e) > 0 ? atol(e) : 1024L * 1024; }   /* 测试开关: 换小一点 */
+static FILE *logfp; static char logp[600]; static long logsz;
 const char *log_path(void) { return logp; }
+static void log_rotate(void)
+{
+    char old[620];
+    snprintf(old, sizeof old, "%s.1", logp);
+    if (logfp) { fclose(logfp); logfp = NULL; }      /* Windows 上开着的文件改不了名: 先关 */
+    remove(old); rename(logp, old);
+    logfp = fopen(logp, "ab"); logsz = 0;
+}
 void log_open(const char *path)
 {
     snprintf(logp, sizeof logp, "%s", path);
-    char old[600];
     FILE *f = fopen(path, "rb");
-    if (f) {
-        fseek(f, 0, SEEK_END);
-        long sz = ftell(f); fclose(f);
-        if (sz > 1024 * 1024) { snprintf(old, sizeof old, "%s.1", path); remove(old); rename(path, old); }
-    }
-    logfp = fopen(path, "ab");
+    logsz = 0;
+    if (f) { fseek(f, 0, SEEK_END); logsz = ftell(f); fclose(f); }
+    if (logsz > logmax()) log_rotate();
+    else logfp = fopen(path, "ab");
 }
 
 void logf_(const char *fmt, ...)
@@ -56,6 +63,7 @@ void logf_(const char *fmt, ...)
     va_list ap; va_start(ap, fmt); vfprintf(o, fmt, ap); va_end(ap);
     fputc('\n', o);
     fflush(o);
+    if (o == logfp) { long at = ftell(o); if (at > 0) logsz = at; if (logsz > logmax()) log_rotate(); }
 }
 
 

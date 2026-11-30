@@ -597,7 +597,8 @@ static char *seed_now(size_t *len)
     static char hs[MAXM * 200]; hints_text(hs, sizeof hs);   /* 可达地址: 老版本的 join 只认 master / github, 多的行不看 */
     char *o = malloc(G.trust.tlen + 512 + strlen(hs));
     if (!o) return NULL;
-    int n = snprintf(o, 512 + strlen(hs), "custhub-seed v1\nmaster %s\ngithub %s\n%s--trust--\n", ml, G.github[0] ? G.github : "-", hs);
+    char dl[160] = ""; if (G.dnsseed[0]) snprintf(dl, sizeof dl, "dns %s\n", G.dnsseed);
+    int n = snprintf(o, 512 + strlen(hs), "custhub-seed v1\nmaster %s\ngithub %s\n%s%s--trust--\n", ml, G.github[0] ? G.github : "-", dl, hs);
     memcpy(o + n, G.trust.text, G.trust.tlen);
     *len = (size_t)n + G.trust.tlen;
     return o;

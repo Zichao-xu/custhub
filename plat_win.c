@@ -272,6 +272,22 @@ int p_stderr_tty(void) { DWORD m; return GetConsoleMode(GetStdHandle(STD_ERROR_H
 int p_isdir(const char *path) { WCHAR *p = wide(path); DWORD a = p ? GetFileAttributesW(p) : INVALID_FILE_ATTRIBUTES; free(p); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
 int p_remove(const char *path) { WCHAR *p = wide(path); int r = p ? _wremove(p) : -1; free(p); return r; }
 char p_sep(void) { return '\\'; }
+int p_realpath(const char *path, char *out, size_t cap)   /* Vista 起有 GetFinalPathNameByHandleW(Win7 也行); 去掉 \\?\ 前缀 */
+{
+    WCHAR *p = wide(path), buf[1100];
+    if (!p) return -1;
+    HANDLE h = CreateFileW(p, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(p);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    DWORD n = GetFinalPathNameByHandleW(h, buf, 1100, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (!n || n >= 1100) return -1;
+    WCHAR *w = buf;
+    if (!wcsncmp(w, L"\\\\?\\UNC\\", 8)) { w += 6; *w = L'\\'; }    /* \\?\UNC\srv\x → \\srv\x */
+    else if (!wcsncmp(w, L"\\\\?\\", 4)) w += 4;
+    int m = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
+    return m > 0 ? 0 : -1;
+}
 
 static DWORD WINAPI pump_in(LPVOID arg)          /* 标准输入 → socket; 读完半关 */
 {
@@ -1087,6 +1103,59 @@ int p_private_dir(const char *path)
 const char *p_plat(void) { return CH_PLAT; }
 void p_run_prepare(const char *dir) { (void)dir; }
 const char *p_conf_default(void) { return ""; }
+
+/* 代理地址规整: 去掉 http:// 和末尾的 /; socks 之类不是 HTTP 代理, 不要 */
+static int proxy_norm(const char *v, char *out, size_t cap)
+{
+    if (!v || !*v) return -1;
+    if (strstr(v, "://") && strncmp(v, "http://", 7) && strncmp(v, "HTTP://", 7)) return -1;
+    if (!strncmp(v, "http://", 7) || !strncmp(v, "HTTP://", 7)) v += 7;
+    const char *at = strchr(v, '@'); if (at) v = at + 1;   /* 带账号密码的不支持认证, 只取地址(连得上就用, 不行会说代理不给接) */
+    size_t n = strcspn(v, "/ \t\r\n");
+    if (!n || n >= cap || !memchr(v, ':', n)) return -1;
+    memcpy(out, v, n); out[n] = 0;
+    return 0;
+}
+int p_dns_servers(char out[][48], int max)           /* GetNetworkParams 的 DNS 列表(iphlpapi, 已经链着) */
+{
+    ULONG sz = 0; int n = 0;
+    if (GetNetworkParams(NULL, &sz) != ERROR_BUFFER_OVERFLOW || !sz) return 0;
+    FIXED_INFO *fi = malloc(sz);
+    if (!fi) return 0;
+    if (GetNetworkParams(fi, &sz) == NO_ERROR)
+        for (IP_ADDR_STRING *a = &fi->DnsServerList; a && n < max; a = a->Next)
+            if (a->IpAddress.String[0] && strcmp(a->IpAddress.String, "0.0.0.0")) snprintf(out[n++], 48, "%s", a->IpAddress.String);
+    free(fi);
+    return n;
+}
+int p_sys_proxy(char *out, size_t cap)                 /* 环境变量 → 当前用户的系统代理(WinHttpGetIEProxyConfigForCurrentUser, 按需加载) */
+{
+    static const char *k[] = { "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy" };
+    for (int i = 0; i < 4; i++) if (!proxy_norm(getenv(k[i]), out, cap)) return 0;
+    typedef struct { BOOL fAutoDetect; LPWSTR lpszAutoConfigUrl, lpszProxy, lpszProxyBypass; } iecfg_t;
+    HMODULE m = LoadLibraryA("winhttp.dll");
+    BOOL (WINAPI *get)(iecfg_t *) = NULL;
+    if (m) *(FARPROC *)&get = GetProcAddress(m, "WinHttpGetIEProxyConfigForCurrentUser");
+    iecfg_t c; memset(&c, 0, sizeof c);
+    if (!get || !get(&c)) return -1;
+    char v[600] = ""; int rc = -1;
+    if (c.lpszProxy) WideCharToMultiByte(CP_UTF8, 0, c.lpszProxy, -1, v, sizeof v, NULL, NULL);
+    if (v[0]) {                                         /* "主机:端口" 或 "http=a:1;https=b:2;socks=…" */
+        if (!strchr(v, '=')) rc = proxy_norm(v, out, cap);
+        else {
+            const char *want[] = { "https=", "http=" };
+            for (int w = 0; w < 2 && rc; w++) {
+                char *h = strstr(v, want[w]);
+                if (h) { char t[300]; size_t n = strcspn(h + strlen(want[w]), ";"); if (n < sizeof t) { memcpy(t, h + strlen(want[w]), n); t[n] = 0; rc = proxy_norm(t, out, cap); } }
+            }
+        }
+    }
+    if (c.lpszAutoConfigUrl) GlobalFree(c.lpszAutoConfigUrl);
+    if (c.lpszProxy) GlobalFree(c.lpszProxy);
+    if (c.lpszProxyBypass) GlobalFree(c.lpszProxyBypass);
+    return rc;
+}
+
 void p_hostname(char *out, size_t cap) { DWORD n = (DWORD)cap; if (!GetComputerNameA(out, &n)) snprintf(out, cap, "win"); }
 void p_sleep_ms(int ms) { Sleep((DWORD)ms); }
 const char *p_service_kind(void) { const char *k = getenv("CUSTHUB_SVC_KIND"); return k && *k ? k : "task"; }

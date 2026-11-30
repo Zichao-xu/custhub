@@ -71,6 +71,25 @@ CUSTHUB_PATH_DIR=$T/bin CUSTHUB_SVC_KIND=systemd $M join --seed "$T/seed" --wait
 [ "$(readlink "$T/bin/custhub")" = "$T/home/custhub" ] && "$T/bin/custhub" version | grep -q "^custhub " && grep -q "命令: custhub → $T/bin/custhub" "$T/join3.out" && ok "join 后 custhub 在 PATH 目录里(链到安装目录那份), 能直接跑" || ng "PATH: $(ls -l "$T/bin" 2>&1); $(grep 命令 "$T/join3.out")"
 o=$("$T/bin/custhub" help); echo "$o" | grep -q "custhub sh <机器>" && ! echo "$o" | grep -q "<目录>" && ok "help: 不用写目录" || ng "help: $o"
 
+echo "== 4b 代理: 探测装的人在用的、--proxy 指定、--proxy off、重装保留"
+HTTPS_PROXY=http://u:p@10.9.8.7:3128/ CUSTHUB_SVC_KIND=systemd $M join --seed "$T/seed" --wait 1 >"$T/jp.out" 2>&1
+grep -q "^proxy 10.9.8.7:3128$" "$T/home/node/conf" && grep -q "检测到本机在用代理 10.9.8.7:3128" "$T/jp.out" && ok "HTTPS_PROXY(带账号、http://、/): 规整后写进 conf, 告诉装的人" || ng "探测: $(grep proxy "$T/home/node/conf"; tail -3 "$T/jp.out")"
+CUSTHUB_SVC_KIND=systemd $M join --seed "$T/seed" --wait 1 >/dev/null 2>&1
+grep -q "^proxy 10.9.8.7:3128$" "$T/home/node/conf" && ok "重新接入(没有代理环境变量): conf 里的 proxy 保留" || ng "重装丢了 proxy"
+CUSTHUB_SVC_KIND=systemd $M join --seed "$T/seed" --wait 1 --proxy 127.0.0.1:8118 >/dev/null 2>&1
+[ "$(grep -c "^proxy " "$T/home/node/conf")" = 1 ] && grep -q "^proxy 127.0.0.1:8118$" "$T/home/node/conf" && ok "--proxy 指定: 换成它, 只留一行" || ng "--proxy: $(grep proxy "$T/home/node/conf")"
+HTTPS_PROXY=socks5://127.0.0.1:1080 CUSTHUB_SVC_KIND=systemd $M join --seed "$T/seed" --wait 1 --proxy off >/dev/null 2>&1
+! grep -q "^proxy" "$T/home/node/conf" && ok "--proxy off: 去掉" || ng "off 没去掉"
+HTTPS_PROXY=socks5://127.0.0.1:1080 CUSTHUB_SVC_KIND=systemd $M join --seed "$T/seed" --wait 1 >/dev/null 2>&1
+! grep -q "^proxy" "$T/home/node/conf" && ok "socks5 的不是 HTTP 代理: 不写" || ng "socks5 也写了"
+
+echo "== 4c 种子带 dns 行: 写进 conf 的 dnsseed"
+awk 'NR==1{print; print "dns seed.example"; next} {print}' "$T/seed" >"$T/seed.dns"
+CUSTHUB_SVC_KIND=systemd $M join --seed "$T/seed.dns" --wait 1 >/dev/null 2>&1
+grep -q "^dnsseed seed.example$" "$T/home/node/conf" && ok "种子的 dns 行 → conf dnsseed" || ng "dnsseed: $(grep dns "$T/home/node/conf")"
+CUSTHUB_SVC_KIND=systemd $M join --seed "$T/seed" --wait 1 >/dev/null 2>&1
+grep -q "^dnsseed seed.example$" "$T/home/node/conf" && ok "种子没 dns 行: conf 里的保留" || ng "重装丢了 dnsseed"
+
 echo "== 5 remove"
 pid=$(cat "$T/home/node/dry/pid")
 CUSTHUB_PATH_DIR=$T/bin $M remove >"$T/rm.out" 2>&1
