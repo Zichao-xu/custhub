@@ -43,6 +43,9 @@ long p_udp_recv(int fd, void *b, size_t cap); /* >0 字节数; P_AGAIN; P_FAIL *
 int  p_dns_servers(char out[][48], int max);   /* 系统配置的 DNS 解析器(IPv4 字面地址); 返回个数 */
 int  p_udp_bind(int port);                   /* 非阻塞 UDP socket 绑 0.0.0.0:port(UDP 链路用); 失败 -1 */
 int  p_udp_bind_on(const char *host, int port);   /* 同上, 绑 host(IPv4 字面地址; NULL = 0.0.0.0) */
+int  p_lo_addr(const char *ips, int ask, char *why, size_t wcap);   /* 让本机能监听这些回环地址(空格分开; 127.x.y.z / fd…): 已经有的跳过, 没有的加到回环网卡上;
+                                            Linux / Windows 的 127.x 本来就能用, IPv6 要加(守护是 root / 系统账号时自己加, 每次开机守护重加);
+                                            macOS 两样都要加别名(要 root; ask = 交互命令行, 用 sudo 问一次密码)并装开机自动加; 有加不了的 -1 + why */
 long p_udp_recvfrom(int fd, void *b, size_t cap, char *from, size_t fcap);   /* 同 p_udp_recv, from = "IP:端口" */
 int  p_local_ip(const char *peer_host, char *out, size_t cap);   /* 本机去 peer_host 时用的局域网地址; 0 成功 */
 int  p_local_ipv4s(char (*out)[48], int max);                  /* 本机各网卡的 IPv4(不含回环), 返回个数 */

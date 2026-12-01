@@ -406,7 +406,7 @@ void hop_io(int si, short rev)
     stream_t *s = &G.s[si];
     if (s->kind == S_FREE) return;
     if (s->dg) {                                        /* 服务端 UDP 会话: 一次最多收 64 个包, 只认目标发回来的 */
-        static uint8_t b[65536]; char from[48];
+        static uint8_t b[65536]; char from[64];
         for (int k = 0; k < 64 && G.s[si].kind != S_FREE; k++) {
             long r = p_udp_recvfrom(s->fd, b, sizeof b, from, sizeof from);
             if (r == P_AGAIN) break;

@@ -31,6 +31,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <net/if.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
@@ -561,6 +562,11 @@ int p_udp_open(void)
 
 int p_udp_sendto(int fd, const char *host, int port, const void *b, size_t n)
 {
+    if (strchr(host, ':')) {
+        struct sockaddr_in6 a6; memset(&a6, 0, sizeof a6); a6.sin6_family = AF_INET6; a6.sin6_port = htons((unsigned short)port);
+        if (inet_pton(AF_INET6, host, &a6.sin6_addr) != 1) return -1;
+        return sendto(fd, b, n, 0, (struct sockaddr *)&a6, sizeof a6) == (ssize_t)n ? 0 : -1;
+    }
     struct sockaddr_in a; memset(&a, 0, sizeof a);
     a.sin_family = AF_INET; a.sin_port = htons((unsigned short)port);
     if (inet_pton(AF_INET, host, &a.sin_addr) != 1) return -1;
@@ -569,12 +575,115 @@ int p_udp_sendto(int fd, const char *host, int port, const void *b, size_t n)
 
 int p_udp_bind(int port) { return p_udp_bind_on(NULL, port); }
 
+static int lo_has(const char *ip)                       /* 本机网卡上有没有这个地址(按二进制比, 不管写法) */
+{
+    struct ifaddrs *ia, *x; int hit = 0, v6 = strchr(ip, ':') != NULL; unsigned char want[16];
+    if (inet_pton(v6 ? AF_INET6 : AF_INET, ip, want) != 1 || getifaddrs(&ia)) return 0;
+    for (x = ia; x; x = x->ifa_next) if (x->ifa_addr) {
+        if (!v6 && x->ifa_addr->sa_family == AF_INET) hit |= !memcmp(&((struct sockaddr_in *)x->ifa_addr)->sin_addr, want, 4);
+        if (v6 && x->ifa_addr->sa_family == AF_INET6) hit |= !memcmp(&((struct sockaddr_in6 *)x->ifa_addr)->sin6_addr, want, 16);
+    }
+    freeifaddrs(ia);
+    return hit;
+}
+
+static int lo_ok(const char *ip)                        /* 只认 127.x 和 fd 开头的 IPv6(防止往回环上挂别的地址) */
+{
+    struct in6_addr a6; struct in_addr a4;
+    if (inet_pton(AF_INET, ip, &a4) == 1) return ((const unsigned char *)&a4)[0] == 127;
+    return inet_pton(AF_INET6, ip, &a6) == 1 && a6.s6_addr[0] == 0xfd;
+}
+
+#ifdef __linux__
+struct lo_in6_ifreq { struct in6_addr addr; uint32_t plen; int ifindex; };   /* 内核的 in6_ifreq(glibc / musl 不导出) */
+static int lo_add6(const char *ip)
+{
+    struct lo_in6_ifreq r; memset(&r, 0, sizeof r);
+    if (inet_pton(AF_INET6, ip, &r.addr) != 1 || !(r.ifindex = (int)if_nametoindex("lo"))) return -1;
+    r.plen = 128;
+    int s = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+    int rc = ioctl(s, SIOCSIFADDR, &r) && errno != EEXIST ? -1 : 0;
+    close(s);
+    return rc;
+}
+#endif
+
+int p_lo_addr(const char *ips, int ask, char *why, size_t wcap)
+{
+    char list[600], need[600] = ""; size_t nl = 0; int bad = 0;
+    snprintf(list, sizeof list, "%s", ips);
+    for (char *sv = NULL, *ip = strtok_r(list, " ", &sv); ip; ip = strtok_r(NULL, " ", &sv)) {
+        if (!lo_ok(ip)) { snprintf(why, wcap, "%s 不是本机回环地址", ip); return -1; }
+        if (!strchr(ip, ':') && strncmp(ip, "127.", 4) == 0) {
+#ifndef __APPLE__
+            continue;                                   /* Linux: 整段 127.x 本来就是本机 */
+#endif
+        }
+        if (lo_has(ip)) continue;
+#ifdef __linux__
+        if (strchr(ip, ':')) {
+            if (lo_add6(ip) || !lo_has(ip)) { snprintf(why, wcap, geteuid() ? "给 lo 加 IPv6 地址 %s 要 root(守护不是 root 跑的)" : "给 lo 加 IPv6 地址 %s 没成功", ip); bad = 1; }
+            continue;
+        }
+#endif
+        nl += (size_t)snprintf(need + nl, sizeof need - nl, "%s%s", nl ? " " : "", ip);
+    }
+#ifdef __APPLE__                                        /* macOS 回环只有 127.0.0.1 / ::1, 别的地址要一个个加别名(重启就没), 再装开机任务补上 */
+    if (!need[0]) return bad ? -1 : 0;
+    int root = geteuid() == 0;
+    if (!root && !(ask && isatty(0))) { snprintf(why, wcap, "macOS 要管理员给本机加一次地址 %s: 在终端执行 custhub forward ip(会问一次本机密码)", need); return -1; }
+    static char cmd[8000]; size_t cl = 0; int fail = 0;
+    char tmps[8][32]; int nt = 0;
+    cl += (size_t)snprintf(cmd + cl, sizeof cmd - cl, "%s/bin/sh -c '", root ? "" : "sudo ");
+    snprintf(list, sizeof list, "%s", need);
+    for (char *sv = NULL, *ip = strtok_r(list, " ", &sv); ip && nt < 8; ip = strtok_r(NULL, " ", &sv)) {
+        int v6 = strchr(ip, ':') != NULL; char t[1200], pl[200];
+        snprintf(tmps[nt], sizeof tmps[nt], "/tmp/custhub-lo.XXXXXX");
+        int fd = mkstemp(tmps[nt]);
+        if (fd < 0) { fail = 1; break; }
+        snprintf(pl, sizeof pl, "/Library/LaunchDaemons/com.custhub.lo.%s.plist", ip);
+        int n = snprintf(t, sizeof t, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                         "<plist version=\"1.0\"><dict><key>Label</key><string>com.custhub.lo.%s</string><key>ProgramArguments</key><array>"
+                         "<string>/sbin/ifconfig</string><string>lo0</string>%s<string>%s</string>%s</array>"
+                         "<key>RunAtLoad</key><true/></dict></plist>\n", ip, v6 ? "<string>inet6</string>" : "<string>alias</string>", ip,
+                         v6 ? "<string>prefixlen</string><string>128</string><string>alias</string>" : "<string>up</string>");
+        int w = (int)write(fd, t, (size_t)n); close(fd); nt++;
+        if (w != n) { fail = 1; break; }
+        cl += (size_t)snprintf(cmd + cl, sizeof cmd - cl, "%s/sbin/ifconfig lo0 %s %s %s && cp %s %s && chown root:wheel %s && chmod 644 %s",
+                               nt > 1 ? " && " : "", v6 ? "inet6" : "alias", ip, v6 ? "prefixlen 128 alias" : "up", tmps[nt - 1], pl, pl, pl);
+    }
+    cl += (size_t)snprintf(cmd + cl, sizeof cmd - cl, "'");
+    if (!fail) {
+        if (!root) fprintf(stderr, "macOS 要管理员给本机加回环地址 %s(只这一次, 重启后自动加), 请输入本机密码:\n", need);
+        fail = system(cmd) != 0;
+    }
+    for (int i = 0; i < nt; i++) unlink(tmps[i]);
+    snprintf(list, sizeof list, "%s", need);
+    for (char *sv = NULL, *ip = strtok_r(list, " ", &sv); ip; ip = strtok_r(NULL, " ", &sv)) if (!lo_has(ip)) fail = 1;
+    if (fail) { snprintf(why, wcap, "给 lo0 加 %s 没成功", need); return -1; }
+    (void)bad;
+    return 0;
+#else
+    (void)ask;
+    if (need[0]) { snprintf(why, wcap, "这个系统加不了回环地址 %s", need); return -1; }
+    return bad ? -1 : 0;
+#endif
+}
+
 int p_udp_bind_on(const char *host, int port)
 {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0), big = 1 << 20;
+    int v6 = host && strchr(host, ':') != NULL, one = 1;
+    int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0), big = 1 << 20;
     if (fd < 0) return -1;
     fcntl(fd, F_SETFD, FD_CLOEXEC); fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &big, sizeof big); setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
+    if (v6) {
+        struct sockaddr_in6 a; memset(&a, 0, sizeof a); a.sin6_family = AF_INET6; a.sin6_port = htons((unsigned short)port);
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+        if (inet_pton(AF_INET6, host, &a.sin6_addr) != 1 || bind(fd, (struct sockaddr *)&a, sizeof a)) { close(fd); return -1; }
+        return fd;
+    }
     struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons((unsigned short)port);
     if (host && inet_pton(AF_INET, host, &a.sin_addr) != 1) { close(fd); return -1; }
     if (bind(fd, (struct sockaddr *)&a, sizeof a)) { close(fd); return -1; }
@@ -583,11 +692,12 @@ int p_udp_bind_on(const char *host, int port)
 
 long p_udp_recvfrom(int fd, void *b, size_t cap, char *from, size_t fcap)
 {
-    struct sockaddr_in a; socklen_t l = sizeof a; char h[48];
+    struct sockaddr_storage a; socklen_t l = sizeof a; char h[INET6_ADDRSTRLEN];
     ssize_t r = recvfrom(fd, b, cap, 0, (struct sockaddr *)&a, &l);
     if (r < 0) return would(errno) ? P_AGAIN : P_FAIL;
-    if (a.sin_family != AF_INET || !inet_ntop(AF_INET, &a.sin_addr, h, sizeof h)) return P_AGAIN;
-    snprintf(from, fcap, "%s:%d", h, ntohs(a.sin_port));
+    if (a.ss_family == AF_INET && inet_ntop(AF_INET, &((struct sockaddr_in *)&a)->sin_addr, h, sizeof h)) snprintf(from, fcap, "%s:%d", h, ntohs(((struct sockaddr_in *)&a)->sin_port));
+    else if (a.ss_family == AF_INET6 && inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&a)->sin6_addr, h, sizeof h)) snprintf(from, fcap, "[%s]:%d", h, ntohs(((struct sockaddr_in6 *)&a)->sin6_port));
+    else return P_AGAIN;
     return (long)r;
 }
 

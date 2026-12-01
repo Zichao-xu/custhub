@@ -26,6 +26,43 @@ static int is_node_dir(const char *d)                    /* 有 conf 或 node.ke
     return 0;
 }
 
+/* forward ip [机器 [号]]: 问守护各台的地址(IPv4 + IPv6); show = 打印出来并补"本机有转发"的那些, 否则补列出来的全部(开转发前)
+ *   "补" = 回环网卡上没有的加上(平台层: macOS 用 sudo 问一次密码; Linux / Windows 守护自己会加, 这里多试一次无妨) */
+static int fwd_ip_cli(const char *dir, const char *who, int n, int show)
+{
+    static char out[16384]; char l[80], why[300], need[600] = ""; size_t nl = 0;
+    if (n > 1) snprintf(l, sizeof l, "FWD ip %s %d", who, n); else snprintf(l, sizeof l, "FWD ip %s", who);
+    if (ctl_req(dir, l, out, sizeof out) < 0) { if (show) fprintf(stderr, "连不上本机节点(%s)\n", dir); return 1; }
+    if (!strncmp(out, "ERR", 3)) { if (show) fputs(out, stderr); return 1; }
+    if (show) fputs(out, stdout);
+    char *sv = NULL;
+    for (char *ln = m_tok(out, "\n", &sv); ln; ln = m_tok(NULL, "\n", &sv)) {
+        if (show && !strstr(ln, "本机有转发")) continue;
+        char *s2 = NULL;
+        for (char *t = m_tok(ln, " ", &s2); t; t = m_tok(NULL, " ", &s2))
+            if ((!strncmp(t, "127.", 4) || (!strncmp(t, "fd", 2) && strchr(t, ':'))) && nl + strlen(t) + 2 < sizeof need)
+                nl += (size_t)snprintf(need + nl, sizeof need - nl, "%s%s", nl ? " " : "", t);
+    }
+    if (need[0] && p_lo_addr(need, 1, why, sizeof why)) { fprintf(stderr, "本机回环网卡加地址没成功: %s\n", why); return 1; }
+    return 0;
+}
+
+/* 开到局域网设备的转发前: 问那台机器给这个设备的号(lanid:IP:端口, 凭这个设备的 port 通行证); 拿不到 0 */
+static int fwd_lanid(const char *dir, const char *who, const char *svc)
+{
+    char req[120], b[64] = ""; const char *c = strrchr(svc, ':'); int p[1];
+    if (!c) return 0;
+    long first = strtol(c + 1, NULL, 10); p[0] = (int)first;
+    snprintf(req, sizeof req, "lanid:%.*s:%d", (int)(c - svc), svc, p[0]);
+    int fd = ctl_open(dir, who, req);
+    if (fd < 0) return 0;
+    size_t k = 0; long r;
+    while (k < sizeof b - 1 && (r = p_recv(fd, b + k, sizeof b - 1 - k)) > 0) k += (size_t)r;
+    b[k] = 0; p_close(fd);
+    int n = 0;
+    return sscanf(b, "lanid %d", &n) == 1 && n >= 2 && n <= 254 ? n : 0;
+}
+
 int cmd_mesh(int argc, char **argv)
 {
     argv = p_args_utf8(argc, argv);
@@ -133,16 +170,37 @@ int cmd_mesh(int argc, char **argv)
             else { bad |= strlen(argv[k]) > 90 || strpbrk(argv[k], " \t\r\n") != NULL; argv[w++] = argv[k]; }
         }
         argc = w;
-        const char *h = lan ? "0.0.0.0" : "127.0.0.1";
+        const char *h = lan ? "0.0.0.0" : "@";          /* "@" = 那台机器的地址(守护算) */
         if (bad) argc = 0;
         if (argc == 3) return cmd_ctl(argv[2], "FWD");
+        if ((argc == 4 || argc == 5) && !strcmp(argv[3], "ip")) return fwd_ip_cli(argv[2], argc == 5 ? argv[4] : "", 0, 1);
         if (argc == 5 && !strcmp(argv[3], "del")) { snprintf(l, sizeof l, "FWD del %s", argv[4]); return cmd_ctl(argv[2], l); }
-        if (argc == 5 && !strcmp(argv[3], "sunshine")) { snprintf(l, sizeof l, "FWD add %s:sunshine %s sunshine", h, argv[4]); return cmd_ctl(argv[2], l); }
-        if (argc == 6 && atoi(argv[3]) > 0) { snprintf(l, sizeof l, "FWD add %s:%s %s %s%s", h, argv[3], argv[4], pr, argv[5]); return cmd_ctl(argv[2], l); }
+        if (argc == 5 && !strcmp(argv[3], "sunshine")) {
+            if (!lan) fwd_ip_cli(argv[2], argv[4], 1, 0);
+            snprintf(l, sizeof l, "FWD add %s:sunshine %s sunshine", h, argv[4]); return cmd_ctl(argv[2], l);
+        }
+        if (argc == 6 && (atoi(argv[3]) > 0 || argv[3][0] == '[')) {
+            int at = strchr(argv[3], ':') != NULL;      /* 本地写了 IP:端口 / [IPv6]:端口 */
+            char hh[16]; snprintf(hh, sizeof hh, "%s", h);
+            if (!lan && !at) {
+                int n = 1;
+                if (strchr(argv[5], ':')) {             /* 对方局域网里的设备: 用那台机器给它的号 */
+                    n = fwd_lanid(argv[2], argv[4], argv[5]);
+                    if (!n) { fprintf(stderr, "拿不到 %s 给局域网设备 %s 的号(它要在线、版本要报 lanid、你要有这个设备的 port 通行证)。\n  也可以本地写 IP:端口 指定地址, 如 127.0.0.1:%s\n", argv[4], argv[5], argv[3]); return 1; }
+                    snprintf(hh, sizeof hh, "@%d", n);
+                }
+                fwd_ip_cli(argv[2], argv[4], n, 0);
+            }
+            snprintf(l, sizeof l, "FWD add %s%s%s %s %s%s", at ? "" : hh, at ? "" : ":", argv[3], argv[4], pr, argv[5]); return cmd_ctl(argv[2], l);
+        }
         fprintf(stderr, "用法: custhub forward <本地端口> <机器> <端口 | 局域网IP:端口> [--udp | --both] [--lan]   连本机端口 = 连那台的服务(常驻)\n"
+                        "       默认同时听那台机器的两个固定地址 127.a.b.1 和 fd…::1(局域网设备是 .N / ::N, 号由那台机器发; 每台机器上都一样)\n"
+                        "       同一端口可以同时转给好几台 / 好几个设备; 串流软件这类只认 IP 的填这个地址\n"
                         "       端口可写列表 / 区间(47998-48000,48010), 本地和对方个数一样; 默认 TCP, --udp 只转 UDP, --both 两样都转\n"
+                        "       本地写 IP:端口 = 只听指定地址(如 127.0.0.1:8080、[::1]:8080); --lan: 听所有地址(0.0.0.0 和 ::), 本机局域网里的别的设备也能用\n"
                         "       custhub forward sunshine <机器> [--lan]   串流整套(Moonlight 连 Sunshine): TCP 47984,47989,48010 + UDP 47998-48000,48002,48010\n"
-                        "       --lan: 本机局域网里的别的设备也能用(默认只本机)\n       custhub forward del <本地端口 | 列表 | sunshine>   收回\n       custhub forward            列出\n"); return 2;
+                        "       custhub forward ip [机器]   各台机器(和用到的它的设备)的地址\n"
+                        "       custhub forward del <本地端口 | 列表 | IP:端口 | 机器 | sunshine>   收回\n       custhub forward            列出\n"); return 2;
     }
     if (argc == 3 && !strcmp(c, "netcheck")) return cmd_ctl(argv[2], JSON ? "NETCHECK json" : "NETCHECK");
     if (argc == 4 && !strcmp(c, "netcheck")) return cmd_info(argv[2], argv[3], JSON ? "info:netcheck:json" : "info:netcheck");   /* 看别的机器的 netcheck(只读; 要 info 或 sh 通行证) */
@@ -262,7 +320,8 @@ int cmd_mesh(int argc, char **argv)
             "  custhub expose <端口[列表] | sunshine | 局域网IP:端口>   开放本机服务(或本机局域网里的设备)给别人转发; expose del 收回; expose 列出\n"
             "  custhub forward <本地端口> <名字> <端口 | 局域网IP:端口> [--udp | --both] [--lan]   连本机端口 = 连那台的服务(常驻; 要它的 port 通行证)\n"
             "  custhub forward sunshine <名字> [--lan]     串流整套端口(Moonlight 连那台的 Sunshine, TCP + UDP)\n"
-            "  custhub forward del <本地端口> | forward     收回 / 列出\n"
+            "  custhub forward ip [名字]                  各台机器的地址(IPv4 + IPv6, forward 默认听它们, 串流软件填它)\n"
+            "  custhub forward del <本地端口 | 名字> | forward   收回 / 列出\n"
             "  custhub dns                                  DNS TXT 兜底: 状态, 和该往自己域名里放的 TXT 记录\n"
             "  custhub dht [get <名字> | selftest]          本机在公共 DHT 的发布状态 / 从 DHT 查某台入口(网络不通时的兜底) / 测 DHT 通不通\n"
             "  custhub bench <名字> [秒] [--via-relay]    到这台的上传 / 下载速度(要有它的 shell 通行证; 默认各 5 秒; 没有直连默认不测)\n"

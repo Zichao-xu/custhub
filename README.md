@@ -68,13 +68,22 @@ ssh -o ProxyCommand="custhub connect %h 22" A-2      # 对方有 sshd 时, 22 �
 ```sh
 custhub expose 8080                                  # 在服务端: 开放本机 8080
 custhub expose 192.168.1.10:80                       # 或开放本机局域网里的一台设备(路由器后面的 NAS 之类, 只认 IPv4 地址)
-custhub forward 18080 A-15 8080                      # 在访客端: 连本机 18080 = 连 A-15 的 8080(常驻, 重启照旧)
-custhub forward 18081 A-15 192.168.1.10:80 --lan     # --lan: 本机局域网里的别的设备也能用(默认只本机)
+custhub forward 18080 A-15 8080                      # 在访客端: 连 A-15 的地址:18080 = 连 A-15 的 8080(常驻, 重启照旧)
+custhub forward ip                                   # 各台机器的地址(127.a.b.1 + fd…::1, 每台机器上都一样)
+custhub forward 127.0.0.1:18080 A-15 8080            # 本地写 IP:端口 = 听指定地址
+custhub forward 18081 A-15 192.168.1.10:80           # A-15 局域网里的设备: 听 A-15 给它的号 127.a.b.N + fd…::N
+custhub forward 18082 A-15 8080 --lan                # --lan: 听所有地址(0.0.0.0 和 ::), 本机局域网里的别的设备也能用
 custhub forward                                      # 列出: 监听状态、连过几次、最近一次的结果(拒绝会写原因)
-custhub forward del 18080 / custhub expose del 8080  # 收回(TCP 已经连着的不断)
+custhub forward del 18080 / del A-15 / custhub expose del 8080  # 收回(TCP 已经连着的不断)
 custhub forward 5000 A-15 5000 --udp                 # UDP(--both: TCP、UDP 都转); 端口可写列表 / 区间: 47998-48000,48010
 custhub expose sunshine && custhub forward sunshine A-8 --lan   # 串流整套(Moonlight 连 A-8 的 Sunshine): TCP 47984,47989,48010 + UDP 47998-48000,48002,48010
 ```
+
+**每台机器一组地址（双栈，不分主次）**：`forward` 默认同时听两个地址，IPv4 `127.a.b.1` 和 IPv6 `fdXX:XXXX:XXXX:XXXX::1`，都是那台机器专属的，每台客户端算出来都一样（`custhub forward ip` 查）。所以同一个端口可以同时转给好几台（A-8 和 A-10 都开 Sunshine 的 47989 也不冲突），串流软件这类只认 IP 的填这个地址就行。
+- 号段：每台机器一段，IPv4 `127.a.b.0/24`（起点由公钥算，被名单里排在前面的机器占了就往后挪）、IPv6 一个 `/64`（直接由公钥算）。`.1` / `::1` 是机器自己。
+- 局域网设备：那台机器 `expose` 一个局域网设备时给它发号（2、3…，记在它 conf 的 `lanid` 行，发了不变、删了不回收），访客开转发时问它要（凭这个设备的 port 通行证，对方要在线），听 `127.a.b.N` 和 `…::N`（两边写成同样的数字）。
+- 回环网卡：不装虚拟网卡，只在系统自带的回环网卡上加地址。Linux、Windows 的 `127.x` 本来就能用，IPv6 地址由守护自己加（root / 系统账号；每次开机重加）；macOS 两样都要加别名：开转发时在终端问一次本机密码，之后开机自动加（`/Library/LaunchDaemons/com.custhub.lo.<地址>.plist`）。哪个地址开不了，列表里写原因（`custhub forward ip` 补）。
+- 本地写 `IP:端口` 只听指定的那个地址（如 `127.0.0.1:8080`、`[::1]:8080`）；`--lan` 听所有地址（`0.0.0.0` 和 `::`），给手机等别的设备用，这时同一端口只能转给一台。
 
 流量自动走最好的路：IPv6 直连、打洞、UDP，都不行就经可达节点中转（端到端加密，中转看不到内容）。每条连接都带访客的通行证，服务是 `port:<端口>` 或 `port:<局域网IP:端口>`（`port:*` 都行；同一个端口 TCP、UDP 用同一张证、同一条 expose），没有就被拒。开放和转发都写进 conf（`allow`、`forward` 行）。
 

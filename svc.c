@@ -42,6 +42,7 @@ int svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t ple
     if (!strncmp(req, "bench:", 6)) { int fd = bench_accept(req, why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strcmp(req, "file")) { int fd = file_accept(g == PG_DIR || g == PG_DROP ? P.dir : NULL, g == PG_DROP, why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strncmp(req, "info:", 5)) { int fd = info_accept(req, why, wcap); if (fd >= 0) return fd; goto deny; }
+    if (!strncmp(req, "lanid:", 6)) { int fd = info_accept(req, why, wcap); if (fd >= 0) return fd; goto deny; }   /* 局域网设备的号: 凭这个设备的 port 通行证问 */
     if (!strncmp(req, "udp:", 4)) {                    /* UDP 转发(fwd.c): 临时 UDP socket, 只收目标回来的包(hop.c 按 dg 收发) */
         char t[48]; int fd;
         if (fwd_udp_target(req + 4, t, sizeof t)) { snprintf(why, wcap, "端口不开放"); goto deny; }

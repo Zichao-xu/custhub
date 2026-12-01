@@ -55,7 +55,8 @@ int info_accept(const char *req, char *why, size_t wcap)
         }
         key[kl] = 0;
         log_tail(&o, lines, key);
-    } else { snprintf(why, wcap, "不认识的查看请求"); return -1; }
+    } else if (!strncmp(req, "lanid:", 6)) { if (fwd_lanid_text(&o, req + 6, why, wcap)) { buf_free(&o); return -1; } }   /* 访客问局域网设备的号(fwd.c) */
+    else { snprintf(why, wcap, "不认识的查看请求"); return -1; }
     for (int k = 0; k < MAXI; k++) if (!I[k].used) {
         int sp[2];
         if (p_pair(sp)) { buf_free(&o); snprintf(why, wcap, "开不了通道"); return -1; }

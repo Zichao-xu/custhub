@@ -180,7 +180,7 @@ long agent_sshsig(const char *ns, const uint8_t *msg, size_t n, char *armor, siz
     return (long)al;
 }
 
-static long ctl_req(const char *dir, const char *line, char *out, size_t cap)   /* 对本机节点说一句, 收全部回答 */
+long ctl_req(const char *dir, const char *line, char *out, size_t cap)   /* 对本机节点说一句, 收全部回答 */
 {
     int fd = ctl_open_raw(dir);
     if (fd < 0) return -1;

@@ -22,7 +22,7 @@
 #define CHUNK     16000          /* 一个 DATA 帧最多带的明文 */
 /* 本机支持的功能(记录里报给别人, |f=): 用到某个功能前先看对方有没有, 不按版本号猜(升级途中新旧混跑也不误判)
  * who: F_WHO 查映射  uprobe: UDP 入站验证  natf: 替别人测 NAT 过滤(F_UPROBE 带 alt = 另开端口发)  lanport: 服务 port:<局域网IP:端口>(替访客连本机局域网里的设备)  mprobe: 替别人回连测映射入口(F_MPROBE)  fresume: 传文件同一次调用里断了重连续传(重发 PUT 时先关旧的接收; 带 again 时目标已经一样就直接 DONE)  udpfwd: UDP 转发(服务 udp:<端口> / udp:<局域网IP:端口>)  bench: 测速服务  file: 传文件服务  info: 远程只读查看  events: 事件 */
-#define FEATURES  "who,uprobe,bench,file,info,events,natf,lanport,mprobe,fresume,udpfwd"
+#define FEATURES  "who,uprobe,bench,file,info,events,natf,lanport,mprobe,fresume,udpfwd,lanid"
 #define WIN       (256 * 1024)   /* 每条流每个方向起步的在途额度(明文字节) */
 #define WINMAX    (8 * 1024 * 1024)   /* 收方把窗口长到的上限(高延迟线路: 延迟 x 带宽) */
 #define WINBUDGET (64L * 1024 * 1024) /* 所有流多给的窗口加起来的上限(防内存撑爆) */
@@ -133,7 +133,7 @@ typedef struct {
     int fwd;                      /* 服务转发(fwd.c)开的: 第几条 + 1; 本地连接是应用自己的, 不写控制口的 OK / ERR 那行 */
     int64_t born, nin, nout;      /* 接收端访问日志: 开始时刻 / 对方送进本机的字节 / 本机送出去的字节 */
     int dg;                       /* UDP 会话(请求 udp:…): 一个 DATA 帧 = 一个数据报, 不排队(送不出就丢并计数), 空闲超时回收 */
-    char peer[48];                /* UDP 会话的本地那头 "IP:端口": 访客端 = 客户端源地址, 服务端 = 要发去的服务 */
+    char peer[64];                /* UDP 会话的本地那头 "IP:端口": 访客端 = 客户端源地址, 服务端 = 要发去的服务 */
     int64_t idle;                 /* UDP 会话最后一次有包的时刻 */
     long drop;                    /* UDP 会话丢的包(额度不够 / 积压 / 超大 / 本地发不出) */
 } stream_t;
@@ -247,6 +247,9 @@ void fwd_conf_line(const char *k, const char *v);
 int  fwd_lan_open(const char *spec, char *why, size_t wcap);
 void fwd_expose(buf_t *o, const char *op, const char *arg);
 void fwd_cmd(buf_t *o, const char *op, const char *a, const char *b, const char *c);
+int  fwd_addr(const uint8_t ed[32], int n, char *v4, size_t c4, char *v6, size_t c6);   /* 一台机器的 n 号地址(1 = 机器, 2.. = 它发号的局域网设备): 127.a.b.n + fd…::n; 不在名单 -1 */
+int  fwd_lanid_text(buf_t *o, const char *spec, char *why, size_t wcap);   /* 服务端: 访客问局域网设备 IP:端口 的号 → "lanid N" */
+long ctl_req(const char *dir, const char *line, char *out, size_t cap);   /* 命令行: 对本机节点说一句, 收全部回答 */
 void fwd_poll_add(pfd_t *p, int *np, int *map);
 void fwd_io(int k, short rev);
 void fwd_note(int k, const char *why);                   /* 转发的流: why NULL = 连上了, 否则失败原因 */

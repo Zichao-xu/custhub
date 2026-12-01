@@ -88,12 +88,13 @@ int pass_parse(const char *text, size_t len, const uint8_t master[32], pass_t *p
     return 0;
 }
 
-/* svc 行里有没有给这项服务: 请求是 "sh" 或 "port:<n>"; UDP 的 "udp:<…>" 按同一个 port 算(端口就是服务, 不分 TCP / UDP) */
+/* svc 行里有没有给这项服务: 请求是 "sh" 或 "port:<n>"; UDP 的 "udp:<…>"、问设备号的 "lanid:<…>" 按同一个 port 算(端口就是服务, 不分 TCP / UDP) */
 static int svc_ok(const char *line, const char *req)
 {
     char b[sizeof ((pass_t *)0)->svc], u[128];
     snprintf(b, sizeof b, "%s", line);
     if (!strncmp(req, "udp:", 4)) { snprintf(u, sizeof u, "port:%s", req + 4); req = u; }
+    if (!strncmp(req, "lanid:", 6)) { snprintf(u, sizeof u, "port:%s", req + 6); req = u; }   /* 问局域网设备的号 = 用这个设备的端口 */
     const char *want = !strncmp(req, "port:", 5) ? req + 5 : NULL;   /* "22" / "192.168.1.10:80"(局域网设备): 列表里逐项整串比, 不按数字前缀猜 */
     char *s = NULL;
     for (char *t = m_tok(b, " ", &s); t; t = m_tok(NULL, " ", &s)) {

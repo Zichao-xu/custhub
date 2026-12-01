@@ -173,7 +173,7 @@ void ctl_io(int qi)
         int port = atoi(b);
         char req[160];
         if (!strcmp(b, "sh")) snprintf(req, sizeof req, "sh");
-        else if (!strncmp(b, "bench:", 6) || !strcmp(b, "file") || !strncmp(b, "info:", 5)) snprintf(req, sizeof req, "%s", b);
+        else if (!strncmp(b, "bench:", 6) || !strcmp(b, "file") || !strncmp(b, "info:", 5) || !strncmp(b, "lanid:", 6)) snprintf(req, sizeof req, "%s", b);
         else snprintf(req, sizeof req, "port:%d", port);
         if (resolve(a, ed)) { put_str(fd, "ERR 名单里没有这个节点\n"); p_close(fd); return; }
         if (!strncmp(b, "bench:", 6) && !relayok && conn_by_peer(ed) < 0) {   /* 经中转测的是中转那台的带宽, 还占它的上行(它可能是客户的机器) */
@@ -181,13 +181,13 @@ void ctl_io(int qi)
             snprintf(m, sizeof m, "ERR 到 %s 现在没有直连(要经别的机器中转): 测出来的是中转那台的带宽, 还会占它的上行; 可以先 custhub wait %s direct 等直连, 一定要测加 --via-relay\n", a, a);
             put_str(fd, m); p_close(fd); return;
         }
-        const char *need = !strncmp(b, "bench:", 6) ? "bench" : !strcmp(b, "file") ? "file" : !strncmp(b, "info:", 5) ? "info" : NULL;
+        const char *need = !strncmp(b, "bench:", 6) ? "bench" : !strcmp(b, "file") ? "file" : !strncmp(b, "info:", 5) ? "info" : !strncmp(b, "lanid:", 6) ? "lanid" : NULL;
         if (need && !has_feat(ed, need)) {               /* 对方没报这个功能: 当场说清楚, 不去试 */
             rec_t *r = rec_by_ed(ed); char m[200];
             snprintf(m, sizeof m, "ERR 对方(版本 %s)还不支持 %s, 等它自动升级后再试\n", r && r->ver[0] ? r->ver : "未知", need);
             put_str(fd, m); p_close(fd); return;
         }
-        if ((strcmp(b, "sh") && strcmp(b, "file") && strncmp(b, "bench:", 6) && strncmp(b, "info:", 5) && (port <= 0 || port > 65535)) || hop_open_local(fd, ed, req)) { put_str(fd, "ERR 参数不对或流满了\n"); p_close(fd); }
+        if ((strcmp(b, "sh") && strcmp(b, "file") && strncmp(b, "bench:", 6) && strncmp(b, "info:", 5) && strncmp(b, "lanid:", 6) && (port <= 0 || port > 65535)) || hop_open_local(fd, ed, req)) { put_str(fd, "ERR 参数不对或流满了\n"); p_close(fd); }
         return;
     }
     put_str(fd, "ERR 不认识的命令\n");

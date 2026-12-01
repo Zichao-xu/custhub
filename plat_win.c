@@ -766,6 +766,11 @@ int p_udp_open(void)
 
 int p_udp_sendto(int fd, const char *host, int port, const void *b, size_t n)
 {
+    if (strchr(host, ':')) {
+        struct sockaddr_in6 a6; memset(&a6, 0, sizeof a6); a6.sin6_family = AF_INET6; a6.sin6_port = htons((unsigned short)port);
+        if (inet_pton(AF_INET6, host, &a6.sin6_addr) != 1) return -1;
+        return sendto((SOCKET)fd, (const char *)b, (int)n, 0, (struct sockaddr *)&a6, sizeof a6) == (int)n ? 0 : -1;
+    }
     struct sockaddr_in a; memset(&a, 0, sizeof a);
     a.sin_family = AF_INET; a.sin_port = htons((unsigned short)port);
     if (inet_pton(AF_INET, host, &a.sin_addr) != 1) return -1;
@@ -774,15 +779,50 @@ int p_udp_sendto(int fd, const char *host, int port, const void *b, size_t n)
 
 int p_udp_bind(int port) { return p_udp_bind_on(NULL, port); }
 
+/* 回环地址: 整段 127.x 本来就能监听; IPv6 只有 ::1, fd… 要加到回环网卡上(要管理员, 服务是系统账号; 只进当前状态, 每次开机守护重加) */
+int p_lo_addr(const char *ips, int ask, char *why, size_t wcap)
+{
+    (void)ask;
+    char list[600]; int bad = 0; NET_LUID luid; int have = 0;
+    snprintf(list, sizeof list, "%s", ips);
+    for (char *sv = NULL, *ip = strtok_s(list, " ", &sv); ip; ip = strtok_s(NULL, " ", &sv)) {
+        struct in_addr a4; struct in6_addr a6;
+        if (inet_pton(AF_INET, ip, &a4) == 1) { if (((unsigned char *)&a4)[0] != 127) { snprintf(why, wcap, "%s 不是本机回环地址", ip); return -1; } continue; }
+        if (inet_pton(AF_INET6, ip, &a6) != 1 || a6.s6_addr[0] != 0xfd) { snprintf(why, wcap, "%s 不是本机回环地址", ip); return -1; }
+        if (!have) {                                    /* 找回环网卡 */
+            static unsigned char buf[32768]; ULONG bl = sizeof buf;
+            IP_ADAPTER_ADDRESSES *aa = (IP_ADAPTER_ADDRESSES *)buf;
+            if (GetAdaptersAddresses(AF_INET6, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, aa, &bl) == NO_ERROR)
+                for (IP_ADAPTER_ADDRESSES *ad = aa; ad; ad = ad->Next) if (ad->IfType == IF_TYPE_SOFTWARE_LOOPBACK) { luid = ad->Luid; have = 1; break; }
+            if (!have) { snprintf(why, wcap, "找不到回环网卡"); return -1; }
+        }
+        MIB_UNICASTIPADDRESS_ROW r; InitializeUnicastIpAddressEntry(&r);
+        r.Address.si_family = AF_INET6; r.Address.Ipv6.sin6_family = AF_INET6; r.Address.Ipv6.sin6_addr = a6;
+        r.InterfaceLuid = luid; r.OnLinkPrefixLength = 128; r.DadState = IpDadStatePreferred;
+        DWORD e = CreateUnicastIpAddressEntry(&r);
+        if (e != NO_ERROR && e != ERROR_OBJECT_ALREADY_EXISTS) {
+            snprintf(why, wcap, e == ERROR_ACCESS_DENIED ? "给回环网卡加 IPv6 地址 %s 要管理员(守护不是系统账号跑的)" : "给回环网卡加 IPv6 地址 %s 没成功", ip); bad = 1;
+        }
+    }
+    return bad ? -1 : 0;
+}
+
 int p_udp_bind_on(const char *host, int port)
 {
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0); int big = 1 << 20;
+    int v6 = host && strchr(host, ':') != NULL;
+    SOCKET s = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0); int big = 1 << 20;
     if (s == INVALID_SOCKET) return -1;
     u_long one = 1; ioctlsocket(s, FIONBIO, &one);
     SetHandleInformation((HANDLE)(uintptr_t)s, HANDLE_FLAG_INHERIT, 0);
     BOOL no = FALSE; DWORD got = 0;                      /* 对方端口不可达(ICMP)时 Windows 会让下一次 recvfrom 报错: 关掉 */
     WSAIoctl(s, _WSAIOW(IOC_VENDOR, 12), &no, sizeof no, NULL, 0, &got, NULL, NULL);
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&big, sizeof big); setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&big, sizeof big);
+    if (v6) {
+        DWORD on = 1; struct sockaddr_in6 a; memset(&a, 0, sizeof a); a.sin6_family = AF_INET6; a.sin6_port = htons((u_short)port);
+        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&on, sizeof on);
+        if (inet_pton(AF_INET6, host, &a.sin6_addr) != 1 || bind(s, (struct sockaddr *)&a, sizeof a)) { closesocket(s); return -1; }
+        return (int)s;
+    }
     struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons((u_short)port);
     if ((host && inet_pton(AF_INET, host, &a.sin_addr) != 1) || bind(s, (struct sockaddr *)&a, sizeof a)) { closesocket(s); return -1; }
     return (int)s;
@@ -790,11 +830,12 @@ int p_udp_bind_on(const char *host, int port)
 
 long p_udp_recvfrom(int fd, void *b, size_t cap, char *from, size_t fcap)
 {
-    struct sockaddr_in a; int l = sizeof a; char h[48];
+    struct sockaddr_storage a; int l = sizeof a; char h[INET6_ADDRSTRLEN];
     int r = recvfrom((SOCKET)fd, (char *)b, (int)cap, 0, (struct sockaddr *)&a, &l);
     if (r < 0) { int e = WSAGetLastError(); return would(e) || e == WSAECONNRESET ? P_AGAIN : P_FAIL; }
-    if (a.sin_family != AF_INET || !inet_ntop(AF_INET, &a.sin_addr, h, sizeof h)) return P_AGAIN;
-    snprintf(from, fcap, "%s:%d", h, ntohs(a.sin_port));
+    if (a.ss_family == AF_INET && inet_ntop(AF_INET, &((struct sockaddr_in *)&a)->sin_addr, h, sizeof h)) snprintf(from, fcap, "%s:%d", h, ntohs(((struct sockaddr_in *)&a)->sin_port));
+    else if (a.ss_family == AF_INET6 && inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&a)->sin6_addr, h, sizeof h)) snprintf(from, fcap, "[%s]:%d", h, ntohs(((struct sockaddr_in6 *)&a)->sin6_port));
+    else return P_AGAIN;
     return r;
 }
 

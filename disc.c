@@ -594,6 +594,7 @@ int mesh_conf_load(const char *dir)
             for (char *x = m_tok(v, " ", &s2); x; x = m_tok(NULL, " ", &s2)) { if (strchr(x, ':')) fwd_conf_line("allow", x); else if (G.nallow < 32) G.allow[G.nallow++] = atoi(x); }
         }
         else if (!strcmp(k, "forward")) fwd_conf_line("forward", v);
+        else if (!strcmp(k, "lanid")) fwd_conf_line("lanid", v);
     }
     if (!have_master) { logf_("conf 里缺 master(主公钥)"); return -1; }
     static char tt[MAXTEXT];
