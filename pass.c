@@ -94,14 +94,14 @@ static int svc_ok(const char *line, const char *req)
     char b[sizeof ((pass_t *)0)->svc], u[128];
     snprintf(b, sizeof b, "%s", line);
     if (!strncmp(req, "udp:", 4)) { snprintf(u, sizeof u, "port:%s", req + 4); req = u; }
-    int want_port = !strncmp(req, "port:", 5) ? atoi(req + 5) : -1;
+    const char *want = !strncmp(req, "port:", 5) ? req + 5 : NULL;   /* "22" / "192.168.1.10:80"(局域网设备): 列表里逐项整串比, 不按数字前缀猜 */
     char *s = NULL;
     for (char *t = m_tok(b, " ", &s); t; t = m_tok(NULL, " ", &s)) {
         if (!strcmp(t, req)) return 1;
-        if (want_port > 0 && !strncmp(t, "port:", 5)) {
+        if (want && *want && !strncmp(t, "port:", 5)) {
             if (!strcmp(t + 5, "*")) return 1;
             char *s2 = NULL;
-            for (char *n = m_tok(t + 5, ",", &s2); n; n = m_tok(NULL, ",", &s2)) if (atoi(n) == want_port) return 1;
+            for (char *n = m_tok(t + 5, ",", &s2); n; n = m_tok(NULL, ",", &s2)) if (!strcmp(n, want)) return 1;
         }
     }
     return 0;

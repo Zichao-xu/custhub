@@ -300,7 +300,7 @@ void udp_tick(void);
 int  udp_active(void);
 int  udp_dial(const uint8_t ed[32], const char *addr);
 void udp_send_conn(int i);
-long udp_backlog(int i);                                 /* UDP 链路在 KCP 里积压的字节(约数; TCP 链路 0) */
+long udp_backlog(int i);                                 /* UDP 链路在 KCP 里排着没发的字节(约数; 不含在途; TCP 链路 0) */
 void udp_free(int s);
 void udp_raw(const char *addr, const void *b, size_t n);                             /* 打洞链路连通: 本机是应答方就转入等握手; 1 = 已处理 */
 void udp_diag(int s, char *out, size_t cap);           /* UDP 链路诊断: 收到的包数、最后一个多久前、KCP 积压 / 重传 */

@@ -118,10 +118,14 @@ void udp_send_conn(int i)
     }
 }
 
-long udp_backlog(int i)                                 /* UDP 链路: KCP 里还没发出去 / 没确认的字节(约数) */
+long udp_backlog(int i)                                 /* UDP 链路: KCP 里排着、下次刷新也进不了发送窗口的字节(约数): 真积压; 在途的和这一拍刚交的不算 */
 {
     int s = G.c[i].udp - 1;
-    return s < 0 || !U[s].used ? 0 : (long)ikcp_waitsnd(U[s].k) * (long)U[s].k->mss;
+    if (s < 0 || !U[s].used) return 0;
+    ikcpcb *k = U[s].k;
+    long wnd = (long)(k->snd_wnd < k->rmt_wnd ? k->snd_wnd : k->rmt_wnd), room = wnd - (long)(k->snd_nxt - k->snd_una);
+    long q = (long)k->nsnd_que - (room > 0 ? room : 0);
+    return q > 0 ? q * (long)k->mss : 0;
 }
 
 static void drain(int s)

@@ -162,7 +162,7 @@ int hop_dg_count(int k)
     return n;
 }
 
-#define DGQ (256 * 1024)        /* 链路发送缓冲(含 KCP 里没确认的)超过这个, UDP 包直接丢(不在隧道里排队, 免得越积越迟) */
+#define DGQ (64 * 1024)         /* 链路发送缓冲(含 KCP 里排着没发的)超过这个, UDP 包直接丢(不在隧道里排队: 10Mbit/s 时最多多积 ~50ms) */
 #define DGPEND (64 * 1024)      /* 握手完成前到的包先存着(2 字节长度 + 内容), 连上补发 */
 
 static void dg_lost(stream_t *s)                        /* 丢一个包: 访客端马上计到那条转发上(列表里看得到) */
@@ -186,6 +186,7 @@ void hop_dg_send(int si, const uint8_t *b, size_t n)
     if (s->conn < 0 || s->credit < (long)n || (long)G.c[s->conn].out.len + udp_backlog(s->conn) > DGQ) { dg_lost(s); return; }
     long c = cs_seal(&s->tx, b, n, ct);
     if (conn_send(s->conn, F_DATA, s->sid, ct, (size_t)c)) { dg_lost(s); return; }
+    if (G.c[s->conn].udp) udp_send_conn(s->conn);       /* UDP 链路: 马上交给 KCP(不等 20ms 节拍), 积压只看 KCP 真排着的 */
     s->credit -= (long)n; s->nout += (long)n;
 }
 

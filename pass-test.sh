@@ -44,6 +44,13 @@ body "$ENG" all "port:*" $F $U | mkpass "$T/p2"
 chk ok              "to all + port:*"                    "$T/p2" "$ENG" "$B" port:8080
 chk 这项服务        "port:* 不含 sh"                     "$T/p2" "$ENG" "$B" sh
 
+body "$ENG" "$A" "port:192,10.0.0.5:80" $F $U | mkpass "$T/p4"
+chk 这项服务        "port:192 不放行局域网设备 192.x"    "$T/p4" "$ENG" "$A" port:192.168.1.10:80
+chk ok              "局域网设备整串在列表里"             "$T/p4" "$ENG" "$A" port:10.0.0.5:80
+chk 这项服务        "局域网设备 10.x 不当成端口 10"       "$T/p4" "$ENG" "$A" port:10
+chk ok              "UDP 按同一个 port 判"               "$T/p4" "$ENG" "$A" udp:192
+chk 这项服务        "UDP 局域网设备同样整串比"           "$T/p4" "$ENG" "$A" udp:192.168.1.10:80
+
 body "$ENG" "$A" sh $F $U | mkpass "$T/p3" "$T/other"
 chk 签名不对        "不是主钥匙签的"                    "$T/p3" "$ENG" "$A" sh
 
