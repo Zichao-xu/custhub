@@ -88,11 +88,12 @@ int pass_parse(const char *text, size_t len, const uint8_t master[32], pass_t *p
     return 0;
 }
 
-/* svc 行里有没有给这项服务: 请求是 "sh" 或 "port:<n>" */
+/* svc 行里有没有给这项服务: 请求是 "sh" 或 "port:<n>"; UDP 的 "udp:<…>" 按同一个 port 算(端口就是服务, 不分 TCP / UDP) */
 static int svc_ok(const char *line, const char *req)
 {
-    char b[sizeof ((pass_t *)0)->svc];
+    char b[sizeof ((pass_t *)0)->svc], u[128];
     snprintf(b, sizeof b, "%s", line);
+    if (!strncmp(req, "udp:", 4)) { snprintf(u, sizeof u, "port:%s", req + 4); req = u; }
     int want_port = !strncmp(req, "port:", 5) ? atoi(req + 5) : -1;
     char *s = NULL;
     for (char *t = m_tok(b, " ", &s); t; t = m_tok(NULL, " ", &s)) {

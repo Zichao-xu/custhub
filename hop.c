@@ -2,7 +2,9 @@
  *   OPEN  内容 = 目标公钥 32 + 来源公钥 32 + 剩余跳数 1; 可达节点按 route() 往下转, 流号逐段翻译
  *   流里先跑一次端到端 Noise IK(第一条 DATA 带要开的服务, 加密), 之后 DATA 都是端到端密文: 可达节点只看得到谁连谁
  *   连通层不管权限: 接收端把"谁、要开什么"交给服务层(svc.c), 由它和通行证层决定接不接
- *   额度: 每个方向 WIN 字节在途; 收端写给本地后回 CREDIT。可达节点不管额度, 只原样转 */
+ *   额度: 每个方向 WIN 字节在途; 收端写给本地后回 CREDIT。可达节点不管额度, 只原样转
+ *   UDP 会话(请求 udp:…, dg): 同一套流, 一个 DATA 帧 = 一个数据报(帧是整条消息, 链路分段再拼, 不拆不合; 中转照旧原样转)
+ *     不排队: 额度不够或链路积压就丢并计数(实时流宁丢不迟); 没有 FIN, 两头各自空闲超时回收 */
 #include "mesh.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,8 +34,8 @@ static void s_free(int si)
 {
     stream_t *s = &G.s[si];
     if (s->kind == S_RESP && s->up)                     /* 访问日志: 每条放进来的流一行开始、一行结束, grep "访问" 就是谁什么时候用了本机什么 */
-        logf_("访问 结束: %s 开 %s, %lld 秒, 收 %lld 字节 / 发 %lld 字节", name_of(s->dst), s->req,
-              (long long)((now_ms() - s->born + 500) / 1000), (long long)s->nin, (long long)s->nout);
+        logf_("访问 结束: %s 开 %s, %lld 秒, 收 %lld 字节 / 发 %lld 字节%s", name_of(s->dst), s->req,
+              (long long)((now_ms() - s->born + 500) / 1000), (long long)s->nin, (long long)s->nout, s->drop ? ", 丢了一些 UDP 包" : "");
     if (s->win > WIN) win_extra -= s->win - WIN;
     if (s->fd >= 0) p_close(s->fd);
     buf_free(&s->lout);
@@ -135,6 +137,83 @@ int hop_open_fwd(int fd, const uint8_t dst[32], const char *req, int k)
     return 0;
 }
 
+/* UDP 转发的会话: 访客端没有本地 fd, 收发经 fwd.c 的监听 socket */
+int hop_dg_open(const uint8_t dst[32], const char *req, int k, const char *peer)
+{
+    int si = s_alloc(S_INIT);
+    if (si < 0) return -1;
+    stream_t *s = &G.s[si];
+    s->fwd = k + 1; s->dg = 1; s->idle = now_ms(); snprintf(s->peer, sizeof s->peer, "%s", peer);
+    snprintf(s->req, sizeof s->req, "%s", req); memcpy(s->dst, dst, 32);
+    init_try(si);
+    return G.s[si].kind == S_FREE ? -1 : si;
+}
+
+int hop_dg_find(int k, const char *peer)
+{
+    for (int i = 0; i < MAXS; i++) if (G.s[i].kind == S_INIT && G.s[i].dg && G.s[i].fwd == k + 1 && !strcmp(G.s[i].peer, peer)) return i;
+    return -1;
+}
+
+int hop_dg_count(int k)
+{
+    int n = 0;
+    for (int i = 0; i < MAXS; i++) n += G.s[i].kind == S_INIT && G.s[i].dg && G.s[i].fwd == k + 1;
+    return n;
+}
+
+#define DGQ (256 * 1024)        /* 链路发送缓冲(含 KCP 里没确认的)超过这个, UDP 包直接丢(不在隧道里排队, 免得越积越迟) */
+#define DGPEND (64 * 1024)      /* 握手完成前到的包先存着(2 字节长度 + 内容), 连上补发 */
+
+static void dg_lost(stream_t *s)                        /* 丢一个包: 访客端马上计到那条转发上(列表里看得到) */
+{
+    s->drop++;
+    if (s->kind == S_INIT) fwd_drop(s->fwd - 1, 1);
+}
+
+void hop_dg_send(int si, const uint8_t *b, size_t n)
+{
+    stream_t *s = &G.s[si];
+    static uint8_t ct[DGMAX + 16]; static long lim;
+    if (!lim) { const char *e = getenv("CUSTHUB_TEST_DGMAX"); lim = e && atol(e) > 0 && atol(e) < DGMAX ? atol(e) : DGMAX; }
+    s->idle = now_ms();
+    if ((long)n > lim) { dg_lost(s); return; }
+    if (!s->up) {
+        uint8_t l[2] = { (uint8_t)(n >> 8), (uint8_t)n };
+        if (s->lout.len + n + 2 > DGPEND || buf_add(&s->lout, l, 2) || buf_add(&s->lout, b, n)) dg_lost(s);
+        return;
+    }
+    if (s->conn < 0 || s->credit < (long)n || (long)G.c[s->conn].out.len + udp_backlog(s->conn) > DGQ) { dg_lost(s); return; }
+    long c = cs_seal(&s->tx, b, n, ct);
+    if (conn_send(s->conn, F_DATA, s->sid, ct, (size_t)c)) { dg_lost(s); return; }
+    s->credit -= (long)n; s->nout += (long)n;
+}
+
+static void send_credit(stream_t *s);
+
+static void dg_out(int si, const uint8_t *b, size_t n)   /* 对方来的一个数据报交给本地 */
+{
+    stream_t *s = &G.s[si];
+    char h[48]; int p;
+    s->idle = now_ms(); s->unacked += (long)n; s->nin += (long)n;
+    if (s->fd < 0) fwd_udp_out(s->fwd - 1, s->peer, b, n);
+    else if (hostport(s->peer, h, sizeof h, &p) || p_udp_sendto(s->fd, h, p, b, n)) dg_lost(s);
+    if (s->unacked >= 32 * 1024) send_credit(s);
+}
+
+void hop_tick(void)
+{
+    static int64_t last; int64_t now = now_ms();
+    if (now - last < 1000) return;
+    last = now;
+    const char *e = getenv("CUSTHUB_UDP_IDLE_MS");
+    int64_t lim = e && atoi(e) > 0 ? atoi(e) : 60000;
+    for (int si = 0; si < MAXS; si++) {
+        stream_t *s = &G.s[si];
+        if ((s->kind == S_INIT || s->kind == S_RESP) && s->dg && now - s->idle > lim) st_close(si, "UDP 会话空闲超时");
+    }
+}
+
 /* ---------- 接收端 ---------- */
 static void resp_first(int si, const uint8_t *pl, size_t n)
 {
@@ -151,7 +230,8 @@ static void resp_first(int si, const uint8_t *pl, size_t n)
     if (s->fd < 0) { st_close(si, why); return; }
     long w = hs_write2(&s->hs, NULL, 0, m2, &s->tx, &s->rx);
     conn_send(s->conn, F_DATA, s->sid, m2, (size_t)w);
-    s->up = 1; s->born = now_ms();
+    s->up = 1; s->born = s->idle = now_ms();
+    if ((s->dg = !strncmp(s->req, "udp:", 4))) fwd_udp_target(s->req + 4, s->peer, sizeof s->peer);
     {
         conn_t *c = &G.c[s->conn]; char via[80];
         if (!memcmp(c->peer, s->dst, 32)) snprintf(via, sizeof via, "直连 %s%s", c->udp ? "UDP" : "TCP", c->fam == 6 ? " IPv6" : "");
@@ -180,6 +260,12 @@ static void ep_frame(int si, int type, const uint8_t *pl, size_t n)
                 init_fail(si, "对方身份不对"); return;
             }
             s->up = 1;
+            if (s->dg) {                                /* 握手前存着的包补发 */
+                buf_t q = s->lout; memset(&s->lout, 0, sizeof s->lout);
+                for (size_t o = 0; o + 2 <= q.len; ) { size_t l = (size_t)q.p[o] << 8 | q.p[o + 1]; hop_dg_send(si, q.p + o + 2, l); o += 2 + l; }
+                buf_free(&q);
+                if (s->kind == S_FREE) return;          /* 补发时链路积压过多被断了 */
+            }
             if (s->fwd) fwd_note(s->fwd - 1, NULL);
             else if (p_send(s->fd, "OK\n", 3) != 3) { st_close(si, "本地客户端已走"); return; }
             logf_("已连上 %s %s(经 %s%s)", name_of(s->dst), s->req, name_of(G.c[s->conn].peer), G.c[s->conn].fam == 6 ? ", IPv6" : "");
@@ -188,6 +274,7 @@ static void ep_frame(int si, int type, const uint8_t *pl, size_t n)
         {
             long r = cs_open(&s->rx, pl, n, pt);
             if (r < 0) { st_close(si, "解密失败"); return; }
+            if (s->dg) { dg_out(si, pt, (size_t)r); return; }
             if (buf_add(&s->lout, pt, (size_t)r)) st_close(si, "内存不足");
         }
         return;
@@ -291,7 +378,7 @@ void hop_poll_add(pfd_t *p, int *np, int *map)
     for (int si = 0; si < MAXS; si++) {
         stream_t *s = &G.s[si];
         if ((s->kind != S_INIT && s->kind != S_RESP) || s->fd < 0 || !s->up) continue;
-        short ev = (short)((s->lout.len ? P_OUT : 0) | (can_read(s) ? P_IN : 0));
+        short ev = s->dg ? P_IN : (short)((s->lout.len ? P_OUT : 0) | (can_read(s) ? P_IN : 0));
         if (!ev) continue;
         p[*np].fd = s->fd; p[*np].ev = ev; map[(*np)++] = 2000 + si;
     }
@@ -317,6 +404,16 @@ void hop_io(int si, short rev)
 {
     stream_t *s = &G.s[si];
     if (s->kind == S_FREE) return;
+    if (s->dg) {                                        /* 服务端 UDP 会话: 一次最多收 64 个包, 只认目标发回来的 */
+        static uint8_t b[65536]; char from[48];
+        for (int k = 0; k < 64 && G.s[si].kind != S_FREE; k++) {
+            long r = p_udp_recvfrom(s->fd, b, sizeof b, from, sizeof from);
+            if (r == P_AGAIN) break;
+            if (r < 0 || strcmp(from, s->peer)) continue;
+            hop_dg_send(si, b, (size_t)r);
+        }
+        return;
+    }
     if ((rev & P_OUT) && s->lout.len) {
         long w = p_send(s->fd, s->lout.p, s->lout.len);
         if (w == P_FAIL) { st_close(si, "本地写失败"); return; }

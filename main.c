@@ -122,17 +122,27 @@ int cmd_mesh(int argc, char **argv)
         if (argc == 3) return cmd_ctl(argv[2], "EXPOSE");
         if (argc == 4 && strcmp(argv[3], "del")) { snprintf(l, sizeof l, "EXPOSE add %s", argv[3]); return cmd_ctl(argv[2], l); }
         if (argc == 5 && !strcmp(argv[3], "del")) { snprintf(l, sizeof l, "EXPOSE del %s", argv[4]); return cmd_ctl(argv[2], l); }
-        fprintf(stderr, "用法: custhub expose <端口 | 局域网IP:端口>   开放给别人经 custhub forward 用\n       custhub expose del <端口 | 局域网IP:端口>   收回\n       custhub expose            列出\n"); return 2;
+        fprintf(stderr, "用法: custhub expose <端口 | 端口列表 | sunshine | 局域网IP:端口>   开放给别人经 custhub forward 用(TCP、UDP 都算)\n"
+                        "       端口列表: 47998-48000,48010; sunshine = 串流整套(47984,47989,47998-48000,48002,48010)\n"
+                        "       custhub expose del <同上>   收回\n       custhub expose            列出\n"); return 2;
     }
-    if (!strcmp(c, "forward") && argc >= 3) {            /* 服务转发, 访客: custhub forward <本地端口> <机器> <端口 | 局域网IP:端口> [--lan] */
-        char l[260]; int lan = 0, w = 3;
-        for (int k = 3; k < argc; k++) { if (!strcmp(argv[k], "--lan")) lan = 1; else argv[w++] = argv[k]; }
+    if (!strcmp(c, "forward") && argc >= 3) {            /* 服务转发, 访客: custhub forward <本地端口> <机器> <端口 | 局域网IP:端口> [--udp | --both] [--lan] */
+        char l[400]; int lan = 0, w = 3, bad = 0; const char *pr = "";
+        for (int k = 3; k < argc; k++) {
+            if (!strcmp(argv[k], "--lan")) lan = 1; else if (!strcmp(argv[k], "--udp")) pr = "udp:"; else if (!strcmp(argv[k], "--both")) pr = "both:";
+            else { bad |= strlen(argv[k]) > 90 || strpbrk(argv[k], " \t\r\n") != NULL; argv[w++] = argv[k]; }
+        }
         argc = w;
+        const char *h = lan ? "0.0.0.0" : "127.0.0.1";
+        if (bad) argc = 0;
         if (argc == 3) return cmd_ctl(argv[2], "FWD");
         if (argc == 5 && !strcmp(argv[3], "del")) { snprintf(l, sizeof l, "FWD del %s", argv[4]); return cmd_ctl(argv[2], l); }
-        if (argc == 6 && atoi(argv[3]) > 0) { snprintf(l, sizeof l, "FWD add %s:%d %s %s", lan ? "0.0.0.0" : "127.0.0.1", atoi(argv[3]), argv[4], argv[5]); return cmd_ctl(argv[2], l); }
-        fprintf(stderr, "用法: custhub forward <本地端口> <机器> <端口 | 局域网IP:端口> [--lan]   连本机端口 = 连那台的服务(常驻)\n"
-                        "       --lan: 本机局域网里的别的设备也能用(默认只本机)\n       custhub forward del <本地端口>   收回\n       custhub forward            列出\n"); return 2;
+        if (argc == 5 && !strcmp(argv[3], "sunshine")) { snprintf(l, sizeof l, "FWD add %s:sunshine %s sunshine", h, argv[4]); return cmd_ctl(argv[2], l); }
+        if (argc == 6 && atoi(argv[3]) > 0) { snprintf(l, sizeof l, "FWD add %s:%s %s %s%s", h, argv[3], argv[4], pr, argv[5]); return cmd_ctl(argv[2], l); }
+        fprintf(stderr, "用法: custhub forward <本地端口> <机器> <端口 | 局域网IP:端口> [--udp | --both] [--lan]   连本机端口 = 连那台的服务(常驻)\n"
+                        "       端口可写列表 / 区间(47998-48000,48010), 本地和对方个数一样; 默认 TCP, --udp 只转 UDP, --both 两样都转\n"
+                        "       custhub forward sunshine <机器> [--lan]   串流整套(Moonlight 连 Sunshine): TCP 47984,47989,48010 + UDP 47998-48000,48002,48010\n"
+                        "       --lan: 本机局域网里的别的设备也能用(默认只本机)\n       custhub forward del <本地端口 | 列表 | sunshine>   收回\n       custhub forward            列出\n"); return 2;
     }
     if (argc == 3 && !strcmp(c, "netcheck")) return cmd_ctl(argv[2], JSON ? "NETCHECK json" : "NETCHECK");
     if (argc == 4 && !strcmp(c, "netcheck")) return cmd_info(argv[2], argv[3], JSON ? "info:netcheck:json" : "info:netcheck");   /* 看别的机器的 netcheck(只读; 要 info 或 sh 通行证) */
@@ -249,8 +259,9 @@ int cmd_mesh(int argc, char **argv)
             "  custhub watch [--json] [--notify]           持续看事件(上线、离线、版本、能力、直连); --notify 离线太久、版本卡住、能力变差时弹通知\n"
             "  custhub alerts on|off|status                这台电脑、当前用户: 登录时自动后台看着, 有问题弹通知\n"
             "  custhub wait <名字> <online|offline|reachable|direct|version 版本> [--timeout 秒]   等到条件成立(返回 0), 超时返回 4\n"
-            "  custhub expose <端口 | 局域网IP:端口>        开放本机服务(或本机局域网里的设备)给别人转发; expose del 收回; expose 列出\n"
-            "  custhub forward <本地端口> <名字> <端口 | 局域网IP:端口> [--lan]   连本机端口 = 连那台的服务(常驻; 要它的 port 通行证)\n"
+            "  custhub expose <端口[列表] | sunshine | 局域网IP:端口>   开放本机服务(或本机局域网里的设备)给别人转发; expose del 收回; expose 列出\n"
+            "  custhub forward <本地端口> <名字> <端口 | 局域网IP:端口> [--udp | --both] [--lan]   连本机端口 = 连那台的服务(常驻; 要它的 port 通行证)\n"
+            "  custhub forward sunshine <名字> [--lan]     串流整套端口(Moonlight 连那台的 Sunshine, TCP + UDP)\n"
             "  custhub forward del <本地端口> | forward     收回 / 列出\n"
             "  custhub dns                                  DNS TXT 兜底: 状态, 和该往自己域名里放的 TXT 记录\n"
             "  custhub dht [get <名字> | selftest]          本机在公共 DHT 的发布状态 / 从 DHT 查某台入口(网络不通时的兜底) / 测 DHT 通不通\n"

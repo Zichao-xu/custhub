@@ -71,10 +71,14 @@ custhub expose 192.168.1.10:80                       # 或开放本机局域网�
 custhub forward 18080 A-15 8080                      # 在访客端: 连本机 18080 = 连 A-15 的 8080(常驻, 重启照旧)
 custhub forward 18081 A-15 192.168.1.10:80 --lan     # --lan: 本机局域网里的别的设备也能用(默认只本机)
 custhub forward                                      # 列出: 监听状态、连过几次、最近一次的结果(拒绝会写原因)
-custhub forward del 18080 / custhub expose del 8080  # 收回(已经连着的不断)
+custhub forward del 18080 / custhub expose del 8080  # 收回(TCP 已经连着的不断)
+custhub forward 5000 A-15 5000 --udp                 # UDP(--both: TCP、UDP 都转); 端口可写列表 / 区间: 47998-48000,48010
+custhub expose sunshine && custhub forward sunshine A-8 --lan   # 串流整套(Moonlight 连 A-8 的 Sunshine): TCP 47984,47989,48010 + UDP 47998-48000,48002,48010
 ```
 
-流量自动走最好的路：IPv6 直连、打洞、UDP，都不行就经可达节点中转（端到端加密，中转看不到内容）。每条连接都带访客的通行证，服务是 `port:<端口>` 或 `port:<局域网IP:端口>`（`port:*` 都行），没有就被拒。开放和转发都写进 conf（`allow`、`forward` 行）。只做 TCP。
+流量自动走最好的路：IPv6 直连、打洞、UDP，都不行就经可达节点中转（端到端加密，中转看不到内容）。每条连接都带访客的通行证，服务是 `port:<端口>` 或 `port:<局域网IP:端口>`（`port:*` 都行；同一个端口 TCP、UDP 用同一张证、同一条 expose），没有就被拒。开放和转发都写进 conf（`allow`、`forward` 行）。
+
+UDP：本地每个客户端（源 IP:端口）一个会话，一个数据报原样送到对方（不拆不合；隧道自己分段重组，大包不受路径 MTU 限制，最大 65400 字节，更大的丢掉）。不排队：隧道跟不上就丢包并计数（实时流宁丢不迟），`custhub forward` 列表里看会话数和丢包数。每条转发最多 16 个客户端，空闲 60 秒两头回收。隧道本身是可靠传输（TCP / KCP），线路丢包时表现为延迟抖动而不是丢包。对方要 0.3.68 以上（功能 `udpfwd`），旧版本列表里会写明“对方版本不支持 UDP 转发”。
 
 ### 传文件
 

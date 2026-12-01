@@ -2,6 +2,7 @@
 # 服务转发(fwd.c): 本机多进程, 可达节点 r + 节点 x(访客, 有 port:* 通行证)、y(服务端, 没有通行证)
 #   y: custhub expose 开放本机端口 / "局域网IP:端口"(这里用 127.0.0.1 当局域网设备); x: custhub forward 在本机开端口, 连进来的经 custhub 送到 y
 #   验: 回显原样回来(含 1MB)、列表里看到连过几次和结果、没开放 / 收回的被拒、没有通行证的被拒、重启后转发还在
+#   UDP(--udp / --both / sunshine): 双向、多客户端各回各的、超过路径 MTU 的大包整个到、超上限的丢并计数、空闲回收、对方不支持说清楚、重启照旧
 set -uo pipefail
 cd "$(dirname "$0")"
 ./build.sh >/dev/null || exit 1
@@ -11,7 +12,8 @@ pass=0; fail=0
 ok(){ if eval "$2"; then pass=$((pass+1)); echo "  ✔ $1"; else fail=$((fail+1)); echo "  ✘ $1"; fi; }
 wait_for(){ local s=$1; shift; for _ in $(seq $((s*4))); do "$@" >/dev/null 2>&1 && return 0; sleep 0.25; done; return 1; }
 base=${PORT_BASE:-$((20000 + RANDOM % 20000))}; PR=$base ECHO=$((base+3)) ECHO2=$((base+4)) L1=$((base+30)) L2=$((base+31)) L3=$((base+32)) L4=$((base+33))
-export CUSTHUB_MESH_OBS_S=3600 CUSTHUB_IP6= CUSTHUB_NATF_OFF=1
+export CUSTHUB_MESH_OBS_S=3600 CUSTHUB_IP6= CUSTHUB_NATF_OFF=1 CUSTHUB_UDP_IDLE_MS=3000 CUSTHUB_TEST_DGMAX=8000
+U1=$((base+40)) U2=$((base+41)) UR=$((base+45))
 
 ssh-keygen -q -t ed25519 -N '' -C master -f "$T/master"
 for n in r x y; do mkdir -p "$T/$n"; $M keygen "$T/$n" >"$T/$n.pub"; done
@@ -35,6 +37,12 @@ while True:
     c, _ = s.accept(); threading.Thread(target=h, args=(c,), daemon=True).start()
 EOF
 done
+python3 - "$ECHO" <<'PYEOF' >/dev/null 2>&1 &
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", int(sys.argv[1])))
+while True:
+    d, a = s.recvfrom(65535); s.sendto(d, a)
+PYEOF
 . ./testlib.sh
 mkpass "$T/master" "$T/x/pass" "$(cat "$T/x.pub")" all "port:*"
 $M run "$T/r" & $M run "$T/x" & $M run "$T/y" &
@@ -58,7 +66,8 @@ while len(b)<len(d):
     if not x: break
     b+=x
 print('same' if b==d else 'diff %d'%len(b))" "$1" 2>/dev/null; }
-note_has(){ $M forward "$T/$1" | grep "127.0.0.1:$2 " | grep -q "$3"; }
+note_has(){ $M forward "$T/$1" | grep "TCP 127.0.0.1:$2 " | grep -q "$3"; }
+note_has2(){ $M forward "$T/$1" | grep "UDP 127.0.0.1:$2 " | grep -q "$3"; }
 online(){ $M ls "$T/x" | grep -qE "^  y .*版本="; }
 wait_for 30 online
 
@@ -86,12 +95,58 @@ $M expose "$T/x" $ECHO >/dev/null
 ok "y 没有通行证, 转到 x 被拒" '$M forward "$T/y" $L4 x $ECHO >/dev/null && [ -z "$(echo_via $L4 nopass)" ] && wait_for 5 note_has y $L4 "失败: 没有通行证"'
 ok "收回转发后本机端口关了" '$M forward "$T/y" del $L4 | grep -q "已收回" && ! python3 -c "import socket; socket.create_connection((\"127.0.0.1\",$L4),2)" 2>/dev/null'
 
-echo "== 4 重启后照旧"
+echo "== 4 UDP"
+# udp_via <端口> <每包字节> <客户端数>: 每个客户端发 3 个带自己编号的包(没回就重发, 最多 4 次), 收回来的要原样(每个客户端只收到自己的)
+udp_via(){ python3 -c "
+import socket,sys,os
+p,size,nc=int(sys.argv[1]),int(sys.argv[2]),int(sys.argv[3]); ok=True
+cs=[socket.socket(socket.AF_INET,socket.SOCK_DGRAM) for _ in range(nc)]
+for c in cs: c.settimeout(1.5)
+for r in range(3):
+    for i,c in enumerate(cs):
+        d=(b'%d-%d-'%(i,r))+os.urandom(max(0,size-8)); c.sendto(d,('127.0.0.1',p))
+        for t in range(4):
+            try: b,_=c.recvfrom(65535)
+            except Exception: b=None
+            if b==d: break
+            c.sendto(d,('127.0.0.1',p))
+        ok=ok and b==d
+print('same' if ok else 'diff')" "$@" 2>/dev/null; }
+udp_back(){ [ "$(udp_via $U1 100 1)" = same ]; }
+ok "x forward --udp → y" '$M forward "$T/x" $U1 y $ECHO --udp | grep -q "已开 UDP 127.0.0.1:$U1 → y $ECHO"'
+ok "写进了 x 的 conf(udp:)" 'grep -qx "forward 127.0.0.1:$U1 y udp:$ECHO" "$T/x/conf"'
+ok "UDP 双向原样回来" '[ "$(udp_via $U1 100 1)" = same ]'
+ok "3 个客户端各回各的" '[ "$(udp_via $U1 500 3)" = same ]'
+ok "列表: 会话 3 个以上(老的还没回收)" '$M forward "$T/x" | grep "UDP 127.0.0.1:$U1 " | grep -qE "会话 [3-9]"'
+ok "6000 字节(超过路径 MTU)整个到" '[ "$(udp_via $U1 6000 1)" = same ]'
+ok "超上限(测试设 8000)的丢掉, 不回" '[ "$(udp_via $U1 8100 1)" = diff ]'
+ok "丢的计数看得到" '$M forward "$T/x" | grep "UDP 127.0.0.1:$U1 " | grep -qE "丢包 [1-9]"'
+gone(){ $M forward "$T/x" | grep "UDP 127.0.0.1:$U1 " | grep -q "会话 0 个"; }
+ok "空闲超时回收(两头)" 'wait_for 10 gone && grep -q "访问 结束: x 开 udp:$ECHO" "$T/y.log"'
+ok "回收后再来照样通" 'udp_back'
+ok "--both 区间: 两个端口 TCP+UDP 共 4 条" '[ "$($M forward "$T/x" $U2-$((U2+1)) y $ECHO-$((ECHO+1)) --both | grep -c "^已开 ")" = 4 ]'
+ok "--both 的 TCP、UDP 都通" '[ "$(echo_via $U2 both-tcp)" = both-tcp ] && [ "$(udp_via $U2 64 1)" = same ]'
+ok "两边个数不一样被拒" '! o=$($M forward "$T/x" $U2-$((U2+2)) y $ECHO --udp 2>&1) && grep -q "个数要一样" <<<"$o"'
+ok "del 区间收回 4 条" '$M forward "$T/x" del $U2-$((U2+1)) | grep -q "已收回 4 条"'
+ok "sunshine 预设: TCP 3 条 + UDP 5 条" 'o=$($M forward "$T/x" sunshine y); [ "$(echo "$o" | grep -c "^已开 TCP")" = 3 ] && [ "$(echo "$o" | grep -c "^已开 UDP")" = 5 ]'
+ok "del sunshine 收回 8 条" '$M forward "$T/x" del sunshine | grep -q "已收回 8 条"'
+ok "expose sunshine / 收回" '$M expose "$T/y" sunshine | grep -q "已开放 sunshine" && grep -q "^allow.* 47984 .*48010" "$T/y/conf" && $M expose "$T/y" del sunshine | grep -q "已收回" && ! grep -q 47984 "$T/y/conf"'
+ok "y 没有通行证, UDP 转到 x 被拒" '$M forward "$T/y" $UR x $ECHO --udp >/dev/null; udp_via $UR 10 1 >/dev/null; wait_for 5 note_has2 y $UR "失败: 没有通行证"'
+kill $(pgrep -f "$M run $T/y") 2>/dev/null; sleep 4
+CUSTHUB_TEST_NOFEAT=udpfwd $M run "$T/y" &
+nofeat(){ udp_via $U1 10 1 >/dev/null; note_has2 x $U1 "不支持 UDP 转发"; }
+ok "对方不支持(没报 udpfwd): 列表说清楚" 'wait_for 30 nofeat'
+kill $(pgrep -f "$M run $T/y") 2>/dev/null; sleep 1
+$M run "$T/y" &
+ok "对方升级后自己恢复" 'wait_for 30 udp_back'
+
+echo "== 5 重启后照旧"
 kill $(pgrep -f "$M run $T/x") 2>/dev/null; sleep 1
 $M run "$T/x" &
 wait_for 30 online
 back(){ [ "$(echo_via $L1 back)" = back ]; }
 ok "重启后转发还在, 照样通" 'wait_for 15 back'
+ok "重启后 UDP 转发还在, 照样通" 'wait_for 15 udp_back'
 
 echo "== 结果: 通过 $pass, 失败 $fail"
 [ $fail = 0 ]

@@ -772,7 +772,9 @@ int p_udp_sendto(int fd, const char *host, int port, const void *b, size_t n)
     return sendto((SOCKET)fd, (const char *)b, (int)n, 0, (struct sockaddr *)&a, sizeof a) == (int)n ? 0 : -1;
 }
 
-int p_udp_bind(int port)
+int p_udp_bind(int port) { return p_udp_bind_on(NULL, port); }
+
+int p_udp_bind_on(const char *host, int port)
 {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, 0); int big = 1 << 20;
     if (s == INVALID_SOCKET) return -1;
@@ -782,7 +784,7 @@ int p_udp_bind(int port)
     WSAIoctl(s, _WSAIOW(IOC_VENDOR, 12), &no, sizeof no, NULL, 0, &got, NULL, NULL);
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&big, sizeof big); setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&big, sizeof big);
     struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons((u_short)port);
-    if (bind(s, (struct sockaddr *)&a, sizeof a)) { closesocket(s); return -1; }
+    if ((host && inet_pton(AF_INET, host, &a.sin_addr) != 1) || bind(s, (struct sockaddr *)&a, sizeof a)) { closesocket(s); return -1; }
     return (int)s;
 }
 

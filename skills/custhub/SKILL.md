@@ -42,6 +42,13 @@ custhub pull <本机路径> <名字> <对方文件>     # 本机路径是目录�
 一次一个文件; 传到一半断了会在同一次调用里自动重连续传(换路照选, 连续 6 次没进度才放弃; send 要对方 ≥0.3.64, pull 对方哪个版本都行), 放弃了再执行同一条命令也会续传; 传完核对哈希, 对不上不留文件; 中文和空格路径都行。要 `file` 或 `sh` 通行证。
 加 `--json`: 只在最后打一行 `{op, ok, name, path, bytes, resumed_from, reconnects, resumes, ms, error}`(resumed_from = 开始时接着以前留下的位置, reconnects = 这次中途自动重连几次, resumes = 每次重连接着传的位置), 不刷进度。
 
+## 端口转发(常驻, 改的是本机和对方的配置, **先问人**)
+- 服务端开放: `custhub expose <端口 | 列表 47998-48000,48010 | sunshine | 局域网IP:端口>`(TCP、UDP 都算); `expose del …` 收回
+- 访客端: `custhub forward <本地端口> <名字> <端口 | 局域网IP:端口> [--udp | --both] [--lan]`; 端口可写列表 / 区间(两边个数一样)
+- 串流整套: `custhub forward sunshine <名字> [--lan]`(Moonlight 连那台的 Sunshine: TCP 47984,47989,48010 + UDP 47998-48000,48002,48010)
+- `custhub forward` 列出: 每条 TCP / UDP、连过几次、最近一次结果(拒绝原因); UDP 加会话数和丢包数。UDP 要对方报了 `udpfwd`
+- 要对方的 `port:<端口>` 通行证(TCP、UDP 同一张)
+
 ## 网络和诊断(只读本机, 不用问)
 - `custhub ping <名字> [--json]`: 到它的每条直连(TCP IPv4/IPv6、UDP)和延迟, 走哪条
 - `custhub netcheck [--json]`: 本机能不能被连进来、UPnP、IPv6、打洞、到各台的延迟

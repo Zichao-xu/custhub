@@ -42,6 +42,12 @@ int svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t ple
     if (!strncmp(req, "bench:", 6)) { int fd = bench_accept(req, why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strcmp(req, "file")) { int fd = file_accept(g == PG_DIR || g == PG_DROP ? P.dir : NULL, g == PG_DROP, why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strncmp(req, "info:", 5)) { int fd = info_accept(req, why, wcap); if (fd >= 0) return fd; goto deny; }
+    if (!strncmp(req, "udp:", 4)) {                    /* UDP 转发(fwd.c): 临时 UDP socket, 只收目标回来的包(hop.c 按 dg 收发) */
+        char t[48]; int fd;
+        if (fwd_udp_target(req + 4, t, sizeof t)) { snprintf(why, wcap, "端口不开放"); goto deny; }
+        if ((fd = p_udp_bind_on(!strncmp(t, "127.", 4) ? "127.0.0.1" : NULL, 0)) >= 0) return fd;
+        snprintf(why, wcap, "开不了 UDP socket"); goto deny;
+    }
     if (!strncmp(req, "port:", 5) && strchr(req + 5, ':')) {   /* port:局域网IP:端口: 替访客连本机局域网里的设备(fwd.c) */
         int fd = fwd_lan_open(req + 5, why, wcap);
         if (fd >= 0) return fd;

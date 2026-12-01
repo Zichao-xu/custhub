@@ -770,6 +770,7 @@ int mesh_run(const char *dir)
         udp_tick();
         tick();
         sh_tick();
+        hop_tick();
         bench_tick();
         file_tick();
         info_tick();

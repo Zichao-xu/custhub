@@ -118,6 +118,12 @@ void udp_send_conn(int i)
     }
 }
 
+long udp_backlog(int i)                                 /* UDP 链路: KCP 里还没发出去 / 没确认的字节(约数) */
+{
+    int s = G.c[i].udp - 1;
+    return s < 0 || !U[s].used ? 0 : (long)ikcp_waitsnd(U[s].k) * (long)U[s].k->mss;
+}
+
 static void drain(int s)
 {
     static char b[MAXMSG + 1024];

@@ -567,13 +567,16 @@ int p_udp_sendto(int fd, const char *host, int port, const void *b, size_t n)
     return sendto(fd, b, n, 0, (struct sockaddr *)&a, sizeof a) == (ssize_t)n ? 0 : -1;
 }
 
-int p_udp_bind(int port)
+int p_udp_bind(int port) { return p_udp_bind_on(NULL, port); }
+
+int p_udp_bind_on(const char *host, int port)
 {
     int fd = socket(AF_INET, SOCK_DGRAM, 0), big = 1 << 20;
     if (fd < 0) return -1;
     fcntl(fd, F_SETFD, FD_CLOEXEC); fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &big, sizeof big); setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
     struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons((unsigned short)port);
+    if (host && inet_pton(AF_INET, host, &a.sin_addr) != 1) { close(fd); return -1; }
     if (bind(fd, (struct sockaddr *)&a, sizeof a)) { close(fd); return -1; }
     return fd;
 }

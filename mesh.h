@@ -21,8 +21,8 @@
 #define RECBODY   640            /* 位置记录正文最长: 整条 = "rec "(4) + 公钥(44) + 序号(最多 20) + 签名(88) + 空格 + 正文 ≤ 799(rec_t.line 800, 各版本一样) */
 #define CHUNK     16000          /* 一个 DATA 帧最多带的明文 */
 /* 本机支持的功能(记录里报给别人, |f=): 用到某个功能前先看对方有没有, 不按版本号猜(升级途中新旧混跑也不误判)
- * who: F_WHO 查映射  uprobe: UDP 入站验证  natf: 替别人测 NAT 过滤(F_UPROBE 带 alt = 另开端口发)  lanport: 服务 port:<局域网IP:端口>(替访客连本机局域网里的设备)  mprobe: 替别人回连测映射入口(F_MPROBE)  fresume: 传文件同一次调用里断了重连续传(重发 PUT 时先关旧的接收; 带 again 时目标已经一样就直接 DONE)  bench: 测速服务  file: 传文件服务  info: 远程只读查看  events: 事件 */
-#define FEATURES  "who,uprobe,bench,file,info,events,natf,lanport,mprobe,fresume"
+ * who: F_WHO 查映射  uprobe: UDP 入站验证  natf: 替别人测 NAT 过滤(F_UPROBE 带 alt = 另开端口发)  lanport: 服务 port:<局域网IP:端口>(替访客连本机局域网里的设备)  mprobe: 替别人回连测映射入口(F_MPROBE)  fresume: 传文件同一次调用里断了重连续传(重发 PUT 时先关旧的接收; 带 again 时目标已经一样就直接 DONE)  udpfwd: UDP 转发(服务 udp:<端口> / udp:<局域网IP:端口>)  bench: 测速服务  file: 传文件服务  info: 远程只读查看  events: 事件 */
+#define FEATURES  "who,uprobe,bench,file,info,events,natf,lanport,mprobe,fresume,udpfwd"
 #define WIN       (256 * 1024)   /* 每条流每个方向起步的在途额度(明文字节) */
 #define WINMAX    (8 * 1024 * 1024)   /* 收方把窗口长到的上限(高延迟线路: 延迟 x 带宽) */
 #define WINBUDGET (64L * 1024 * 1024) /* 所有流多给的窗口加起来的上限(防内存撑爆) */
@@ -132,6 +132,10 @@ typedef struct {
     int tried[8], ntried;
     int fwd;                      /* 服务转发(fwd.c)开的: 第几条 + 1; 本地连接是应用自己的, 不写控制口的 OK / ERR 那行 */
     int64_t born, nin, nout;      /* 接收端访问日志: 开始时刻 / 对方送进本机的字节 / 本机送出去的字节 */
+    int dg;                       /* UDP 会话(请求 udp:…): 一个 DATA 帧 = 一个数据报, 不排队(送不出就丢并计数), 空闲超时回收 */
+    char peer[48];                /* UDP 会话的本地那头 "IP:端口": 访客端 = 客户端源地址, 服务端 = 要发去的服务 */
+    int64_t idle;                 /* UDP 会话最后一次有包的时刻 */
+    long drop;                    /* UDP 会话丢的包(额度不够 / 积压 / 超大 / 本地发不出) */
 } stream_t;
 
 typedef struct {
@@ -152,7 +156,7 @@ typedef struct {
     char listen[64], announce[64], ctl[64], fallback[256];
     char proxy[96];               /* conf proxy 主机:端口: HTTP 代理(CONNECT), 直连不通时链路经它出去(客户机只能走代理上网时) */
     char hello[200];              /* 报到时自报的信息(机器名、通道公钥等), 管理员批准时对照用 */
-    int allow[16], nallow;
+    int allow[32], nallow;            /* conf allow 里开放的本机端口(TCP、UDP 都算) */
     int lfd, cfd;
     char lspec[80]; int64_t lretry_ms;  /* 可达节点监听(由名单决定) */
     int pq_fd, pq_wait; int64_t pq_deadline; buf_t pq_out;   /* 控制口上等着的"待批准"查询 */
@@ -232,6 +236,12 @@ void hop_frame(int i, int type, uint32_t sid, const uint8_t *pl, size_t n);
 void hop_conn_down(int i);
 int  hop_open_local(int fd, const uint8_t dst[32], const char *req);
 int  hop_open_fwd(int fd, const uint8_t dst[32], const char *req, int k);   /* 服务转发: 同上, 结果报给 fwd_note */
+#define DGMAX 65400              /* UDP 转发一个数据报最大(一个 DATA 帧装得下; 更大的丢并计数) */
+int  hop_dg_find(int k, const char *peer);              /* UDP 转发: 第 k 条转发里客户端 peer 的会话; 没有 -1 */
+int  hop_dg_open(const uint8_t dst[32], const char *req, int k, const char *peer);   /* 开一个会话 → 流下标; 满了 -1 */
+int  hop_dg_count(int k);
+void hop_dg_send(int si, const uint8_t *b, size_t n);   /* 本地收到的一个数据报送给对方(送不出就丢并计数) */
+void hop_tick(void);                                     /* UDP 会话空闲回收 */
 /* fwd.c: 服务转发 */
 void fwd_conf_line(const char *k, const char *v);
 int  fwd_lan_open(const char *spec, char *why, size_t wcap);
@@ -240,6 +250,9 @@ void fwd_cmd(buf_t *o, const char *op, const char *a, const char *b, const char 
 void fwd_poll_add(pfd_t *p, int *np, int *map);
 void fwd_io(int k, short rev);
 void fwd_note(int k, const char *why);                   /* 转发的流: why NULL = 连上了, 否则失败原因 */
+void fwd_udp_out(int k, const char *peer, const uint8_t *b, size_t n);   /* UDP 转发: 对方回来的数据报发给本地客户端 */
+void fwd_drop(int k, long n);                            /* UDP 转发: 访客端会话丢了 n 个包(计到这条转发上) */
+int  fwd_udp_target(const char *spec, char *out, size_t cap);   /* 服务端: udp:后面的 端口 / 局域网IP:端口 开放了没有 → 目标 "IP:端口"; 0 开了 */
 void hop_poll_add(pfd_t *p, int *np, int *map);
 void hop_io(int si, short rev);
 int  route(const uint8_t dst[32], const int *avoid, int navoid);
@@ -287,6 +300,7 @@ void udp_tick(void);
 int  udp_active(void);
 int  udp_dial(const uint8_t ed[32], const char *addr);
 void udp_send_conn(int i);
+long udp_backlog(int i);                                 /* UDP 链路在 KCP 里积压的字节(约数; TCP 链路 0) */
 void udp_free(int s);
 void udp_raw(const char *addr, const void *b, size_t n);                             /* 打洞链路连通: 本机是应答方就转入等握手; 1 = 已处理 */
 void udp_diag(int s, char *out, size_t cap);           /* UDP 链路诊断: 收到的包数、最后一个多久前、KCP 积压 / 重传 */
