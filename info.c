@@ -46,7 +46,7 @@ int info_accept(const char *req, char *why, size_t wcap)
     buf_t o = { 0 };
     if (!strcmp(req, "info:netcheck")) netcheck_text(&o);
     else if (!strcmp(req, "info:netcheck:json")) netcheck_json(&o);
-    else if (!strcmp(req, "info:ls")) ls_text(&o);
+    else if (!strcmp(req, "info:ls")) ls_text(&o, 0);
     else if (!strncmp(req, "info:log:", 9)) {
         int lines = atoi(req + 9); const char *k = strchr(req + 9, ':'); char key[128] = ""; size_t kl = 0;
         for (const char *c = k ? k + 1 : ""; *c && kl < sizeof key - 1; c++) {   /* %20 → 空格, %25 → % */

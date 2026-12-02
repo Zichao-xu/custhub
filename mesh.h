@@ -266,6 +266,11 @@ int  mtrust_apply(const char *text, size_t len, const char *from);
 member_t *member_by_ed(const uint8_t ed[32]);
 member_t *member_by_x(const uint8_t x[32]);
 member_t *member_by_name(const char *name);
+member_t *member_find(const char *s);                   /* alias.c: 人 / AI 写的机器: 名字优先, 其次外号(挂在几台上的不认) */
+const char *member_miss(const char *s);                 /* 找不到的原因(外号挂在几台上 → 列出) */
+const char *alias_of(const uint8_t ed[32], const char *sep);
+void alias_load(void);
+void alias_ctl(buf_t *o, const char *args);
 rec_t *rec_by_ed(const uint8_t ed[32]);
 void disc_rec_in(int from, const char *line, size_t n);
 void disc_on_up(int i);
@@ -423,7 +428,7 @@ void ctl_io(int qi);
 int  cmd_connect(const char *dir, const char *target, const char *port);
 int  cmd_ls(const char *dir);
 int  cmd_ctl(const char *dir, const char *line);
-void ls_text(buf_t *o);
+void ls_text(buf_t *o, int local);                       /* local: 本机控制口(带外号); 别的机器来看(info:ls)不带 */
 void ping_text(buf_t *o, const uint8_t ed[32]);          /* custhub ping: 到对端的各条链路、延迟、现在走哪条 */
 void netcheck_text(buf_t *o);
 const char *cap_name(int v4, int v6, int punch, int json);   /* app.c: 能力名(v4: 0 没有 / 1 固定公网 / 2 映射公网) */

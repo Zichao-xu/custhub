@@ -346,8 +346,8 @@ void fwd_cmd(buf_t *o, const char *op, const char *a, const char *b, const char 
         char host[64], lps[160]; const char *col = strrchr(a, ':');
         if (!col || (size_t)(col - a) >= sizeof host) { say(o, "ERR 本地端口不对\n"); return; }
         snprintf(host, sizeof host, "%.*s", (int)(col - a), a); snprintf(lps, sizeof lps, "%s", col + 1);
-        member_t *mm = member_by_name(b);
-        if (!mm) { say(o, "ERR 名单里没有这台机器\n"); return; }
+        member_t *mm = member_find(b);
+        if (!mm) { snprintf(m, sizeof m, "ERR %s\n", member_miss(b)); say(o, m); return; }
         if (!memcmp(mm->ed, G.id.ed, 32)) { say(o, "ERR 不用转发到本机自己\n"); return; }
         if (host[0] == '@') { int nn = host[1] ? atoi(host + 1) : 1; if (nn < 1 || nn > 254) { say(o, "ERR 设备号不对\n"); return; } }
         else if (strcmp(host, "0.0.0.0")) {             /* 指定地址: IPv4 或 [IPv6] */
@@ -391,7 +391,7 @@ void fwd_cmd(buf_t *o, const char *op, const char *a, const char *b, const char 
         return;
     }
     if (op && !strcmp(op, "del")) {                     /* a = 本地端口列表 / IP:端口列表 / 机器名 / sunshine; 只给端口 = 所有地址上的这些端口 */
-        member_t *dm = member_by_name(a); char dh[64] = ""; const char *ps = a, *col = strrchr(a, ':');
+        member_t *dm = member_find(a); char dh[64] = ""; const char *ps = a, *col = strrchr(a, ':');
         if (!dm && col && (size_t)(col - a) < sizeof dh) { snprintf(dh, sizeof dh, "%.*s", (int)(col - a), a[0] == '[' ? a + 1 : a); ps = col + 1; char *e = strchr(dh, ']'); if (e) *e = 0; }
         int pl[64], np = dm ? 0 : plist(!strcmp(ps, "sunshine") ? SUNSHINE_TCP "," SUNSHINE_UDP : ps, pl, 64), hit = 0;
         if (np < 0) { say(o, "ERR 写本地端口(可以是列表 / 区间 / sunshine)、IP:端口 或 机器名\n"); return; }
@@ -412,10 +412,11 @@ void fwd_cmd(buf_t *o, const char *op, const char *a, const char *b, const char 
         snprintf(m, sizeof m, "已收回 %d 条(TCP 已经连着的不断)\n", hit); say(o, m); return;
     }
     if (op && !strcmp(op, "ip")) {                      /* 各台机器的地址(和本机转发用到的它的设备地址); a = 只要这一台, b = 只要它的 b 号地址 */
-        int any = 0;
+        int any = 0; member_t *one = a[0] ? member_find(a) : NULL;
+        if (a[0] && !one) { snprintf(m, sizeof m, "ERR %s\n", member_miss(a)); say(o, m); return; }
         for (int i = 0; i < G.trust.n; i++) {
             member_t *mm = &G.trust.m[i];
-            if (!memcmp(mm->ed, G.id.ed, 32) || (a[0] && strcmp(a, mm->name))) continue;
+            if (!memcmp(mm->ed, G.id.ed, 32) || (one && one != mm)) continue;
             any = 1;
             if (b[0]) { int nn = atoi(b); if (nn >= 1 && nn <= 254) ip_line(o, mm, nn, "", 0); continue; }
             int used = 0; for (int k = 0; k < nf; k++) used |= !strcmp(F[k].who, mm->name) && f_num(k) == 1;

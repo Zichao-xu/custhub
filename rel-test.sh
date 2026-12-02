@@ -7,6 +7,7 @@
 #   4 灰度: only a 的版本 a 升、b 不升
 #   5 清单里 sha512 不对: 谁都不升
 #   6 回滚: 换上后试用期内连不上网络 → 换回旧版
+#   7 版本号改成一个数(37 起): 三段式的旧版照样升上去, 旧包删掉
 set -uo pipefail
 cd "$(dirname "$0")"
 T=$(mktemp -d); trap 'kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; [ -n "${KEEP:-}" ] && echo "现场: $T" || rm -rf "$T"' EXIT
@@ -18,6 +19,7 @@ base=${PORT_BASE:-$((20000 + RANDOM % 20000))}; PR=$base GH=$((base+1))
 mkdir -p "$T/gh"
 for v in 0.0.1 0.0.2 0.0.3 0.0.5; do OUT=$T/m-$v-t1 VER=$v PLAT=t1 ./build.sh >/dev/null || exit 1; done
 OUT=$T/m-0.0.2-t2 VER=0.0.2 PLAT=t2 ./build.sh >/dev/null || exit 1
+for p in t1 t2; do OUT=$T/m-9-$p VER=9 PLAT=$p ./build.sh >/dev/null || exit 1; done
 M=$T/m-0.0.1-t1
 (cd "$T/gh" && exec python3 -m http.server "$GH" --bind 127.0.0.1) >/dev/null 2>&1 &
 
@@ -96,6 +98,15 @@ wait_for 40 grep -q "回滚 0.0.5 → 0.0.3" "$T/a.log"
 grep -q "试用 0.0.5" "$T/a.log" && ok "a 换上 0.0.5 进入试用" || ng "a 没试用 0.0.5"
 grep -q "回滚 0.0.5 → 0.0.3: 试用期内没连上网络" "$T/a.log" && [ "$(ver a)" = 0.0.3 ] && ok "试用期内连不上网络, 回滚到 0.0.3" || ng "回滚: a=$(ver a) $(grep 回滚 "$T/a.log")"
 grep -q "^0.0.5 " "$T/a/upgrade.bad" && ok "0.0.5 记进 upgrade.bad" || ng "upgrade.bad: $(cat "$T/a/upgrade.bad" 2>/dev/null)"
+
+echo "== 7 版本号是一个数"
+start r; wait_for 20 up a
+publish 9
+wait_for 40 sh -c "[ \"\$($T/bin-r/mesh version | awk '{print \$2}')\" = 9 ] && [ \"\$($T/bin-a/mesh version | awk '{print \$2}')\" = 9 ]"
+[ "$(ver r)" = 9 ] && [ "$(ver a)" = 9 ] && ok "三段式的旧版(0.0.2 / 0.0.3)认得 9 比自己新, 升上去" || ng "r=$(ver r) a=$(ver a)"
+wait_for 20 test -f "$T/r/rel-custhub3-9-t2"
+[ -f "$T/r/rel-custhub3-9-t2" ] && ! ls "$T"/r/rel-custhub3-0.0.* >/dev/null 2>&1 && ok "缓存换成 9, 三段式的旧包删掉" || ng "r 的缓存: $(ls "$T"/r/rel-* | tr '\n' ' ')"
+curl -fsS "http://127.0.0.1:$PR/releases/download/v9/custhub3-9-t2" -o "$T/h9" && cmp -s "$T/h9" "$T/m-9-t2" && ok "只读 HTTP: v9 的包" || ng "HTTP v9"
 
 echo "== 结果: 通过 $pass, 失败 $fail"
 [ $fail = 0 ]

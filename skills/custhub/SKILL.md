@@ -21,6 +21,16 @@ custhub inventory --json
 - `link`: 本机到它现在怎么连 `{kind: tcp4|tcp6|udp, addr, rtt_ms}`, 或 `{kind: relay, via}`, 或 `null`(不通)
 - `platform` 以 `win7-` 开头的是 Win7, `win-` 是 Win10/11, `linux-`、`mac-`
 - `features`: 它支持的功能(`file` 传文件、`bench` 测速、`info` 远程查看…); 没有的就别对它用, 会直接报「对方还不支持」
+- `aliases`: 人或 AI 给它起的外号(公司电脑、盒子、日本机…)
+
+## 人说的是哪台(外号)
+人常说「公司电脑」「盒子」「日本机」「鸿泰服务器」而不是 `A-8`。按这个顺序对上:
+1. 先看 `inventory --json` 的 `aliases`(或 `custhub alias`): 对上一台就是它。填机器名的地方都直接认外号(`custhub sh 公司电脑`), 动手前 custhub 会打 `(公司电脑 = A-8)`, 把这行转述给人
+2. 没有这个外号: 按特征猜 — 地区看 `addr` / `addr6` 的公网 IP 归属地, 「盒子 / 路由器」看 `platform` / `os` / `model`(OpenWrt), 「Mac / Windows 那台」看 `platform`, 机器名看 `host`。猜出来**先问人**「日本机是 A-5(host xxx, 东京 IP)吗?」, 别直接动手
+3. 人说了(「鸿泰服务器就是 A-12」)或确认了你的猜测, 当场记下: `custhub alias A-12 鸿泰服务器`(在 Claude Code 里自动记成 AI 加的; 别的 AI 环境前面加 `CUSTHUB_BY=ai`)。**只凭猜测不记**
+4. 外号挂在几台上时 custhub 会报「外号 X 挂在 A-5、A-7 上」: 问人是哪台, 别自己挑
+- 地区、系统、机型这类能现算的特征不要存成外号(会过时); 外号只存本机, 换台管理机要重新起
+- 删: `custhub alias del <外号>` / `custhub alias del <机器> <外号>`; 起错了就删掉重起
 
 ## 跑命令(一台或多台, 并行)
 ```

@@ -39,7 +39,7 @@ static void put_str(int fd, const char *s) { put_all(fd, s, strlen(s)); }
 
 static int resolve(const char *s, uint8_t ed[32])
 {
-    member_t *m = member_by_name(s);
+    member_t *m = member_find(s);
     if (m) { memcpy(ed, m->ed, 32); return 0; }
     return b64_decode(s, strlen(s), ed, 32) == 32 && member_by_ed(ed) ? 0 : -1;
 }
@@ -104,13 +104,13 @@ void ctl_io(int qi)
     }
     if (f >= 2 && !strcmp(cmd, "PING")) {               /* custhub ping <名字> */
         uint8_t ed[32]; buf_t o = { 0 };
-        if (resolve(a, ed)) { put_str(fd, "ERR 名单里没有这个节点\n"); p_close(fd); return; }
+        if (resolve(a, ed)) { put_str(fd, "ERR "); put_str(fd, member_miss(a)); put_str(fd, "\n"); p_close(fd); return; }
         if (f >= 3 && !strcmp(b, "json")) ping_json(&o, ed); else ping_text(&o, ed);
         put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
     }
     if (f == 3 && !strcmp(cmd, "FEAT")) {               /* 对方报没报某个功能: FEAT <名字> <功能> → yes / no(传文件决定能不能断了重连) */
         uint8_t ed[32];
-        if (resolve(a, ed)) { put_str(fd, "ERR 名单里没有这个节点\n"); p_close(fd); return; }
+        if (resolve(a, ed)) { put_str(fd, "ERR "); put_str(fd, member_miss(a)); put_str(fd, "\n"); p_close(fd); return; }
         put_str(fd, has_feat(ed, b) ? "yes\n" : "no\n"); p_close(fd); return;
     }
     if (f >= 2 && !strcmp(cmd, "TARGETS")) {             /* 目标表达式 → 名字列表(custhub exec 用) */
@@ -159,11 +159,14 @@ void ctl_io(int qi)
         buf_t o = { 0 }; fwd_expose(&o, f >= 3 ? a : NULL, f >= 3 ? b : ""); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
     }
     if (f >= 1 && !strcmp(cmd, "FWD")) {                /* 服务转发, 访客: FWD [add <本地IP:端口> <机器> <端口 | 局域网IP:端口> | del <本地端口>] */
-        char x[64] = "", y[32] = "", z[96] = ""; sscanf(q->line, "%*s %*s %63s %31s %95s", x, y, z);
+        char x[64] = "", y[64] = "", z[96] = ""; sscanf(q->line, "%*s %*s %63s %63s %95s", x, y, z);
         buf_t o = { 0 }; fwd_cmd(&o, f >= 2 ? a : NULL, x, y, z); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
     }
+    if (f >= 1 && !strcmp(cmd, "ALIAS")) {              /* 外号: ALIAS [ls|json|tsv | add|set <human|ai> <机器> <外号>… | del … | resolve <名字>] */
+        buf_t o = { 0 }; alias_ctl(&o, f >= 2 ? q->line + 6 : ""); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
+    }
     if (f >= 1 && !strcmp(cmd, "LS")) {
-        buf_t o = { 0 }; ls_text(&o);
+        buf_t o = { 0 }; ls_text(&o, 1);
         put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
     }
     uint8_t ed[32];
@@ -175,7 +178,7 @@ void ctl_io(int qi)
         if (!strcmp(b, "sh")) snprintf(req, sizeof req, "sh");
         else if (!strncmp(b, "bench:", 6) || !strcmp(b, "file") || !strncmp(b, "info:", 5) || !strncmp(b, "lanid:", 6)) snprintf(req, sizeof req, "%s", b);
         else snprintf(req, sizeof req, "port:%d", port);
-        if (resolve(a, ed)) { put_str(fd, "ERR 名单里没有这个节点\n"); p_close(fd); return; }
+        if (resolve(a, ed)) { put_str(fd, "ERR "); put_str(fd, member_miss(a)); put_str(fd, "\n"); p_close(fd); return; }
         if (!strncmp(b, "bench:", 6) && !relayok && conn_by_peer(ed) < 0) {   /* 经中转测的是中转那台的带宽, 还占它的上行(它可能是客户的机器) */
             char m[300];
             snprintf(m, sizeof m, "ERR 到 %s 现在没有直连(要经别的机器中转): 测出来的是中转那台的带宽, 还会占它的上行; 可以先 custhub wait %s direct 等直连, 一定要测加 --via-relay\n", a, a);
@@ -266,9 +269,11 @@ int targets_resolve(const char *expr, char *out, size_t cap)
         while (*t == ' ') t++;
         if (!*t) continue;
         int grp = t[0] == '@', hit = 0;
+        member_t *one = grp ? NULL : member_find(t);        /* 名字或外号 */
+        if (!grp && !one) { snprintf(out, cap, "ERR %s", member_miss(t)); return -1; }
         for (int i = 0; i < G.trust.n; i++) {
             member_t *m = &G.trust.m[i];
-            if (!grp && strcmp(m->name, t)) continue;
+            if (!grp && m != one) continue;
             if (grp) {
                 if (!memcmp(m->ed, G.id.ed, 32)) continue;
                 rec_t *r = rec_by_ed(m->ed);
@@ -336,6 +341,10 @@ void inventory_text(buf_t *o, int json)
             add(o, ",\"nat\":\"%s\"", nat_code(self ? G.nat : r ? r->nat : 0));
             add(o, ",\"addr6\":"); json_str(o, self ? (G.r6 ? G.pub6 : "") : r && r->addr6[0] == '[' ? r->addr6 : "");
             add(o, ",\"features\":"); json_str(o, self ? my_feats() : r ? r->feats : "");
+            add(o, ",\"aliases\":[");
+            { char al[500]; snprintf(al, sizeof al, "%s", alias_of(m->ed, " ")); char *sv = NULL; int k = 0;
+              for (char *x = m_tok(al, " ", &sv); x; x = m_tok(NULL, " ", &sv)) { if (k++) add(o, ","); json_str(o, x); } }
+            add(o, "]");
             add(o, ",\"last_seen_s\":%ld,\"link\":", self ? 0L : age);
             if (c >= 0) { add(o, "{\"kind\":\"%s\",\"addr\":", G.c[c].udp ? "udp" : G.c[c].fam == 6 ? "tcp6" : "tcp4"); json_str(o, G.c[c].addr); add(o, ",\"rtt_ms\":%d}", G.c[c].rtt); }
             else if (link[0]) { add(o, "{\"kind\":\"relay\",\"via\":"); json_str(o, link + 4); add(o, "}"); }
@@ -345,7 +354,9 @@ void inventory_text(buf_t *o, int json)
             char ag[24]; if (self) snprintf(ag, sizeof ag, "-"); else if (age < 0) snprintf(ag, sizeof ag, "从没见过"); else snprintf(ag, sizeof ag, "%lds 前", age);
             cell(o, m->name, 6); cell(o, self ? "本机" : online ? "在线" : "离线", 4); cell(o, f[1][0] ? f[1] : m->host[0] ? m->host : "-", 16);
             cell(o, f[2][0] ? f[2] : "-", 30); cell(o, ver[0] ? ver : "-", 7); cell(o, online || self ? cap_nat(v4, v6, punch, self ? G.nat : r ? r->nat : 0) : "-", 14); cell(o, ag, 9);
-            cell(o, self ? "本机" : link[0] ? link : "-", 0); add(o, "\n");
+            cell(o, self ? "本机" : link[0] ? link : "-", 0);
+            const char *al = alias_of(m->ed, "、"); if (al[0]) add(o, "  外号 %s", al);
+            add(o, "\n");
         }
     }
     if (json) add(o, "]\n");
@@ -444,7 +455,7 @@ void netcheck_text(buf_t *o)
     }
 }
 
-void ls_text(buf_t *o)
+void ls_text(buf_t *o, int local)
 {
     char id[9]; short_id(G.id.ed, id);
     add(o, "本机 %s(%s…) %s, 名单 v%ld, 版本 %s%s\n", G.name, id, G.me_relay ? "可达" : "节点", G.trust.ver, CH_VERSION,
@@ -480,6 +491,13 @@ void ls_text(buf_t *o)
         if (r->upunch[0]) { o->len--; add(o, " UDP打洞=%s\n", r->upunch); }
         if (r->nat) { o->len--; add(o, " NAT=%s\n", nat_code(r->nat)); }
         if (r->mapped) { o->len--; add(o, " 映射入口\n"); }
+    }
+    int hdr = 0;
+    for (int t = 0; local && t < G.trust.n; t++) {
+        const char *al = alias_of(G.trust.m[t].ed, "、");
+        if (!al[0]) continue;
+        if (!hdr++) add(o, "外号(只在本机):\n");
+        add(o, "  %-10s %s\n", G.trust.m[t].name, al);
     }
 }
 
@@ -538,8 +556,22 @@ int cmd_ls(const char *dir)
 }
 
 
+/* 写的是外号时, 动手前先说清是哪台("公司电脑 = A-8"); 每个进程每个外号只说一次 */
+static void say_alias(const char *dir, const char *target)
+{
+    static char said[8][64]; static int ns;
+    for (int i = 0; i < ns; i++) if (!strcmp(said[i], target)) return;
+    if (G.quiet || strlen(target) >= sizeof said[0]) return;
+    char l[120], r[100]; snprintf(l, sizeof l, "ALIAS resolve %s", target);
+    if (ctl_req(dir, l, r, sizeof r) <= 0 || !strncmp(r, "ERR", 3)) return;
+    r[strcspn(r, "\r\n")] = 0;
+    if (strcmp(r, target)) fprintf(stderr, "(%s = %s)\n", target, r);
+    if (ns < 8) snprintf(said[ns++], sizeof said[0], "%s", target);
+}
+
 int ctl_open(const char *dir, const char *target, const char *req)
 {
+    say_alias(dir, target);
     int fd = ctl_open_raw(dir);
     if (fd < 0) return -1;
     char l[160]; int n = snprintf(l, sizeof l, "CONNECT %s %s\n", target, req);

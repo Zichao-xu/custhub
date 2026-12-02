@@ -605,6 +605,7 @@ int mesh_conf_load(const char *dir)
     if (me && !G.name[0]) snprintf(G.name, sizeof G.name, "%s", me->name);
     recompute_role();
     hints_load();
+    alias_load();
     G.last_up_ms = now_ms();
     logf_("启动: 名单 v%ld, %s%s", G.trust.ver, G.me_relay ? "可达(从外面连得进来)" : "节点", me ? "" : "(本机不在名单里, 只能等批准)");
     return 0;

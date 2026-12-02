@@ -14,7 +14,7 @@
 
 static int key_of(const char *s, uint8_t out[32], int member_only)
 {
-    member_t *m = member_by_name(s);
+    member_t *m = member_find(s);
     if (m) { memcpy(out, m->ed, 32); return 0; }
     if (b64_decode(s, strlen(s), out, 32) != 32) return -1;
     return member_only && !member_by_ed(out) ? -1 : 0;
@@ -140,8 +140,8 @@ int cmd_pass(int argc, char **argv)
         return 0;
     }
     if (forw && !out) {                                   /* 给别人: 默认存成 <名字>.pass(公钥给的叫 guest-<前 6 位>.pass) */
-        int named = member_by_name(forw) != NULL;
-        if (named) snprintf(path, sizeof path, "%s.pass", forw);
+        member_t *fm = member_find(forw); int named = fm != NULL;
+        if (named) snprintf(path, sizeof path, "%s.pass", fm->name);
         else { char sh6[8]; snprintf(sh6, sizeof sh6, "%.6s", whob); for (char *c = sh6; *c; c++) if (*c == '/' || *c == '+') *c = '_';
                snprintf(path, sizeof path, "guest-%s.pass", sh6); }
         out = path;
@@ -496,9 +496,10 @@ loaded:
         return r;
     }
     if (!strcmp(c, "rename")) {                          /* 改名: 公钥、机器名备注都不变 */
-        if (k != 3 || !member_by_name(av[1]) || !name_ok(av[2])) { fprintf(stderr, "用法: custhub key rename <名单里的名字> <新名字(字母数字 _ -, 最多 31)>\n"); return 2; }
+        member_t *m = k == 3 ? member_find(av[1]) : NULL;
+        if (!m || !name_ok(av[2])) { fprintf(stderr, "用法: custhub key rename <名单里的名字或外号> <新名字(字母数字 _ -, 最多 31)>\n"); return 2; }
         if (member_by_name(av[2])) { fprintf(stderr, "名字 %s 已经有人用了\n", av[2]); return 1; }
-        member_t *m = member_by_name(av[1]);
+        char was[32]; snprintf(was, sizeof was, "%s", m->name); av[1] = was;
         char kb[48], line[240]; b64_encode(m->ed, 32, kb);
         int ll = snprintf(line, sizeof line, "%s %s %s", "node", av[2], kb);
         if (m->host[0]) snprintf(line + ll, sizeof line - (size_t)ll, " host=%s", m->host);
@@ -507,8 +508,10 @@ loaded:
         return r;
     }
     if (!strcmp(c, "remove")) {
-        if (k != 2 || !member_by_name(av[1])) { fprintf(stderr, "用法: custhub key remove <名单里的名字>\n"); return 2; }
-        return trust_edit(dir, av[1], NULL);
+        member_t *m = k == 2 ? member_find(av[1]) : NULL;
+        if (!m) { fprintf(stderr, "用法: custhub key remove <名单里的名字或外号>\n"); return 2; }
+        char nm[32]; snprintf(nm, sizeof nm, "%s", m->name);
+        return trust_edit(dir, nm, NULL);
     }
     fprintf(stderr, "用法: custhub key unlock [小时(不给 = 永久)] | lock | status | pending | approve <接入码> [名字] | rename <名字> <新名字> | remove <名字> | ls\n"
                     "                  | pass … | seed [--github 仓库] [--trust 名单 --master 主公钥] [--out 文件]\n"

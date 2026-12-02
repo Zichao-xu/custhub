@@ -97,8 +97,8 @@ long events_last(void) { return next_id - 1; }
 /* CHECK <名字> <条件> [值]: online / offline / version <v>(版本 >= v) / reachable(能被连进来) / direct(本机到它有直连) → "yes" / "no" */
 int events_check(const char *name, const char *cond, const char *val, char *out, size_t cap)
 {
-    member_t *m = member_by_name(name);
-    if (!m) { snprintf(out, cap, "ERR 名单里没有 %s", name); return -1; }
+    member_t *m = member_find(name);
+    if (!m) { snprintf(out, cap, "ERR %s", member_miss(name)); return -1; }
     rec_t *r = rec_by_ed(m->ed); int on = online_now(m->ed, r), y;
     if (!strcmp(cond, "online")) y = on;
     else if (!strcmp(cond, "offline")) y = !on;

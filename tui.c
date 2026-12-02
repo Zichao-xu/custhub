@@ -2,6 +2,7 @@
  *   数据都问本机守护(控制口 LS / TRUST), 管理动作交给 custhub 自己的子命令(子进程跑, 输出收回来显示), 不另写一套逻辑
  *   没解锁主钥匙: 只显示本机卡片 + 按钮(解锁 / 退出); 网里别的机器一概不显示
  *   解锁(界面里弹窗输口令)后: 机器列表、开 shell、待批准 / 批准、签通行证、新客户接入、移出名单、上锁
+ *   外号(ALIAS tsv)跟名字一起显示, e 改; 详情里有它的转发地址(FWD ip), f 看本机的转发 / 开放
  * 只用 ANSI 转义序列(Windows 10 控制台由平台模块开 VT 模式), 不依赖 curses */
 #include "mesh.h"
 #include <stdio.h>
@@ -9,7 +10,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-typedef struct { char name[32], code[8], key[48], addr[64], via[96], status[128], ver[16], host[64], plat[24], os[64], model[64]; int relay, rec, link, link4, link6, linku, self, punch, nat, mapped; long age; char addr6[80], tp[64], up[64]; } row_t;
+typedef struct { char name[32], code[8], key[48], addr[64], via[96], status[128], ver[16], host[64], plat[24], os[64], model[64]; int relay, rec, link, link4, link6, linku, self, punch, nat, mapped; long age; char addr6[80], tp[64], up[64], alias[420], fv4[20], fv6[48]; int fused; } row_t;
 typedef struct { char code[8], key[48], from[80], host[64], plat[24], ver[16]; } pend_t;
 
 static row_t RW[MAXM]; static int nrw;
@@ -176,6 +177,20 @@ static void load_ls(void)
             snprintf(r->via, sizeof r->via, "%s", via); snprintf(r->status, sizeof r->status, "%s", st); snprintf(r->ver, sizeof r->ver, "%s", vr);
         }
     }
+    {                                                    /* 外号 "名字\t外号\t谁\t时间" + 转发地址 "  名字  IPv4  IPv6  [本机有转发]" */
+        static char a[32768]; char *s2 = NULL;
+        if (ctl_get("ALIAS tsv", a, sizeof a) > 0 && strncmp(a, "ERR", 3))
+            for (char *ln = m_tok(a, "\n", &s2); ln; ln = m_tok(NULL, "\n", &s2)) {
+                char nm[32], al[64]; if (sscanf(ln, "%31[^\t]\t%63[^\t]", nm, al) != 2) continue;
+                for (int i = 0; i < nrw; i++) if (!strcmp(RW[i].name, nm)) { size_t l = strlen(RW[i].alias); snprintf(RW[i].alias + l, sizeof RW[i].alias - l, "%s%s", l ? "、" : "", al); }
+            }
+        s2 = NULL;
+        if (ctl_get("FWD ip", a, sizeof a) > 0 && strncmp(a, "ERR", 3))
+            for (char *ln = m_tok(a, "\n", &s2); ln; ln = m_tok(NULL, "\n", &s2)) {
+                char nm[64], v4[20], v6[48]; if (sscanf(ln, " %63s %19s %47s", nm, v4, v6) != 3 || strchr(nm, '/')) continue;
+                for (int i = 0; i < nrw; i++) if (!strcmp(RW[i].name, nm)) { snprintf(RW[i].fv4, sizeof RW[i].fv4, "%s", v4); snprintf(RW[i].fv6, sizeof RW[i].fv6, "%s", v6); RW[i].fused = strstr(ln, "本机有转发") != NULL; }
+            }
+    }
     for (int i = 0; i < nrw; i++) if (!strcmp(RW[i].name, me) || (RW[i].key[0] && !strcmp(RW[i].key, mykey))) { RW[i].self = 1; snprintf(RW[i].ver, sizeof RW[i].ver, "%s", CH_VERSION); set_info(&RW[i], my_info()); }
     if (wasn[0]) for (int i = 0; i < nrw; i++) if (!strcmp(RW[i].name, wasn)) sel = i;
     t_ls = now_ms();
@@ -248,12 +263,13 @@ static void draw(void)
     snprintf(head, sizeof head, " custhub %s · 本机 %s · 主钥匙: %s%s", CH_VERSION, me, unlocked ? "已解锁" : "未解锁",
              watching ? " · 等新机器报到…" : "");
     out("\x1b[7m"); cell(head, cols); out("\x1b[0m\r\n");
-    int wc = cols - 16 - 6 - 18 - 9 - 14;                 /* 系统 / 机型 / 连接 分剩下的宽度 */
+    int wn = 16; for (int i = 0; i < nrw; i++) if (RW[i].alias[0]) wn = 26;   /* 有外号: 名字列宽一点, 外号跟在名字后面 */
+    int wc = cols - wn - 6 - 18 - 9 - 14;                 /* 系统 / 机型 / 连接 分剩下的宽度 */
     int wos = wc * 30 / 100, wmo = wc * 30 / 100, wcn = wc - wos - wmo;
-    out("\x1b[1m"); cell("  名字", 16); cell("状态", 6); cell("机器名", 18); cell("系统", wos); cell("机型", wmo); cell("版本", 9); cell("能力", 14); cell("连接", wcn); out("\x1b[0m\r\n");
+    out("\x1b[1m"); cell(wn > 16 ? "  名字 / 外号" : "  名字", wn); cell("状态", 6); cell("机器名", 18); cell("系统", wos); cell("机型", wmo); cell("版本", 9); cell("能力", 14); cell("连接", wcn); out("\x1b[0m\r\n");
     int nitems = nrw + (unlocked ? npd : 0);
     if (sel >= nitems) sel = nitems ? nitems - 1 : 0;
-    int area = rows - 7 - (unlocked && npd ? 1 : 0);
+    int area = rows - 8 - (unlocked && npd ? 1 : 0);
     if (sel < top) top = sel;
     if (sel >= top + area) top = sel - area + 1;
     int shown = 0;
@@ -270,7 +286,7 @@ static void draw(void)
             else if (r->rec && strcmp(r->via, "-")) snprintf(conn, sizeof conn, "经 %s", r->via);
             else snprintf(conn, sizeof conn, "%s", r->relay ? r->addr : "-");
             out(i == sel ? "\x1b[7m" : "");
-            snprintf(line, sizeof line, "%s %-13s", i == sel ? ">" : " ", r->name); cell(line, 16);
+            snprintf(line, sizeof line, "%s %-5s %s", i == sel ? ">" : " ", r->name, r->alias); cell(line, wn);
             out(i == sel ? "" : on ? "\x1b[32m" : "\x1b[2m"); cell(r->self ? "本机" : on ? "在线" : "离线", 6); out(i == sel ? "" : "\x1b[0m");
             char osb[100]; snprintf(osb, sizeof osb, "%s", r->os[0] ? r->os : r->plat[0] ? r->plat : "-");
             cell(r->host[0] ? r->host : "-", 18); cell(osb, wos); cell(r->model[0] ? r->model : "-", wmo);
@@ -292,7 +308,7 @@ static void draw(void)
     }
     for (; shown < area; shown++) out("\r\n");
     /* 详情 */
-    char det[400] = "";
+    char det[900] = "";
     if (sel < nrw && nrw) {
         row_t *r = &RW[sel];
         snprintf(det, sizeof det, " %s  接入码 %s  %s%s%s%s  %s  公钥 %.12s…%s", r->name, r->code, r->relay ? "可达 " : "节点", r->relay && addr_fam(r->addr) == 4 ? r->addr : "",
@@ -301,14 +317,20 @@ static void draw(void)
         if (r->self && my6[0]) { size_t l = strlen(det); snprintf(det + l, sizeof det - l, "  IPv6: %s", my6); }
         const char *tpa = r->self ? mytp : r->tp, *upa = r->self ? myup : r->up;   /* 打洞端点: TCP / UDP */
         if (tpa[0] || upa[0]) { size_t l = strlen(det); snprintf(det + l, sizeof det - l, "  打洞 TCP %s  UDP %s", tpa[0] ? tpa : "-", upa[0] ? upa : "-"); }
+        /* 第二行: 外号 + 转发地址(串流软件填它; 本机有转发时标出来) */
+        char d2[400] = ""; size_t l2 = 0;
+        if (r->alias[0]) l2 += (size_t)snprintf(d2 + l2, sizeof d2 - l2, " 外号 %s", r->alias);
+        if (r->fv4[0]) l2 += (size_t)snprintf(d2 + l2, sizeof d2 - l2, "  地址 %s  %s%s", r->fv4, r->fv6, r->fused ? "(本机有转发, f 看)" : "");
+        else if (!r->self) l2 += (size_t)snprintf(d2 + l2, sizeof d2 - l2, "  地址 -");
+        size_t l = strlen(det); snprintf(det + l, sizeof det - l, "\n%s", d2);
     } else if (sel >= nrw && sel - nrw < npd) {
         pend_t *p = &PD[sel - nrw]; snprintf(det, sizeof det, " 待批准 %s  机器名 %s  公钥 %.12s…", p->code, p->host, p->key);
     }
     out("\x1b[2m"); cell("─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────", cols); out("\x1b[0m\r\n");
-    cell(det, cols); out("\r\n");
+    { char *nl = strchr(det, '\n'); if (nl) *nl = 0; cell(det, cols); out("\r\n"); cell(nl ? nl + 1 : "", cols); out("\r\n"); }
     out(msg_err ? "\x1b[31m" : "\x1b[36m"); cell(msg[0] ? msg : "", cols); out("\x1b[0m\r\n");
     out("\x1b[2m");
-    cell(" ↑↓ 选  Enter 开 shell  v 本机通行证  i 装通行证  r 刷新  q 退出", cols); out("\r\n");
+    cell(" ↑↓ 选  Enter 开 shell  e 外号  f 转发  v 本机通行证  i 装通行证  r 刷新  q 退出", cols); out("\r\n");
     cell(" a 批准  s 签通行证  n 新客户接入  d 移出名单  l 上锁", cols);
     out("\x1b[0m");
     flush_out();
@@ -459,6 +481,37 @@ static void act_shell(void)
     }
     screen(1);
     set_msg(rc == 255, rc == 255 ? "%s 的 shell 没开起来(没有通行证? 解锁后按 s 签一张)" : "%s 的 shell 结束了", r->name);
+}
+
+/* e: 改选中这台的外号(空格分开; 清空 = 删光) — 人和 AI 用的是同一份(custhub alias) */
+static void act_alias(void)
+{
+    if (sel >= nrw) { set_msg(1, "先选中一台机器"); return; }
+    row_t *r = &RW[sel];
+    char v[420] = "", ask[200], cmd[700], o[1200];
+    for (const char *p = r->alias; *p; ) {                 /* 显示用 "、" 连的 → 空格 */
+        if (!strncmp(p, "、", 3)) { strcat(v, " "); p += 3; } else { size_t l = strlen(v); v[l] = *p++; v[l + 1] = 0; }
+    }
+    snprintf(ask, sizeof ask, " %s 的外号(空格分开, 清空 = 删光, Esc 取消): ", r->name);
+    if (!prompt(ask, v, sizeof v)) return;
+    size_t cl = (size_t)snprintf(cmd, sizeof cmd, "ALIAS set human %s", r->name); char *sv = NULL;
+    for (char *x = m_tok(v, " ", &sv); x && cl < sizeof cmd - 1; x = m_tok(NULL, " ", &sv)) cl += (size_t)snprintf(cmd + cl, sizeof cmd - cl, " %s", x);
+    if (ctl_get(cmd, o, sizeof o) < 0) { set_msg(1, "连不上本机守护"); return; }
+    char l[400]; snprintf(l, sizeof l, "%s", o); l[strcspn(l, "\n")] = 0;
+    int err = !strncmp(l, "ERR", 3);
+    set_msg(err, "%s", err ? l + 4 : l);
+    load_ls();
+}
+
+/* f: 本机的转发 / 开放 / 各台地址(都只读; 开、收回用命令行 custhub forward / expose) */
+static void act_fwd(void)
+{
+    static char t[24000], a[8000]; size_t n = 0;
+    if (ctl_get("FWD", a, sizeof a) >= 0) n += (size_t)snprintf(t + n, sizeof t - n, "%s\n", a);
+    if (ctl_get("EXPOSE", a, sizeof a) >= 0) n += (size_t)snprintf(t + n, sizeof t - n, "%s\n", a);
+    if (ctl_get("FWD ip", a, sizeof a) >= 0 && n < sizeof t) n += (size_t)snprintf(t + n, sizeof t - n, "各台机器的地址(串流软件填它; 本机开了转发才通):\n%s", a);
+    if (n < sizeof t) snprintf(t + n, sizeof t - n, "\n开 / 收回: custhub forward <本地端口> <机器> <端口> / custhub forward del …; 开放: custhub expose …\n");
+    pager(" 转发(custhub forward / expose)", t);
 }
 
 static void act_pass_list(void)
@@ -683,6 +736,8 @@ int cmd_tui(const char *dir)
         switch (b[0]) {
         case 'r': load_ls(); load_status(); load_pending(); set_msg(0, "刷新了"); break;
         case 'v': act_pass_list(); break;
+        case 'e': act_alias(); break;
+        case 'f': act_fwd(); break;
         case 'i': act_pass_install(); break;
         case 'u': set_msg(0, "已经解锁了"); break;
         case 'l': act_lock(); lsel = 0; break;

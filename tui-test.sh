@@ -81,6 +81,11 @@ os.write(fd, b'echo tui-$((40+2))\r'); pump(2)
 s = buf.decode('utf-8','replace'); out['shell'] = 'tui-42' in s
 os.write(fd, b'exit\r')
 out['back'] = until(r'shell 结束了', 15)
+# 外号: e 改选中的 A-1, 列表和详情里显示; f 看转发
+os.write(fd, b'e'); pump(0.5); os.write(fd, '测试机 盒子'.encode()); pump(0.3); os.write(fd, b'\r')
+out['aliased'] = until(r'A-1 的外号: 测试机、盒子', 10); pump(2.5); out['after_alias'] = screen()
+os.write(fd, b'f'); out['fwd'] = until(r'各台机器的地址', 10); out['fwd_s'] = screen()
+os.write(fd, b' '); pump(1)
 os.write(fd, b'd'); pump(0.5); os.write(fd, b'y\r')
 out['removed'] = until(r'移出', 15); out['after_remove'] = screen()
 pump(3); out['after_remove2'] = screen()
@@ -109,6 +114,12 @@ echo "== 3 签证 + shell"
 [ -n "$(j shell)" ] && ok "Enter 开 shell, 命令在 A-1 上跑了" || ng "shell 没跑"
 [ -n "$(j back)" ] && ok "exit 回到列表" || ng "没回到列表"
 s=$(j after_sign); echo "$s" | grep -qE "A-1 +在线 +[^ -][^ ]* +(macOS|Debian|Ubuntu|Linux|Alpine)" && ok "列表里有机器名、系统、机型(对方自己报的)" || ng "机器名列: $s"
+echo "== 3b 外号、地址、转发"
+[ -n "$(j aliased)" ] && ok "e: 起外号(界面里输, 空格分开)" || ng "外号: $(j after_alias)"
+s=$(j after_alias); echo "$s" | grep -qE "^> A-1 +测试机、盒子 +在线" && ok "列表里名字后面跟着外号" || ng "列表外号: $s"
+echo "$s" | grep -qE "外号 测试机、盒子  地址 127\.[0-9]+\.[0-9]+\.1  fd[0-9a-f:]+::1" && ok "详情: 外号 + 它的双栈转发地址" || ng "详情: $s"
+grep -q "测试机 human " "$T/adm/aliases" 2>/dev/null && ok "界面起的记成人加的, 和命令行同一份" || ng "aliases 文件: $(cat "$T/adm/aliases" 2>&1)"
+s=$(j fwd_s); [ -n "$(j fwd)" ] && echo "$s" | grep -q "本机没有转发" && echo "$s" | grep -qE "^  A-1 +127\." && ok "f: 本机转发 / 开放 / 各台地址" || ng "f: $s"
 echo "== 4 移出"
 [ -n "$(j removed)" ] && ! echo "$(j after_remove2)" | grep -q "A-1  " && ok "d + y: 移出 A-1" || ng "移出: $(j after_remove2)"
 echo "== 5 上锁"

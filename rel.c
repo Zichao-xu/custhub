@@ -367,9 +367,14 @@ static void drop_ver(const rel_t *r, const char *ver)
 
 static void drop_older(void)
 {
-    int x = 0, y = 0, z = 0;
-    if (!R.ver[0] || sscanf(R.ver, "%d.%d.%d", &x, &y, &z) != 3) return;
+    int x = 0, y = 0, z = 0, k = R.ver[0] ? sscanf(R.ver, "%d.%d.%d", &x, &y, &z) : 0;
     char v[32];
+    if (k == 1) {                                         /* 37 起版本号是一个数(旧机器的 ver_cmp 当 37.0.0 比, 照样升): 删前几版, 和 0.3.x 时代留下的 */
+        for (int b = x > 4 ? x - 3 : 1; b < x; b++) { snprintf(v, sizeof v, "%d", b); drop_ver(&R, v); }
+        for (int c = 0; c < 100; c++) { snprintf(v, sizeof v, "0.3.%d", c); drop_ver(&R, v); }
+        return;
+    }
+    if (k != 3) return;
     for (int b = y > 0 ? y - 1 : 0; b <= y; b++)
         for (int c = 0; c < (b == y ? z : 100); c++) { snprintf(v, sizeof v, "%d.%d.%d", x, b, c); drop_ver(&R, v); }
 }

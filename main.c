@@ -76,7 +76,7 @@ int cmd_mesh(int argc, char **argv)
     const char *c = argc > 1 ? argv[1] : "";
     /* sh / connect / ls / code 的节点目录可以省: 第一个参数不是节点目录就用默认的(用户模式装过就用它) */
     static char *av2[64];
-    if (argc >= 2 && argc < 62 && (!strcmp(c, "sh") || !strcmp(c, "connect") || !strcmp(c, "ls") || !strcmp(c, "code") || !strcmp(c, "line") || !strcmp(c, "ping") || !strcmp(c, "netcheck") || !strcmp(c, "bench") || !strcmp(c, "send") || !strcmp(c, "pull") || !strcmp(c, "inventory") || !strcmp(c, "exec") || !strcmp(c, "log") || !strcmp(c, "watch") || !strcmp(c, "wait") || !strcmp(c, "alerts") || !strcmp(c, "expose") || !strcmp(c, "forward") || !strcmp(c, "dht") || !strcmp(c, "dns")) &&
+    if (argc >= 2 && argc < 62 && (!strcmp(c, "sh") || !strcmp(c, "connect") || !strcmp(c, "ls") || !strcmp(c, "code") || !strcmp(c, "line") || !strcmp(c, "ping") || !strcmp(c, "netcheck") || !strcmp(c, "bench") || !strcmp(c, "send") || !strcmp(c, "pull") || !strcmp(c, "inventory") || !strcmp(c, "exec") || !strcmp(c, "log") || !strcmp(c, "watch") || !strcmp(c, "wait") || !strcmp(c, "alerts") || !strcmp(c, "expose") || !strcmp(c, "forward") || !strcmp(c, "dht") || !strcmp(c, "dns") || !strcmp(c, "alias")) &&
         (argc == 2 || !is_node_dir(argv[2]))) {
         av2[0] = argv[0]; av2[1] = argv[1]; av2[2] = (char *)node_default();
         for (int i = 2; i < argc; i++) av2[i + 1] = argv[i];
@@ -135,7 +135,27 @@ int cmd_mesh(int argc, char **argv)
         for (int k = 0; k < 4; k++) { if (k) { p_sleep_ms(1000); printf("\n"); } if (cmd_ctl(argv[2], l)) return 1; fflush(stdout); }
         return 0;
     }
-    if (!strcmp(c, "dns") && argc == 3) return cmd_ctl(argv[2], "DNS");   /* DNS TXT 兜底: 状态 + 建议的记录 */
+    if (!strcmp(c, "dns") && argc == 3) return cmd_ctl(argv[2], "DNS");
+    if (!strcmp(c, "alias") && argc >= 3) {              /* 外号: custhub alias [<机器> <外号>… | del <外号> | del <机器> <外号>…] [--json] */
+        char l[1200]; size_t ll;
+        if (argc == 3) return cmd_ctl(argv[2], JSON ? "ALIAS json" : "ALIAS ls");
+        if (!strcmp(argv[3], "del") && argc >= 5) ll = (size_t)snprintf(l, sizeof l, "ALIAS del");
+        else if (argc >= 5 && strcmp(argv[3], "del")) {
+            const char *by = getenv("CUSTHUB_BY");          /* 谁加的: CUSTHUB_BY=ai / human; 没写时 AI 代理的环境(Claude Code 的 CLAUDECODE)算 AI */
+            int ai = by ? !strcmp(by, "ai") : getenv("CLAUDECODE") != NULL;
+            ll = (size_t)snprintf(l, sizeof l, "ALIAS add %s", ai ? "ai" : "human");
+        } else { fprintf(stderr, "用法: custhub alias                       列出外号\n      custhub alias <机器> <外号>…        起外号(机器可以写名字或已有外号)\n      custhub alias del <外号>            删掉这个外号(挂在几台上的都删)\n      custhub alias del <机器> <外号>…    只删这台的\n"); return 2; }
+        for (int i = !strcmp(argv[3], "del") ? 4 : 3; i < argc && ll < sizeof l - 1; i++) {
+            if (strchr(argv[i], ' ') || strchr(argv[i], '\t')) { fprintf(stderr, "外号里不能有空格: %s\n", argv[i]); return 2; }
+            ll += (size_t)snprintf(l + ll, sizeof l - ll, " %s", argv[i]);
+        }
+        if (ll >= sizeof l - 1) { fprintf(stderr, "太长了\n"); return 2; }
+        char out[4096];
+        if (ctl_req(argv[2], l, out, sizeof out) < 0) return 1;
+        if (!strncmp(out, "ERR ", 4)) { fputs(out + 4, stderr); return 1; }   /* 错误进 stderr, 退出码 1 */
+        if (!out[0]) { fprintf(stderr, "本机守护不认 ALIAS(版本太旧? 等它自动升级)\n"); return 1; }
+        fputs(out, stdout); return 0;
+    }   /* DNS TXT 兜底: 状态 + 建议的记录 */
     if (!strcmp(c, "dht") && argc >= 3) {                /* DHT 兜底: custhub dht(本机发布状态) / dht get <名字> / dht selftest */
         if (argc == 3) return cmd_ctl(argv[2], "DHT");
         if (argc == 4 && !strcmp(argv[3], "selftest")) return cmd_dht_selftest();
@@ -292,6 +312,7 @@ int cmd_mesh(int argc, char **argv)
             "  custhub remove                    卸载(服务、PATH、安装目录一起撤)\n\n"
             "日常\n"
             "  custhub ls                        网里有谁、通不通\n"
+            "  custhub alias [<机器> <外号>…]    给机器起外号(公司电脑、盒子…; 只存本机), 填机器名的地方都认; alias del <外号> 删\n"
             "  custhub sh <机器>                 打开对方终端\n"
             "  custhub sh <机器> -- <命令>       在对方跑一条命令, 退出码原样带回\n"
             "  custhub connect <机器> <端口>     接到对方本机端口(可给 ssh 当 ProxyCommand)\n"

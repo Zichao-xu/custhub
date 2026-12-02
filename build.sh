@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 [ -n "${CUSTHUB_PREBUILT:-}" ] && [ "${1:-}" != release ] && [ -z "${OUT:-}${VER:-}${PLAT:-}" ] && [ -x mesh ] && exit 0   # 并行测试: 容器里已经编好一份, 各套别再编(同时写同一个文件会坏)
-CORE=(main.c util.c b64.c noise.c link.c hop.c disc.c qual.c punch.c nat.c map.c fwd.c dht.c dnsseed.c udp.c bench.c file.c exec.c info.c events.c upnp.c app.c pass.c svc.c rel.c join.c kdf.c sh.c sig.c key.c sshsig.c tui.c
+CORE=(main.c util.c b64.c noise.c link.c hop.c disc.c qual.c punch.c nat.c map.c fwd.c dht.c dnsseed.c udp.c bench.c file.c exec.c info.c events.c upnp.c app.c pass.c svc.c rel.c join.c kdf.c sh.c sig.c key.c sshsig.c tui.c alias.c
       vendor/monocypher.c vendor/monocypher-ed25519.c vendor/ikcp.c)
 CF=(-std=c99 -Wall -Wextra -Wno-unused-parameter)
 
@@ -20,7 +20,7 @@ if [ "${1:-}" != release ]; then
 fi
 
 V=${VER:-$(tr -d ' \n' <VERSION)}
-[[ $V =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "版本号不对: $V" >&2; exit 1; }
+[[ $V =~ ^[0-9]{1,4}$ || $V =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "版本号不对: $V(写一个数, 如 37; 旧的三段式也认)" >&2; exit 1; }
 OUT=${OUTDIR:-dist/out}; mkdir -p "$OUT"
 RF=("${CF[@]}" -Os -ffunction-sections -fdata-sections -DNDEBUG -DCH_VERSION="\"$V\"")
 b(){  # b zig目标 平台名 [额外参数…]
