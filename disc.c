@@ -347,6 +347,8 @@ static int rec_parse(const char *line, size_t n, rec_t *r)
         if (sf) { *sf = 0; snprintf(r->feats, sizeof r->feats, "%s", sf + 3); }
         char *sn = strstr(bar + 1, "|n=");               /* 机器信息后面: |m=1(IPv4 地址是映射入口) |n=NAT 类型 */
         if (sn) { *sn = 0; r->nat = nat_parse(sn + 3); }
+        char *sh = strstr(bar + 1, "|h=");               /* |m=…|h=46: 回环自测通过的地址族 */
+        r->hp[0] = 0; if (sh) { *sh = 0; snprintf(r->hp, sizeof r->hp, "%s", sh + 3); }
         char *sm = strstr(bar + 1, "|m=");
         if (sm) { *sm = 0; r->mapped = sm[3] == '1'; }
         snprintf(r->info, sizeof r->info, "%s", bar + 1);
@@ -474,7 +476,10 @@ void disc_tick(void)
     }
     char pun[160] = ""; if (G.punch[0] && !G.r4) snprintf(pun, sizeof pun, "|p=%s", G.punch);
     if (G.upunch[0]) { size_t l = strlen(pun); snprintf(pun + l, sizeof pun - l, "|u=%s", G.upunch); }
-    char nt[24] = ""; if (G.r4m && !G.r4) snprintf(nt, sizeof nt, "|m=1"); if (G.nat) { size_t l = strlen(nt); snprintf(nt + l, sizeof nt - l, "|n=%s", nat_code(G.nat)); }
+    /* |m=映射入口 |h=回环自测通过的地址族 |n=NAT 类型: 老版本从右往左先切 |n= 再切 |m=, 只看 |m= 后第一个字 → 有 |h= 时总带 |m=0/1 放它前面, 老版本连 |h= 一起丢掉 */
+    int hp4 = G.hp4 && G.r4, hp6 = G.hp6 && G.r6, mp = G.r4m && !G.r4;
+    char nt[32] = ""; if (mp || hp4 || hp6) snprintf(nt, sizeof nt, "|m=%d", mp); if (hp4 || hp6) { size_t l = strlen(nt); snprintf(nt + l, sizeof nt - l, "|h=%s%s", hp4 ? "4" : "", hp6 ? "6" : ""); }
+    if (G.nat) { size_t l = strlen(nt); snprintf(nt + l, sizeof nt - l, "|n=%s", nat_code(G.nat)); }
     /* 整条记录 = "rec <公钥> <序号> " + 正文 + " <签名>", 收方(各版本)最多收 799 字节: 正文最多 RECBODY; 超了先去掉状态里的 ":up"(和"挂在"重复), 还超就状态写 - */
     for (int pass = 0; pass < 3; pass++) {
         if (pass == 1) {                                 /* 只留没连上的 */

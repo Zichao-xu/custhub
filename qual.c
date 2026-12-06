@@ -145,6 +145,73 @@ static void uprobe_tick(int64_t now)
     if (!G.uin_state[0]) snprintf(G.uin_state, sizeof G.uin_state, "检测中(UPnP 映射 %s:%d)", h, G.upnp_udp);
 }
 
+/* ---------- 回环自测: 用自己的对外地址给自己下一次接入脚本(GET /sh, 和新机器跑接入命令发的请求一样) ----------
+ *   为什么: "外面连得进来"是别的机器从外面测的; 新机器也可能和本机在同一局域网, 路由器不做回流(hairpin)时
+ *           它连本机的公网地址不通(比如家里的 NAS 接入, 命令里写的是同一个家的公网地址)
+ *   新机器相对本机只有两种位置: 局域网外(回连测试已证明) / 局域网内(等价于本机自己从局域网里连对外地址) → 两样都通 = 哪里都连得到
+ *   通过的地址族写进位置记录(|h=), 接入命令(app.c join_line)只挑通过的; 也顺带证明本机真能发接入脚本(有缓存的发布物)
+ *   默认 5 分钟测一次, 不通 1 分钟后再测, 对外地址变了马上重测; CUSTHUB_HP_S 改间隔, CUSTHUB_HP_ADDR 指定拨哪(测试: 模拟路由器不回流) */
+static struct { int fd, st, six; size_t n; char buf[64], addr[96]; int64_t t0, next[2]; char last[2][96]; } HP = { .fd = -1 };
+
+static void hp_set(int six, int ok, const char *why)
+{
+    int *f = six ? &G.hp6 : &G.hp4;
+    char t[sizeof G.hp_state];
+    snprintf(t, sizeof t, "%s%s %s", six ? "IPv6 " : "", ok ? "通过" : "不通", why);
+    if (ok != *f || strcmp(t, G.hp_state)) logf_("回环自测: %s", t);
+    snprintf(G.hp_state, sizeof G.hp_state, "%s", t);
+    if (ok != *f) { *f = ok; G.mypub_ms = 0; }        /* 位置记录马上重发 */
+}
+
+static void hp_done(int ok, const char *why)
+{
+    if (HP.fd >= 0) p_close(HP.fd);
+    HP.fd = -1;
+    hp_set(HP.six, ok, why);
+    HP.next[HP.six] = HP.t0 + (ok ? env_s("CUSTHUB_HP_S", 300) : env_s("CUSTHUB_HP_RETRY_S", 60));
+}
+
+static void hp_tick(int64_t now)
+{
+    for (int six = 0; six < 2; six++) {                 /* 不可达的地址族: 没有对外地址可测, 自然不算 */
+        const char *a = six ? relay_addr6() : G.r4 ? relay_addr() : "";
+        if (!a[0] || !strcmp(a, "-")) { if (six ? G.hp6 : G.hp4) hp_set(six, 0, "不可达了"); HP.last[six][0] = 0; continue; }
+        if (strcmp(a, HP.last[six])) { snprintf(HP.last[six], sizeof HP.last[six], "%s", a); HP.next[six] = 0; if (six ? G.hp6 : G.hp4) hp_set(six, 0, "对外地址变了, 重测"); }
+    }
+    if (HP.fd >= 0) {
+        if (now - HP.t0 > 5000) { hp_done(0, "5 秒没回音"); return; }
+        pfd_t q = { HP.fd, HP.st == 1 ? P_OUT : P_IN, 0 };
+        if (p_poll(&q, 1, 0) <= 0) return;
+        if (HP.st == 1) {
+            int e = p_dial_result(HP.fd);
+            if (e) { char w[160]; snprintf(w, sizeof w, "连不上 %s(%s; 路由器多半没开回流)", HP.addr, p_strerr(e)); hp_done(0, w); return; }
+            char rq[200]; int n = snprintf(rq, sizeof rq, "GET /sh HTTP/1.0\r\nHost: %s\r\n\r\n", HP.last[HP.six]);
+            if (p_send(HP.fd, rq, (size_t)n) != n) { hp_done(0, "发不出请求"); return; }
+            HP.st = 2; return;
+        }
+        long r = p_recv(HP.fd, HP.buf + HP.n, sizeof HP.buf - 1 - HP.n);
+        if (r == P_AGAIN) return;
+        if (r > 0) HP.n += (size_t)r;
+        HP.buf[HP.n] = 0;
+        if (r > 0 && HP.n < 12) return;
+        char w[160];
+        if (!strncmp(HP.buf, "HTTP/1.0 200", 12) || !strncmp(HP.buf, "HTTP/1.1 200", 12)) { snprintf(w, sizeof w, "%s 从局域网里也下得到接入脚本", HP.last[HP.six]); hp_done(1, w); }
+        else { char *e = strchr(HP.buf, '\r'); if (e) *e = 0; snprintf(w, sizeof w, "%s 连上了但没给接入脚本(%s)", HP.addr, HP.n ? HP.buf : "对方关了"); hp_done(0, w); }
+        return;
+    }
+    for (int six = 0; six < 2; six++) {
+        if (!HP.last[six][0] || now < HP.next[six]) continue;
+        const char *t = getenv("CUSTHUB_HP_ADDR"); char h[80], why[120]; int port;
+        snprintf(HP.addr, sizeof HP.addr, "%s", t && *t ? t : HP.last[six]);
+        HP.six = six; HP.t0 = now; HP.n = 0; HP.st = 1;
+        if (hostport(HP.addr, h, sizeof h, &port) || (HP.fd = p_dial(h, port, 1, why, sizeof why)) < 0) {
+            HP.fd = -1; char w[200]; snprintf(w, sizeof w, "拨不出去 %s(%s)", HP.addr, why); hp_set(six, 0, w);
+            HP.next[six] = now + env_s("CUSTHUB_HP_RETRY_S", 60);
+        }
+        return;
+    }
+}
+
 void qual_tick(void)
 {
     int64_t now = now_ms();
@@ -173,6 +240,7 @@ void qual_tick(void)
     if (G.ok_since && !G.me_relay && now - obs_wrote >= 5000) { obs_wrote = now; obs_save(now - G.ok_since); }
     upnp_tick();                                       /* 路由器自动映射 / 续租(到点才真做) */
     uprobe_tick(now);
+    hp_tick(now);
     if (G.probing) return;
     char pl[80]; int port = 0; char host[64];
     if (now >= G.probe_next) {                         /* IPv4: 经 IPv4 链路请人测, 可达节点优先 */

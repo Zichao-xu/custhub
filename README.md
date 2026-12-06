@@ -144,7 +144,7 @@ custhub alerts on | off | status                     # 这台电脑、当前用�
 
 ## 接入的细节
 
-**从网里的机器装（Win7 也行）**：管理员跑 `custhub line`（或界面里按 `n`）得到一行命令，地址是网里一台从外面连得进来的机器：
+**从网里的机器装（Win7 也行）**：管理员跑 `custhub line`（或界面里按 `n`）得到一行命令，地址是网里一台**局域网内外都连得到**的机器。每台可达机器定期用自己的对外地址给自己下一次接入脚本（回环自测，`custhub netcheck` 里看结果）：外面连得进来是别的机器测的，局域网里连得到靠这一下——路由器没开回流（hairpin）时，和它同一局域网的新机器连它的公网地址不通，它就不进接入命令。一台都没通过才退回只从外面测通的，第一行写明同一局域网的用不了：
 
 ```
 powershell -c "start powershell -verb runas -args '-NoExit -c iex(New-Object Net.WebClient).DownloadString(''http://IP:8444/ps1'')'"; curl -fsSL http://IP:8444/sh|sh

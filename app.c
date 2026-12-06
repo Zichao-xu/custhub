@@ -204,24 +204,32 @@ static void add(buf_t *o, const char *fmt, ...)
     if (n > 0) buf_add(o, t, (size_t)n < sizeof t ? (size_t)n : sizeof t - 1);
 }
 
-/* 一行通用接入命令(Win7 起的 Windows: Win+R / cmd / PowerShell, 弹 UAC; Mac / Linux: 终端), 第一行是用的地址
- * 地址: 现在在线、从外面连得进来、版本最新(至少 0.3.11, 有只读 HTTP)的机器, 本机也算; 一台都没有就退回 GitHub(Win7 用不了) */
+/* 一行通用接入命令(Win7 起的 Windows: Win+R / cmd / PowerShell, 弹 UAC; Mac / Linux: 终端), 第一行是下载来源(给人看)
+ * 地址: 现在在线、版本最新(至少 0.3.11, 有只读 HTTP)的机器, 本机也算; 先只挑回环自测通过的(qual.c: 局域网内外都连得到),
+ *       一台都没有才退回只从外面测通的(和它同一局域网的机器可能连不上, 第一行写明); 再没有就退回 GitHub(Win7 用不了) */
 void join_line(char *out, size_t cap)
 {
-    const char *best = NULL, *bv = "0.3.11"; char self[80] = "";
-    int64_t now = now_ms();
+    const char *best = NULL, *bv = "0.3.11", *who = ""; char self[80] = "";
+    int64_t now = now_ms(); int hp = 0;
+    member_t *me = member_by_ed(G.id.ed);
+    for (int strict = 1; strict >= 0 && !best; strict--)  /* 先只要回环自测通过的 */
     for (int six = 0; six < 2 && !best; six++) {        /* IPv4 地址优先(新机器多半只有 IPv4), 都没有才用 IPv6 的 */
         const char *ma = six ? relay_addr6() : G.r4 ? relay_addr() : "";
-        if (ma[0] && strcmp(ma, "-") && ver_cmp(CH_VERSION, bv) >= 0) { snprintf(self, sizeof self, "%s", ma); best = self; bv = CH_VERSION; }
+        if (strict && !(six ? G.hp6 : G.hp4)) ma = "";
+        if (ma[0] && strcmp(ma, "-") && ver_cmp(CH_VERSION, bv) >= 0) { snprintf(self, sizeof self, "%s", ma); best = self; bv = CH_VERSION; who = me ? me->name : "本机"; }
         for (int i = 0; i < G.nr; i++) {
             rec_t *r = &G.r[i];
             const char *a = six ? (r->addr6[0] == '[' ? r->addr6 : "") : (r->relay && addr_fam(r->addr) == 4 ? r->addr : "");
-            if (!a[0] || !strcmp(a, "-") || now - r->rx_ms > 180000 || !member_by_ed(r->ed)) continue;
-            if (ver_cmp(r->ver, bv) > 0 || (!best && ver_cmp(r->ver, bv) >= 0)) { best = a; bv = r->ver; }
+            member_t *m = member_by_ed(r->ed);
+            if (!a[0] || !strcmp(a, "-") || now - r->rx_ms > 180000 || !m) continue;
+            if (strict && !strchr(r->hp, six ? '6' : '4')) continue;
+            if (ver_cmp(r->ver, bv) > 0 || (!best && ver_cmp(r->ver, bv) >= 0)) { best = a; bv = r->ver; who = m->name; }
         }
+        if (best) hp = strict;
     }
     if (best) {
-        snprintf(out, cap, "http://%s\npowershell -c \"start powershell -verb runas -args '-NoExit -c iex(New-Object Net.WebClient).DownloadString(''http://%s/ps1'')'\"; curl -fsSL http://%s/sh|sh\n", best, best, best);
+        snprintf(out, cap, "http://%s(%s, %s)\npowershell -c \"start powershell -verb runas -args '-NoExit -c iex(New-Object Net.WebClient).DownloadString(''http://%s/ps1'')'\"; curl -fsSL http://%s/sh|sh\n",
+                 best, who, hp ? "局域网内外都测通" : "只从外面测通: 和它同一局域网的机器用不了这条命令", best, best);
         return;
     }
     char u[200]; snprintf(u, sizeof u, "https://github.com/%s/releases/latest/download", G.github[0] ? G.github : "Zichao-xu/custhub");
@@ -389,6 +397,7 @@ void netcheck_json(buf_t *o)
     add(o, "],\"tcp_in\":{\"ok\":%s,\"addr\":", G.r4 ? "true" : "false"); json_str(o, G.r4 ? relay_addr() : "");
     add(o, ",\"state\":"); json_str(o, G.port_state);
     add(o, "},\"udp_in\":{\"ok\":%s,\"state\":", G.uin_ok ? "true" : "false"); json_str(o, G.uin_state);
+    add(o, "},\"hairpin\":{\"v4\":%s,\"v6\":%s,\"state\":", G.hp4 && G.r4 ? "true" : "false", G.hp6 && G.r6 ? "true" : "false"); json_str(o, G.hp_state);
     add(o, "},\"upnp\":{\"tcp_port\":%d,\"udp_port\":%d,\"why\":", G.upnp_port, G.upnp_udp); json_str(o, G.upnp_off ? "off" : G.upnp_why);
     int has6 = !local_ip6(v6, sizeof v6);
     add(o, "},\"ipv6\":{\"addr\":"); json_str(o, has6 ? v6 : "");
@@ -433,6 +442,7 @@ void netcheck_text(buf_t *o)
     add(o, "本机 %s, 能力: %s\n", G.name, cap_of(my_v4(), G.r6, G.punch[0] || G.upunch[0], 0));
     add(o, "本机地址:"); for (int k = 0; k < ni; k++) add(o, " %s", ips[k]); add(o, "%s\n", ni ? "" : " (没有)");
     add(o, "TCP 入站: %s\n", G.port_state[0] ? G.port_state : "检测中");
+    if (G.r4 || G.r6) add(o, "回环自测: %s\n", G.hp_state[0] ? G.hp_state : "检测中(用对外地址给自己下接入脚本, 通过才写进接入命令)");
     add(o, "UDP 入站: %s\n", G.ufd < 0 ? "没开 UDP" : G.uin_state[0] ? G.uin_state : G.upnp_port ? "UPnP 没映射上 UDP" : "没有映射(连不进来的靠打洞)");
     char um[80]; snprintf(um, sizeof um, G.upnp_udp ? "已映射 TCP %d、UDP %d" : "已映射 TCP %d(UDP 没映射上)", G.upnp_port, G.upnp_udp);
     add(o, "UPnP: %s\n", G.upnp_off ? "关(conf upnp off)" : G.upnp_port ? um : G.upnp_why[0] ? G.upnp_why : "检测中");

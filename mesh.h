@@ -77,6 +77,7 @@ typedef struct {
     char punch[64];               /* 自报的打洞端点(本机打洞端口在公网上的映射, 不同目的地映射不变时才报) */
     int nat;                      /* 自报的 NAT 类型(nat.c; 0 = 没报) */
     int mapped;                   /* 自报的 IPv4 地址是映射入口(全锥 NAT 上保住的, 会变), 不是固定公网 */
+    char hp[4];                   /* 自报的回环自测通过的地址族("4" / "6" / "46", 空 = 没测通或老版本): 用对外地址给自己下过接入脚本, 局域网内外都连得到 */
     char eps[200];                /* 自报的局域网端点 "10.0.0.5:8444,192.168.1.2:8444"(多端点: 别人都试一遍, 同一局域网的自然直连) */   /* info: 平台|机器名|系统|机型(空格换成 _), 跟在版本后面用 | 隔开 */
     char line[800];
 } rec_t;
@@ -178,6 +179,7 @@ typedef struct {
     int upnp_off, upnp_port;      /* conf: upnp off; 路由器上映射出去的外部端口(0 = 没映射) */
     int upnp_udp;                 /* UDP 也映射上了: 外部端口(先试和 TCP 同一个, 占了就顺延; 0 = 没映射) */
     int uin_ok; char uin_state[200];   /* UDP 入站: 回连验证过(别人发到本机 UDP 映射的包收到了) / 结果说明 */
+    int hp4, hp6; char hp_state[200];   /* 回环自测(qual.c): 用对外地址给自己下接入脚本通过(IPv4 / IPv6) / 最近一次结果说明 */
     char github[100];             /* conf: github 仓库(owner/name), 发布物从它的 Release 取 */
     char dnsseed[128], dns_server[64];   /* conf dnsseed <域名>: 孤立时查它的 TXT 找人(dnsseed.c); dns_server <IP[:端口]>: 指定解析器(默认系统的) */
     char relbase[200];            /* conf: release_base <网址>, 发布物从这里取(自建发布源 / 镜像), 取代 GitHub 那一串 */
