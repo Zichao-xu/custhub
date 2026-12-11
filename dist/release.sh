@@ -51,7 +51,7 @@ if [ -n "${AXIS_ROOT:-}" ]; then
   trap 'rm -rf -- "$stage"' EXIT
   root="$stage/custhub-$V"
   mkdir -p "$root/axis"
-  git archive HEAD:src/mesh | tar -xf - -C "$root"
+  git -C "$(git rev-parse --show-toplevel)" archive HEAD:src/mesh | tar -xf - -C "$root"
   git -C "$AXIS_ROOT" archive HEAD LICENSE core third_party/{fiat,mlkem-native,bearssl} docs/spec/axis-v1-vectors.txt | \
     tar -xf - -C "$root/axis"
   { printf 'CustHub '; git rev-parse HEAD; printf 'AXIS '; git -C "$AXIS_ROOT" rev-parse HEAD; } > "$root/source-revisions.txt"
