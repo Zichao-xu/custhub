@@ -54,7 +54,8 @@ publish 0.0.2
 wait_for 30 sh -c "[ \"\$($T/bin-a/mesh version | awk '{print \$2}')\" = 0.0.2 ] && grep -q '0.0.2 转正' $T/a.log && grep -q '0.0.2 转正' $T/r.log"
 [ "$(ver a)" = 0.0.2 ] && [ "$(ver r)" = 0.0.2 ] && ok "r、a 自己从 GitHub 拉到 0.0.2 并换上" || ng "r=$(ver r) a=$(ver a)"
 grep -q "0.0.2 转正(已连上网络)" "$T/a.log" && ok "a 换上后连上网络, 转正" || ng "a 没转正"
-[ ! -f "$T/bin-a/mesh.old" ] && ok "转正后旧版 .old 删掉(只留最新版)" || ng ".old 还在"
+[ "$("$T/bin-a/mesh.old" version 2>/dev/null | awk '{print $2}')" = 0.0.1 ] && \
+  ok "转正后留有可运行的旧版 .old" || ng "旧版 .old 缺失或版本不符"
 
 echo "== 2 没有 GitHub 的 b 从网内取"
 wait_for 30 sh -c "[ \"\$($T/bin-b/mesh version | awk '{print \$2}')\" = 0.0.2 ]"

@@ -22,6 +22,10 @@
 #define CHUNK     16000          /* 一个 DATA 帧最多带的明文 */
 /* 本机支持的功能(记录里报给别人, |f=): 用到某个功能前先看对方有没有, 不按版本号猜(升级途中新旧混跑也不误判)
  * who: F_WHO 查映射  uprobe: UDP 入站验证  natf: 替别人测 NAT 过滤(F_UPROBE 带 alt = 另开端口发)  lanport: 服务 port:<局域网IP:端口>(替访客连本机局域网里的设备)  mprobe: 替别人回连测映射入口(F_MPROBE)  fresume: 传文件同一次调用里断了重连续传(重发 PUT 时先关旧的接收; 带 again 时目标已经一样就直接 DONE)  udpfwd: UDP 转发(服务 udp:<端口> / udp:<局域网IP:端口>)  bench: 测速服务  file: 传文件服务  info: 远程只读查看  events: 事件 */
+#define AXIS_UDP_REQ "axis-udp:"
+#define AXIS_UDP_FEAT "axisudp1"
+#define AXIS_UDP_AUTO_REQ "axis2-udp:"
+#define AXIS_UDP_AUTO_FEAT "axisudp2"
 #define FEATURES  "who,uprobe,bench,file,info,events,natf,lanport,mprobe,fresume,udpfwd,lanid"
 #define WIN       (256 * 1024)   /* 每条流每个方向起步的在途额度(明文字节) */
 #define WINMAX    (8 * 1024 * 1024)   /* 收方把窗口长到的上限(高延迟线路: 延迟 x 带宽) */
@@ -127,6 +131,9 @@ typedef struct {
     uint32_t sid;
     uint8_t dst[32];
     hs_t hs; cs_t tx, rx;
+    struct axis_udp_session *axis;
+    int64_t axis_pass_until;
+    int axis_auto, axis_skip;
     buf_t lout;                   /* 待写给本地连接 */
     long credit, unacked;         /* 还能发多少 / 已写给本地还没回额度的 */
     long win;                     /* 本机给对方的窗口(收方): 从 WIN 起, 本地消费得过来就翻倍, 最大 WINMAX */
@@ -368,7 +375,8 @@ int  pass_allows(const pass_t *p, const uint8_t who[32], const uint8_t node[32],
 int  pass_grant(const pass_t *p, const uint8_t who[32], const uint8_t node[32], const char *req, int64_t now_s, char *why, size_t wcap);   /* PG_*, <0 不放行 */
 /* svc.c 服务层: 发起方(握手证明的 x25519 公钥 rs)带着请求和通行证要开服务 → 本地 fd(非阻塞); -1 拒绝(why 写原因)
  *   who 填发起方 ed25519 公钥(取自通行证) */
-int  svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t plen, uint8_t who[32], char *why, size_t wcap);
+int  svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t plen, uint8_t who[32],
+              int64_t *pass_until, char *why, size_t wcap);
 /* sh.c: sh 服务 */
 int  sh_accept(const char *forced, char *why, size_t wcap);   /* 新会话 → 交给连通层的本地 fd; forced: 限定命令(通行证 cmd 行), NULL = 照工程师给的 */
 void sh_poll_add(pfd_t *p, int *np, int *map);           /* map 编号 3000 起 */

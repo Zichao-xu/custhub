@@ -9,8 +9,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "axis_udp.h"
 
 #define ROUTE_ERR "路由:"
+
+const axis_udp_api *axis_udp;
 
 static int s_find(int conn, uint32_t sid)
 {
@@ -39,6 +42,7 @@ static void s_free(int si)
     if (s->win > WIN) win_extra -= s->win - WIN;
     if (s->fd >= 0) p_close(s->fd);
     buf_free(&s->lout);
+    if (s->axis) axis_udp->free_session(s->axis);
     memset(s, 0, sizeof *s);
 }
 
@@ -110,13 +114,48 @@ static void init_try(int si)
     if (r < 0) { init_fail(si, "找不到路(没有连得上的可达节点)"); return; }
     s->tried[s->ntried++] = r;
     s->conn = r; s->sid = conn_new_sid(r);
+    s->up = 0;
     hs_init(&s->hs, 1, G.id.xsec, G.id.x, m->x);
-    static uint8_t m1[PASSMAX + 256]; static char pl[PASSMAX + 32];
-    int pn = snprintf(pl, sizeof pl, "%s\n", s->req);              /* 请求一行 + 本机通行证(没有就空, 对方会拒) */
-    pn += pass_load(s->dst, s->req, pl + pn, sizeof pl - (size_t)pn);
+    static uint8_t m1[PASSMAX + 256]; static char pl[PASSMAX + 160];
+    const char *service = s->req;
+    int explicit_axis = s->dg && !strncmp(service, AXIS_UDP_REQ, sizeof AXIS_UDP_REQ - 1);
+    s->axis_auto = s->dg && !s->axis_skip && !strncmp(service, "udp:", 4) &&
+                   member_by_ed(G.id.ed) && has_feat(G.id.ed, AXIS_UDP_AUTO_FEAT) &&
+                   has_feat(m->ed, AXIS_UDP_AUTO_FEAT);
+    if (s->axis) { axis_udp->free_session(s->axis); s->axis = NULL; }
+    int pn = snprintf(pl, sizeof pl, "%s%s\n", s->axis_auto ? "axis2-" : "", service);
+    if (explicit_axis || s->axis_auto) {
+        if (!axis_udp) { init_fail(si, "本机版本未启用 AXIS UDP"); return; }
+        s->axis = axis_udp->new_session((uint8_t *)pl + pn, s->axis_auto ? DGMAX : AXIS_UDP_PAYLOAD_MAX);
+        if (s->axis) {
+            pn += AXIS_UDP_PUBLIC_KEY;
+            s->born = now_ms();
+        } else if (s->axis_auto) {
+            s->axis_auto = 0; s->axis_skip = 1;
+            pn = snprintf(pl, sizeof pl, "%s\n", service);
+        } else {
+            init_fail(si, "AXIS 会话初始化失败"); return;
+        }
+        if (explicit_axis) service += sizeof AXIS_UDP_REQ - sizeof "udp:";
+    }
+    pn += pass_load(s->dst, service, pl + pn, PASSMAX);
     long n = hs_write1(&s->hs, (const uint8_t *)pl, (size_t)pn, m1);
     send_open(r, s->sid, s->dst, G.id.ed, 3);
     conn_send(r, F_DATA, s->sid, m1, (size_t)n);
+}
+
+/* A failed automatic attempt may retry the same authorized UDP service over Noise. */
+static void axis_retry_udp(int si, int tell_peer)
+{
+    stream_t *s = &G.s[si];
+    if (tell_peer) {
+        const char *why = "切回兼容 UDP";
+        conn_send(s->conn, F_CLOSE, s->sid, why, strlen(why));
+        if (s->kind == S_FREE) return;
+    }
+    s->axis_skip = 1;
+    s->ntried = 0;
+    init_try(si);
 }
 
 int hop_open_local(int fd, const uint8_t dst[32], const char *req)
@@ -165,6 +204,14 @@ int hop_dg_count(int k)
 #define DGQ (64 * 1024)         /* 链路发送缓冲(含 KCP 里排着没发的)超过这个, UDP 包直接丢(不在隧道里排队: 10Mbit/s 时最多多积 ~50ms) */
 #define DGPEND (64 * 1024)      /* 握手完成前到的包先存着(2 字节长度 + 内容), 连上补发 */
 
+static int axis_emit(void *ctx, const uint8_t *packet, size_t len)
+{
+    stream_t *s = ctx;
+    /* Keep conn_send below its synchronous link-close threshold while AXIS holds keys. */
+    if (s->conn < 0 || G.c[s->conn].out.len > DGQ) return -1;
+    return conn_send(s->conn, F_DATA, s->sid, packet, len);
+}
+
 static void dg_lost(stream_t *s)                        /* 丢一个包: 访客端马上计到那条转发上(列表里看得到) */
 {
     s->drop++;
@@ -178,16 +225,35 @@ void hop_dg_send(int si, const uint8_t *b, size_t n)
     if (!lim) { const char *e = getenv("CUSTHUB_TEST_DGMAX"); lim = e && atol(e) > 0 && atol(e) < DGMAX ? atol(e) : DGMAX; }
     s->idle = now_ms();
     if ((long)n > lim) { dg_lost(s); return; }
-    if (!s->up) {
+    if (s->axis && !s->axis_auto && n > AXIS_UDP_PAYLOAD_MAX) { dg_lost(s); return; }
+    if (!s->up || (s->axis && !axis_udp->ready(s->axis))) {
         uint8_t l[2] = { (uint8_t)(n >> 8), (uint8_t)n };
-        if (s->lout.len + n + 2 > DGPEND || buf_add(&s->lout, l, 2) || buf_add(&s->lout, b, n)) dg_lost(s);
+        if (s->lout.len + n + 2 > DGPEND || buf_add(&s->lout, l, 2)) { dg_lost(s); return; }
+        if (n && buf_add(&s->lout, b, n)) { s->lout.len -= 2; dg_lost(s); }
         return;
     }
     if (s->conn < 0 || s->credit < (long)n || (long)G.c[s->conn].out.len + udp_backlog(s->conn) > DGQ) { dg_lost(s); return; }
-    long c = cs_seal(&s->tx, b, n, ct);
-    if (conn_send(s->conn, F_DATA, s->sid, ct, (size_t)c)) { dg_lost(s); return; }
+    if (s->axis) {
+        if (axis_udp->send(s->axis, b, n, axis_emit, s)) { dg_lost(s); return; }
+    } else {
+        long c = cs_seal(&s->tx, b, n, ct);
+        if (conn_send(s->conn, F_DATA, s->sid, ct, (size_t)c)) { dg_lost(s); return; }
+    }
     if (G.c[s->conn].udp) udp_send_conn(s->conn);       /* UDP 链路: 马上交给 KCP(不等 20ms 节拍), 积压只看 KCP 真排着的 */
     s->credit -= (long)n; s->nout += (long)n;
+}
+
+static void dg_flush(int si)
+{
+    stream_t *s = &G.s[si];
+    buf_t q = s->lout; memset(&s->lout, 0, sizeof s->lout);
+    for (size_t o = 0; s->kind != S_FREE && o + 2 <= q.len; ) {
+        size_t len = (size_t)q.p[o] << 8 | q.p[o + 1];
+        if (len > q.len - o - 2) break;
+        hop_dg_send(si, q.p + o + 2, len);
+        o += len + 2;
+    }
+    buf_free(&q);
 }
 
 static void send_credit(stream_t *s);
@@ -211,7 +277,26 @@ void hop_tick(void)
     int64_t lim = e && atoi(e) > 0 ? atoi(e) : 60000;
     for (int si = 0; si < MAXS; si++) {
         stream_t *s = &G.s[si];
-        if ((s->kind == S_INIT || s->kind == S_RESP) && s->dg && now - s->idle > lim) st_close(si, "UDP 会话空闲超时");
+        if ((s->kind != S_INIT && s->kind != S_RESP) || !s->dg) continue;
+        if (now - s->idle > lim) { st_close(si, "UDP 会话空闲超时"); continue; }
+        if (s->kind == S_INIT && s->axis_auto && !axis_udp->ready(s->axis) && now - s->born > 4000) {
+            logf_("%s 的 AXIS 会话未就绪，重试兼容 UDP", name_of(s->dst));
+            axis_retry_udp(si, 1);
+            continue;
+        }
+        if (!s->axis || !s->up) continue;
+        if (!member_by_ed(G.id.ed) || !member_by_ed(s->dst)) {
+            st_close(si, "成员名单已收回该连接的权限");
+        } else if (s->kind == S_RESP && wall_ms() / 1000 - PASSSKEW >= s->axis_pass_until) {
+            st_close(si, "通行证已过期");
+        } else if (s->kind == S_RESP && fwd_udp_target(s->req + 4, s->peer, sizeof s->peer)) {
+            st_close(si, "端口已收回");
+        } else if (!axis_udp->ready(s->axis) && now - s->born > 15000) {
+            if (s->kind == S_INIT) fwd_note(s->fwd - 1, "AXIS 握手超时");
+            st_close(si, "AXIS 握手超时");
+        } else {
+            axis_udp->tick(s->axis, axis_emit, s);
+        }
     }
 }
 
@@ -219,25 +304,56 @@ void hop_tick(void)
 static void resp_first(int si, const uint8_t *pl, size_t n)
 {
     stream_t *s = &G.s[si];
-    static uint8_t txt[PASSMAX + 32]; uint8_t m2[128];
+    static uint8_t txt[PASSMAX + 161]; uint8_t m2[128];
     long r = hs_read1(&s->hs, pl, n, txt, sizeof txt - 1);
     if (r < 0) { st_close(si, "端到端握手失败"); return; }
     txt[r] = 0;
     char *nl = strchr((char *)txt, '\n'), why[64];
     if (!nl) { st_close(si, "请求格式不对"); return; }
     *nl = 0;
-    s->fd = svc_open(s->hs.rs, (const char *)txt, nl + 1, (size_t)(r - (nl + 1 - (char *)txt)), s->dst, why, sizeof why);
-    snprintf(s->req, sizeof s->req, "%s", (const char *)txt);
+    const char *service = (const char *)txt, *pass = nl + 1;
+    size_t pass_len = (size_t)(r - (pass - (const char *)txt));
+    uint8_t public_key[AXIS_UDP_PUBLIC_KEY];
+    const uint8_t *reply = NULL;
+    size_t reply_len = 0;
+    int64_t *pass_until = NULL;
+    s->axis_auto = !strncmp(service, AXIS_UDP_AUTO_REQ, sizeof AXIS_UDP_AUTO_REQ - 1);
+    int axis_mode = s->axis_auto || !strncmp(service, AXIS_UDP_REQ, sizeof AXIS_UDP_REQ - 1);
+    if (axis_mode) {
+        if (!has_feat(G.id.ed, s->axis_auto ? AXIS_UDP_AUTO_FEAT : AXIS_UDP_FEAT)) {
+            st_close(si, "对方未启用 AXIS UDP"); return;
+        }
+        if (pass_len < AXIS_UDP_PUBLIC_KEY || !member_by_x(s->hs.rs)) {
+            st_close(si, "AXIS UDP 需要已在名单的节点和有效公钥"); return;
+        }
+        service += (s->axis_auto ? sizeof AXIS_UDP_AUTO_REQ : sizeof AXIS_UDP_REQ) - sizeof "udp:";
+        pass += AXIS_UDP_PUBLIC_KEY;
+        pass_len -= AXIS_UDP_PUBLIC_KEY;
+        pass_until = &s->axis_pass_until;
+    }
+    s->fd = svc_open(s->hs.rs, service, pass, pass_len, s->dst, pass_until, why, sizeof why);
+    snprintf(s->req, sizeof s->req, "%s", service);
     if (s->fd < 0) { st_close(si, why); return; }
-    long w = hs_write2(&s->hs, NULL, 0, m2, &s->tx, &s->rx);
-    conn_send(s->conn, F_DATA, s->sid, m2, (size_t)w);
+    if (axis_mode) {
+        s->axis = axis_udp->new_session(public_key, s->axis_auto ? DGMAX : AXIS_UDP_PAYLOAD_MAX);
+        if (!s->axis || axis_udp->bind(s->axis, (const uint8_t *)nl + 1)) {
+            st_close(si, "AXIS 公钥或会话无效"); return;
+        }
+        reply = public_key;
+        reply_len = sizeof public_key;
+    }
+    long w = hs_write2(&s->hs, reply, reply_len, m2, &s->tx, &s->rx);
+    if (conn_send(s->conn, F_DATA, s->sid, m2, (size_t)w)) {
+        if (s->kind != S_FREE) st_close(si, "连接确认发送失败");
+        return;
+    }
     s->up = 1; s->born = s->idle = now_ms();
     if ((s->dg = !strncmp(s->req, "udp:", 4))) fwd_udp_target(s->req + 4, s->peer, sizeof s->peer);
     {
         conn_t *c = &G.c[s->conn]; char via[80];
         if (!memcmp(c->peer, s->dst, 32)) snprintf(via, sizeof via, "直连 %s%s", c->udp ? "UDP" : "TCP", c->fam == 6 ? " IPv6" : "");
         else snprintf(via, sizeof via, "经 %s 中转", name_of(c->peer));
-        logf_("访问 开始: %s 凭通行证开本机 %s(%s)", name_of(s->dst), s->req, via);
+        logf_("访问 开始: %s 凭通行证开本机 %s(%s%s)", name_of(s->dst), s->req, via, axis_mode ? ", AXIS" : "");
     }
 }
 
@@ -256,20 +372,41 @@ static void ep_frame(int si, int type, const uint8_t *pl, size_t n)
     case F_DATA:
         if (!s->up && s->kind == S_RESP) { resp_first(si, pl, n); return; }
         if (!s->up) {
-            if (hs_read2(&s->hs, pl, n, pt, sizeof pt, &s->tx, &s->rx) < 0) {
+            long reply_len = hs_read2(&s->hs, pl, n, pt, sizeof pt, &s->tx, &s->rx);
+            if (reply_len < 0) {
                 conn_send(s->conn, F_CLOSE, s->sid, "端到端握手失败", strlen("端到端握手失败"));
                 init_fail(si, "对方身份不对"); return;
             }
             s->up = 1;
+            if (s->axis) {
+                if (reply_len != AXIS_UDP_PUBLIC_KEY || axis_udp->bind(s->axis, pt)) {
+                    if (s->axis_auto) { axis_retry_udp(si, 1); return; }
+                    fwd_note(s->fwd - 1, "对方未确认 AXIS UDP");
+                    st_close(si, "对方未确认 AXIS UDP");
+                    return;
+                }
+                s->born = now_ms();
+                axis_udp->start(s->axis, axis_emit, s);
+                return;
+            }
             if (s->dg) {                                /* 握手前存着的包补发 */
-                buf_t q = s->lout; memset(&s->lout, 0, sizeof s->lout);
-                for (size_t o = 0; o + 2 <= q.len; ) { size_t l = (size_t)q.p[o] << 8 | q.p[o + 1]; hop_dg_send(si, q.p + o + 2, l); o += 2 + l; }
-                buf_free(&q);
+                dg_flush(si);
                 if (s->kind == S_FREE) return;          /* 补发时链路积压过多被断了 */
             }
             if (s->fwd) fwd_note(s->fwd - 1, NULL);
             else if (p_send(s->fd, "OK\n", 3) != 3) { st_close(si, "本地客户端已走"); return; }
             logf_("已连上 %s %s(经 %s%s)", name_of(s->dst), s->req, name_of(G.c[s->conn].peer), G.c[s->conn].fam == 6 ? ", IPv6" : "");
+            return;
+        }
+        if (s->axis) {
+            int was_ready = axis_udp->ready(s->axis);
+            int bytes = axis_udp->receive(s->axis, pl, n, pt, axis_emit, s);
+            if (!was_ready && axis_udp->ready(s->axis) && s->kind == S_INIT) {
+                fwd_note(s->fwd - 1, NULL);
+                logf_("已连上 %s %s(经 %s, AXIS)", name_of(s->dst), s->req, name_of(G.c[s->conn].peer));
+                dg_flush(si);
+            }
+            if (bytes >= 0 && s->kind != S_FREE) dg_out(si, pt, (size_t)bytes);
             return;
         }
         {
@@ -292,7 +429,16 @@ static void ep_frame(int si, int type, const uint8_t *pl, size_t n)
         memcpy(why, pl, k); why[k] = 0;
         if (s->kind == S_INIT && !s->up) {
             if (!strncmp(why, ROUTE_ERR, strlen(ROUTE_ERR))) { logf_("这条路不通(%s), 换一条", why); init_try(si); }
+            else if (s->axis_auto) axis_retry_udp(si, 0);
             else init_fail(si, why);
+            return;
+        }
+        if (s->axis) {
+            if (s->kind == S_INIT) {
+                if (!axis_udp->ready(s->axis) && !strncmp(why, ROUTE_ERR, strlen(ROUTE_ERR))) { init_try(si); return; }
+                if (strcmp(why, "UDP 会话空闲超时")) fwd_note(s->fwd - 1, why);
+            }
+            s_free(si);
             return;
         }
         /* 对端已关: 不再往链路发任何东西; 已收到的先写给本地再收尾(同一批里 DATA、FIN、CLOSE 常常一起到) */

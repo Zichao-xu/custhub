@@ -22,6 +22,7 @@
 #define DGSESS 16                                      /* 每条 UDP 转发最多几个客户端会话 */
 #define SUNSHINE_TCP "47984,47989,48010"               /* Sunshine / Moonlight 串流要的端口 */
 #define SUNSHINE_UDP "47998-48000,48002,48010"
+enum { FWD_TCP, FWD_UDP, FWD_AXIS_UDP };
 typedef struct {
     char lspec[64], who[32], req[96];   /* lspec: conf 里的写法 "@:端口"(机器地址) / "@N:端口"(N 号设备) / "0.0.0.0:端口"(--lan) / 指定 "IP:端口" */
     int fd, fd6, n, udp; char h4[20], h6[48], lerr[160], last[120]; int64_t retry, fail_at; long drop;
@@ -36,13 +37,15 @@ void fwd_conf_line(const char *k, const char *v)       /* disc.c 读 conf 时: a
 {
     if (!strcmp(k, "allow") && nlan < 16) { snprintf(lan[nlan++], sizeof lan[0], "%s", v); return; }
     if (!strcmp(k, "lanid") && nlid < 64) { if (sscanf(v, "%15s %d", lid[nlid].ip, &lid[nlid].n) == 2 && lid[nlid].n >= 2 && lid[nlid].n <= 254) nlid++; return; }
-    if (!strcmp(k, "forward") && nf < MAXF) {
+    if ((!strcmp(k, "forward") || !strcmp(k, "forward-axis")) && nf < MAXF) {
         char a[64], b[32], c[96];
         if (sscanf(v, "%63s %31s %95s", a, b, c) != 3) return;
         memset(&F[nf], 0, sizeof F[nf]); F[nf].fd = F[nf].fd6 = -1;
         snprintf(F[nf].lspec, sizeof F[nf].lspec, "%s", a); snprintf(F[nf].who, sizeof F[nf].who, "%s", b);
-        F[nf].udp = !strncmp(c, "udp:", 4);
-        snprintf(F[nf].req, sizeof F[nf].req, "%s%s", F[nf].udp ? "" : "port:", c);
+        F[nf].udp = !strcmp(k, "forward-axis") ? FWD_AXIS_UDP : !strncmp(c, "udp:", 4) ? FWD_UDP : FWD_TCP;
+        const char *prefix = F[nf].udp == FWD_AXIS_UDP ? AXIS_UDP_REQ : F[nf].udp == FWD_TCP ? "port:" : "";
+        if (strlen(prefix) + strlen(c) >= sizeof F[nf].req) return;
+        snprintf(F[nf].req, sizeof F[nf].req, "%s%s", prefix, c);
         nf++;
     }
 }
@@ -56,7 +59,8 @@ static int conf_rewrite(void)                            /* 把 allow / forward 
     t[n] = 0;
     char *sv = NULL;
     for (char *ln = m_tok(t, "\n", &sv); ln; ln = m_tok(NULL, "\n", &sv)) {
-        if (!strncmp(ln, "allow ", 6) || !strncmp(ln, "forward ", 8) || !strncmp(ln, "lanid ", 6)) continue;
+        if (!strncmp(ln, "allow ", 6) || !strncmp(ln, "forward ", 8) ||
+            !strncmp(ln, "forward-axis ", 13) || !strncmp(ln, "lanid ", 6)) continue;
         ol += (size_t)snprintf(o + ol, sizeof o - ol, "%s\n", ln);
         if (ol >= sizeof o - 1) return -1;
     }
@@ -67,7 +71,13 @@ static int conf_rewrite(void)                            /* 把 allow / forward 
         ol += (size_t)snprintf(o + ol, sizeof o - ol, "\n");
     }
     for (int k = 0; k < nlid; k++) ol += (size_t)snprintf(o + ol, sizeof o - ol, "lanid %s %d\n", lid[k].ip, lid[k].n);
-    for (int k = 0; k < nf; k++) ol += (size_t)snprintf(o + ol, sizeof o - ol, "forward %s %s %s\n", F[k].lspec, F[k].who, F[k].udp ? F[k].req : F[k].req + 5);
+    for (int k = 0; k < nf; k++) {
+        fwd_t *f = &F[k];
+        const char *key = f->udp == FWD_AXIS_UDP ? "forward-axis" : "forward";
+        const char *target = f->udp == FWD_UDP ? f->req : strchr(f->req, ':') + 1;
+        ol += (size_t)snprintf(o + ol, sizeof o - ol, "%s %s %s %s\n", key, f->lspec, f->who, target);
+        if (ol >= sizeof o - 1) return -1;
+    }
     if (ol >= sizeof o - 1) return -1;
     return m_write(p, o, ol);
 }
@@ -266,6 +276,11 @@ static void f_listen(int k)                             /* 开还没开的(IPv4�
     fwd_t *f = &F[k]; char lo[100] = "", why[200] = "", e[200] = ""; int p = f_port(k);
     f_hosts(k);
     f->lerr[0] = 0;
+    if (f->udp == FWD_AXIS_UDP && !has_feat(G.id.ed, AXIS_UDP_FEAT)) {
+        snprintf(f->lerr, sizeof f->lerr, "本机版本未启用 AXIS UDP");
+        f->retry = now_ms() + 30000;
+        return;
+    }
     if (!f->h4[0] && !f->h6[0]) { char w[32]; memcpy(w, f->who, sizeof w); snprintf(f->lerr, sizeof f->lerr, "名单里没有 %s 了", w); f->retry = now_ms() + 30000; return; }
     if (f->h4[0] && f->fd < 0 && !strncmp(f->h4, "127.", 4) && strcmp(f->h4, "127.0.0.1")) snprintf(lo, sizeof lo, "%s", f->h4);
     if (f->h6[0] && f->fd6 < 0 && !strncmp(f->h6, "fd", 2)) { size_t l = strlen(lo); snprintf(lo + l, sizeof lo - l, "%s%s", l ? " " : "", f->h6); }
@@ -278,6 +293,11 @@ static void f_listen(int k)                             /* 开还没开的(IPv4�
     if (!f->last[0]) snprintf(f->last, sizeof f->last, "监听中, 还没人连");
 }
 
+static const char *f_protocol(const fwd_t *f)
+{
+    return f->udp == FWD_AXIS_UDP ? "UDP (AXIS)" : f->udp == FWD_UDP ? "UDP" : "TCP";
+}
+
 static void f_detach(int k)                             /* 这条转发的 UDP 会话不再归它(马上空闲回收); TCP 的流照旧(只用 fwd 报结果) */
 {
     for (int si = 0; si < MAXS; si++) if (G.s[si].kind == S_INIT && G.s[si].dg && G.s[si].fwd == k + 1) { G.s[si].fwd = 0; G.s[si].idle = 0; }
@@ -287,15 +307,16 @@ static void f_detach(int k)                             /* 这条转发的 UDP �
 static int f_add(const char *host, int lp, member_t *mm, int udp, const char *svc)
 {
     char ls[64]; snprintf(ls, sizeof ls, "%s:%d", host, lp);
-    int k = 0; for (; k < nf; k++) if (!strcmp(F[k].lspec, ls) && F[k].udp == udp && (ls[0] != '@' || !strcmp(F[k].who, mm->name))) break;
+    int k = 0; for (; k < nf; k++) if (!strcmp(F[k].lspec, ls) && !!F[k].udp == !!udp && (ls[0] != '@' || !strcmp(F[k].who, mm->name))) break;
     if (k == nf) { if (nf >= MAXF) return -1; memset(&F[nf], 0, sizeof F[nf]); F[nf].fd = F[nf].fd6 = -1; nf++; }
     else { f_close(k); f_detach(k); }
     snprintf(F[k].lspec, sizeof F[k].lspec, "%s", ls); snprintf(F[k].who, sizeof F[k].who, "%s", mm->name);
-    F[k].udp = udp; snprintf(F[k].req, sizeof F[k].req, "%s:%s", udp ? "udp" : "port", svc);
+    const char *prefix = udp == FWD_AXIS_UDP ? AXIS_UDP_REQ : udp == FWD_UDP ? "udp:" : "port:";
+    F[k].udp = udp; snprintf(F[k].req, sizeof F[k].req, "%s%s", prefix, svc);
     F[k].n = 0; F[k].drop = 0; F[k].fail_at = 0; F[k].last[0] = 0;
     f_listen(k);
     char sh[120]; f_show(k, sh, sizeof sh);
-    logf_("转发: 本机 %s %s → %s 的 %s", udp ? "UDP" : "TCP", sh, mm->name, svc);
+    logf_("转发: 本机 %s %s → %s 的 %s", f_protocol(&F[k]), sh, mm->name, svc);
     return k;
 }
 
@@ -310,7 +331,7 @@ static int f_add_list(buf_t *o, const char *host, const char *lps, member_t *mm,
     for (int i = 0; i < nl; i++) for (int u = 0; u < 2; u++) {
         if (!(u ? udp : tcp)) continue;
         char sv[96]; if (rhost[0]) snprintf(sv, sizeof sv, "%s:%d", rhost, r[i]); else snprintf(sv, sizeof sv, "%d", r[i]);
-        int k = f_add(host, l[i], mm, u, sv);
+        int k = f_add(host, l[i], mm, u ? udp : FWD_TCP, sv);
         if (k < 0) { say(o, "ERR 最多 64 条转发\n"); return -1; }
         int dup = 0; for (int j = 0; j < nks; j++) dup |= ks[j] == k;
         if (!dup && nks < 64) ks[nks++] = k;
@@ -362,7 +383,11 @@ void fwd_cmd(buf_t *o, const char *op, const char *a, const char *b, const char 
             udp = 1;
         } else {
             int tcp = 1; const char *sv = c;
-            if (!strncmp(sv, "udp:", 4)) { tcp = 0; udp = 1; sv += 4; } else if (!strncmp(sv, "both:", 5)) { udp = 1; sv += 5; }
+            if (!strncmp(sv, AXIS_UDP_REQ, sizeof AXIS_UDP_REQ - 1)) {
+                if (!has_feat(G.id.ed, AXIS_UDP_FEAT)) { say(o, "ERR 本机版本未启用 AXIS UDP\n"); return; }
+                tcp = 0; udp = FWD_AXIS_UDP; sv += sizeof AXIS_UDP_REQ - 1;
+            } else if (!strncmp(sv, "udp:", 4)) { tcp = 0; udp = FWD_UDP; sv += 4; }
+            else if (!strncmp(sv, "both:", 5)) { udp = FWD_UDP; sv += 5; }
             char rh[64] = "", rps[160]; const char *rc = strrchr(sv, ':');
             if (rc) {                                   /* 局域网IP:端口列表 */
                 int pp; char t[96]; snprintf(rh, sizeof rh, "%.*s", (int)(rc - sv) < 63 ? (int)(rc - sv) : 63, sv);
@@ -377,7 +402,7 @@ void fwd_cmd(buf_t *o, const char *op, const char *a, const char *b, const char 
         if (n < 0) return;
         for (int i = 0; i < nks; i++) {
             fwd_t *f = &F[ks[i]]; char sh[120]; f_show(ks[i], sh, sizeof sh);
-            snprintf(m, sizeof m, "已开 %s %s → %s %s\n", f->udp ? "UDP" : "TCP", sh, f->who, f->req + (f->udp ? 4 : 5)); say(o, m);
+            snprintf(m, sizeof m, "已开 %s %s → %s %s\n", f_protocol(f), sh, f->who, strchr(f->req, ':') + 1); say(o, m);
             if (f->lerr[0]) { snprintf(m, sizeof m, "  但%s\n", f->lerr); say(o, m); }
         }
         if (host[0] == '@' && nks) {
@@ -387,7 +412,10 @@ void fwd_cmd(buf_t *o, const char *op, const char *a, const char *b, const char 
         } else snprintf(m, sizeof m, "连 %s 的这些端口就是连 %s 的(重启照旧; 列出: custhub forward; 收回: custhub forward del <本地端口>)\n", strcmp(host, "0.0.0.0") ? host : "本机任一地址", mm->name);
         say(o, m);
         if (lanp && !has_feat(mm->ed, "lanport")) say(o, "注意: 对方版本还不认局域网设备转发, 等它自动升级\n");
-        if (udp && !has_feat(mm->ed, "udpfwd")) say(o, "注意: 对方版本还不支持 UDP 转发(udpfwd), 等它自动升级; 之前 UDP 包会丢掉, 列表里写原因\n");
+        if (udp == FWD_AXIS_UDP && !has_feat(mm->ed, AXIS_UDP_FEAT))
+            say(o, "注意: 尚未确认对方支持 AXIS UDP，请确认对端运行 AXIS 试验版。\n");
+        else if (udp == FWD_UDP && !has_feat(mm->ed, "udpfwd"))
+            say(o, "注意: 对方版本还不支持 UDP 转发(udpfwd), 等它自动升级; 之前 UDP 包会丢掉, 列表里写原因\n");
         return;
     }
     if (op && !strcmp(op, "del")) {                     /* a = 本地端口列表 / IP:端口列表 / 机器名 / sunshine; 只给端口 = 所有地址上的这些端口 */
@@ -437,7 +465,7 @@ void fwd_cmd(buf_t *o, const char *op, const char *a, const char *b, const char 
         char ex[80] = "", sh[120], le[180] = ""; f_show(k, sh, sizeof sh);
         if (F[k].udp) snprintf(ex, sizeof ex, "; 会话 %d 个, 丢包 %ld", hop_dg_count(k), F[k].drop);
         if (F[k].lerr[0]) snprintf(le, sizeof le, "; %s", F[k].lerr);
-        snprintf(m, sizeof m, "  %s %-21s → %s %s  连过 %d 次; %s%s%s\n", F[k].udp ? "UDP" : "TCP", sh, F[k].who, F[k].req + (F[k].udp ? 4 : 5), F[k].n, F[k].last, ex, le); say(o, m);
+        snprintf(m, sizeof m, "  %s %-21s → %s %s  连过 %d 次; %s%s%s\n", f_protocol(&F[k]), sh, F[k].who, strchr(F[k].req, ':') + 1, F[k].n, F[k].last, ex, le); say(o, m);
     }
 }
 
@@ -471,7 +499,12 @@ static void udp_in(int k, int lfd)                      /* 本地客户端发来
         if (si < 0) {
             member_t *mm = member_by_name(F[k].who);
             if (!mm || now_ms() - F[k].fail_at < 5000 || hop_dg_count(k) >= DGSESS) { F[k].drop++; continue; }   /* 刚失败过: 5 秒内不重开, 免得每个包都开一次 */
-            if (rec_by_ed(mm->ed) && !has_feat(mm->ed, "udpfwd")) { fwd_note(k, "对方版本不支持 UDP 转发(udpfwd), 等它自动升级"); F[k].drop++; continue; }
+            if (rec_by_ed(mm->ed) && F[k].udp == FWD_AXIS_UDP && !has_feat(mm->ed, AXIS_UDP_FEAT)) {
+                fwd_note(k, "对方未启用 AXIS UDP"); F[k].drop++; continue;
+            }
+            if (rec_by_ed(mm->ed) && F[k].udp == FWD_UDP && !has_feat(mm->ed, "udpfwd")) {
+                fwd_note(k, "对方版本不支持 UDP 转发(udpfwd), 等它自动升级"); F[k].drop++; continue;
+            }
             if ((si = hop_dg_open(mm->ed, F[k].req, k, from)) < 0) { F[k].drop++; continue; }
             F[k].n++;
             if (strncmp(F[k].last, "最近一次失败", 18)) snprintf(F[k].last, sizeof F[k].last, "最近一次: 正在连");

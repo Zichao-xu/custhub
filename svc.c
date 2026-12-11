@@ -18,7 +18,8 @@ static int svc_port(int p, char *why, size_t wcap)
     return fd;
 }
 
-int svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t plen, uint8_t who[32], char *why, size_t wcap)
+int svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t plen, uint8_t who[32],
+             int64_t *pass_until, char *why, size_t wcap)
 {
     static pass_t P;
     char id[9]; uint8_t x[32];
@@ -38,6 +39,7 @@ int svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t ple
     memcpy(who, P.key, 32);
     int g = pass_grant(&P, P.key, G.id.ed, req, wall_ms() / 1000, why, wcap);   /* 放行到什么程度: 完整 / 限定命令 / 限定目录 / 只能投 */
     if (g < 0) goto deny;
+    if (pass_until) *pass_until = P.until;
     if (!strcmp(req, "sh")) { int fd = sh_accept(g == PG_CMD ? P.cmd : NULL, why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strncmp(req, "bench:", 6)) { int fd = bench_accept(req, why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strcmp(req, "file")) { int fd = file_accept(g == PG_DIR || g == PG_DROP ? P.dir : NULL, g == PG_DROP, why, wcap); if (fd >= 0) return fd; goto deny; }

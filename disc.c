@@ -7,6 +7,7 @@
  *   -----BEGIN SSH SIGNATURE----- …(ssh-keygen -Y sign -n custhub-mesh-trust)
  * 位置记录: rec <公钥> <序号> <relay|node> <对外地址|-> <挂着的可达节点,…|-> <各可达节点状态,…|-> <版本> <签名> */
 #include "mesh.h"
+#include "axis_udp.h"
 #include "vendor/monocypher-ed25519.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,7 +97,8 @@ const char *my_feats(void)
 {
     static char b[200]; static int done;
     if (done) return b;
-    done = 1; snprintf(b, sizeof b, "%s", FEATURES);
+    done = 1; snprintf(b, sizeof b, "%s%s", FEATURES,
+                       axis_udp ? "," AXIS_UDP_FEAT "," AXIS_UDP_AUTO_FEAT : "");
     const char *e = getenv("CUSTHUB_TEST_NOFEAT"); size_t n = e ? strlen(e) : 0;
     char *p = n ? strstr(b, e) : NULL;
     if (p && (p == b || p[-1] == ',') && (p[n] == ',' || !p[n])) { if (p[n]) memmove(p, p + n + 1, strlen(p + n + 1) + 1); else if (p > b) p[-1] = 0; else *p = 0; }
@@ -598,7 +600,7 @@ int mesh_conf_load(const char *dir)
             char *s2 = NULL;
             for (char *x = m_tok(v, " ", &s2); x; x = m_tok(NULL, " ", &s2)) { if (strchr(x, ':')) fwd_conf_line("allow", x); else if (G.nallow < 32) G.allow[G.nallow++] = atoi(x); }
         }
-        else if (!strcmp(k, "forward")) fwd_conf_line("forward", v);
+        else if (!strcmp(k, "forward") || !strcmp(k, "forward-axis")) fwd_conf_line(k, v);
         else if (!strcmp(k, "lanid")) fwd_conf_line("lanid", v);
     }
     if (!have_master) { logf_("conf 里缺 master(主公钥)"); return -1; }

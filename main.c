@@ -186,11 +186,17 @@ int cmd_mesh(int argc, char **argv)
     if (!strcmp(c, "forward") && argc >= 3) {            /* 服务转发, 访客: custhub forward <本地端口> <机器> <端口 | 局域网IP:端口> [--udp | --both] [--lan] */
         char l[400]; int lan = 0, w = 3, bad = 0; const char *pr = "";
         for (int k = 3; k < argc; k++) {
-            if (!strcmp(argv[k], "--lan")) lan = 1; else if (!strcmp(argv[k], "--udp")) pr = "udp:"; else if (!strcmp(argv[k], "--both")) pr = "both:";
+            if (!strcmp(argv[k], "--lan")) lan = 1;
+            else if (!strcmp(argv[k], "--axis-udp") || !strcmp(argv[k], "--udp") || !strcmp(argv[k], "--both")) {
+                const char *mode = !strcmp(argv[k], "--axis-udp") ? AXIS_UDP_REQ : !strcmp(argv[k], "--udp") ? "udp:" : "both:";
+                if (*pr && strcmp(pr, mode) && (!strcmp(pr, AXIS_UDP_REQ) || !strcmp(mode, AXIS_UDP_REQ))) bad = 1;
+                pr = mode;
+            }
             else { bad |= strlen(argv[k]) > 90 || strpbrk(argv[k], " \t\r\n") != NULL; argv[w++] = argv[k]; }
         }
         argc = w;
         const char *h = lan ? "0.0.0.0" : "@";          /* "@" = 那台机器的地址(守护算) */
+        if (!strcmp(pr, AXIS_UDP_REQ) && (argc != 6 || !strcmp(argv[3], "sunshine") || !strcmp(argv[5], "sunshine"))) bad = 1;
         if (bad) argc = 0;
         if (argc == 3) return cmd_ctl(argv[2], "FWD");
         if ((argc == 4 || argc == 5) && !strcmp(argv[3], "ip")) return fwd_ip_cli(argv[2], argc == 5 ? argv[4] : "", 0, 1);
@@ -213,10 +219,11 @@ int cmd_mesh(int argc, char **argv)
             }
             snprintf(l, sizeof l, "FWD add %s%s%s %s %s%s", at ? "" : hh, at ? "" : ":", argv[3], argv[4], pr, argv[5]); return cmd_ctl(argv[2], l);
         }
-        fprintf(stderr, "用法: custhub forward <本地端口> <机器> <端口 | 局域网IP:端口> [--udp | --both] [--lan]   连本机端口 = 连那台的服务(常驻)\n"
+        fprintf(stderr, "用法: custhub forward <本地端口> <机器> <端口 | 局域网IP:端口> [--udp | --both | --axis-udp] [--lan]   连本机端口 = 连那台的服务(常驻)\n"
                         "       默认同时听那台机器的两个固定地址 127.a.b.1 和 fd…::1(局域网设备是 .N / ::N, 号由那台机器发; 每台机器上都一样)\n"
                         "       同一端口可以同时转给好几台 / 好几个设备; 串流软件这类只认 IP 的填这个地址\n"
                         "       端口可写列表 / 区间(47998-48000,48010), 本地和对方个数一样; 默认 TCP, --udp 只转 UDP, --both 两样都转\n"
+                        "       --axis-udp 试验转发，两端需支持 AXIS，每个 UDP 数据报最多 1199 字节\n"
                         "       本地写 IP:端口 = 只听指定地址(如 127.0.0.1:8080、[::1]:8080); --lan: 听所有地址(0.0.0.0 和 ::), 本机局域网里的别的设备也能用\n"
                         "       custhub forward sunshine <机器> [--lan]   串流整套(Moonlight 连 Sunshine): TCP 47984,47989,48010 + UDP 47998-48000,48002,48010\n"
                         "       custhub forward ip [机器]   各台机器(和用到的它的设备)的地址\n"
@@ -339,7 +346,7 @@ int cmd_mesh(int argc, char **argv)
             "  custhub alerts on|off|status                这台电脑、当前用户: 登录时自动后台看着, 有问题弹通知\n"
             "  custhub wait <名字> <online|offline|reachable|direct|version 版本> [--timeout 秒]   等到条件成立(返回 0), 超时返回 4\n"
             "  custhub expose <端口[列表] | sunshine | 局域网IP:端口>   开放本机服务(或本机局域网里的设备)给别人转发; expose del 收回; expose 列出\n"
-            "  custhub forward <本地端口> <名字> <端口 | 局域网IP:端口> [--udp | --both] [--lan]   连本机端口 = 连那台的服务(常驻; 要它的 port 通行证)\n"
+            "  custhub forward <本地端口> <名字> <端口 | 局域网IP:端口> [--udp | --both | --axis-udp] [--lan]   连本机端口 = 连那台的服务(常驻; 要它的 port 通行证)\n"
             "  custhub forward sunshine <名字> [--lan]     串流整套端口(Moonlight 连那台的 Sunshine, TCP + UDP)\n"
             "  custhub forward ip [名字]                  各台机器的地址(IPv4 + IPv6, forward 默认听它们, 串流软件填它)\n"
             "  custhub forward del <本地端口 | 名字> | forward   收回 / 列出\n"

@@ -486,7 +486,7 @@ void rel_tick(void)
         else if (up) {
             pending_clear(); in_trial = 0; logf_("%s 转正(已连上网络)", to);
             char cur[400], nw[420], old[420], bad[420]; self_paths(cur, nw, old, bad, sizeof cur);
-            remove(old); remove(bad);                    /* 转正了就不用回滚: 旧版程序删掉(Windows 上还被占着就删不掉, 下次再说) */
+            remove(bad);                    /* 留一份旧版，下次升级时置换，便于已入网但服务异常时回退 */
         }
         else if (now - trial_ms > env_s("CUSTHUB_REL_TRIAL_S", 120)) rollback(from, to, "试用期内没连上网络");
     }
