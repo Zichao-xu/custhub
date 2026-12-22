@@ -43,9 +43,13 @@ cp -r /built/mesh /w/
 cd /w/mesh
 J=${JOBS:-$(( $(nproc) + 2 ))}
 run1(){ CC=gcc CUSTHUB_PREBUILT=1 PORT_BASE=$2 tests/"$1".sh >"/tmp/$1.out" 2>&1 && echo 0 >"/tmp/$1.rc" || echo 1 >"/tmp/$1.rc"; }   # Non-overlapping port range per suite (1000 ports starting at PORT_BASE)
-i=0
 for t in "$@"; do
-  i=$((i + 1))
+  # Keep each suite on the same port range across full, isolated and targeted runs.
+  i=0
+  for name in $ALL; do
+    i=$((i + 1))
+    [ "$t" != "$name" ] || break
+  done
   [ "$t" = purity ] && continue
   while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do sleep 0.2; done
   run1 "$t" $((20000 + i * 1000)) &
@@ -59,5 +63,6 @@ for t in "$@"; do                                      # Report in original orde
   grep -qE "failed [1-9]" "/tmp/$t.out" && rc=1
   [ "$(cat "/tmp/$t.rc" 2>/dev/null)" = 0 ] || rc=1
   grep -E "✘" "/tmp/$t.out" | head -5
+  if [ "$(cat "/tmp/$t.rc")" != 0 ]; then tail -60 "/tmp/$t.out"; fi
 done
 exit $rc

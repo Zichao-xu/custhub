@@ -58,6 +58,11 @@ y_direct(){ X y $M ls "$T/y" | sed -n '/^Links/,/^Position/p' | grep -qE "^  x +
 echo "== 1 Full cone → mapped public IP"
 ok "x detects full cone" 'wait_for 40 sh -c "ip netns exec mapt-x $M netcheck $T/x | grep -q \"^NAT type: full cone\""'
 ok "x has a link keeping the mapping (outbound from the punch port)" 'wait_for 20 sh -c "ip netns exec mapt-x $M ls $T/x | grep -qE \"^  r[123] +mapping \""'
+if [ "$fail" -gt 0 ]; then
+  X x $M ls "$T/x"
+  X x $M netcheck "$T/x"
+  tail -30 "$T/x.log"
+fi
 ok "x has verified and is publishing its mapped entry" 'wait_for 40 sh -c "ip netns exec mapt-x $M netcheck $T/x | grep -q \"^Mapped entry: publishing 198.51.100.10:$((PX+10))\""'
 ok "y sees x as public (mapped), with the entry as its address" 'wait_for 20 is_cap y x "public_mapped 198.51.100.10:$((PX+10))"'
 ok "x also reports its own capability as public (mapped)" 'X x $M netcheck "$T/x" | grep -q "^This node x, capability: public(mapped)"'
