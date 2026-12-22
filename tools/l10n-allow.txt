@@ -1,0 +1,40 @@
+# Exceptions of tools/l10n.py check.
+# text <prefix>   literals starting with this are not shown to people (requests to the daemon, system scripts, HTTP, XML)
+# file <path>     may contain other languages
+text ALIAS 
+text FWD 
+text EXPOSE 
+text NETCHECK 
+text INV 
+text http://%s(%s, %s)
+text -\npowershell
+text [dht] 
+text [ -x /sbin/fw4 ]
+text launchctl 
+text osascript 
+text <?xml 
+text %s/sbin/ifconfig 
+text #!/
+text  P=/data/adb/
+text \no=$(cat /data/adb/
+text pkill 
+text relay off\nupnp off\n
+text [Unit]
+text custhub users
+text HTTP/1.0 
+text GET %s HTTP
+text POST %s HTTP
+text text/plain; 
+text custhub sh: %s
+text sh file info port:*
+file src/l10n.inc
+file README.zh-CN.md
+file tools/l10n.py
+# tests that send Chinese aliases, file names and text through on purpose
+file tests/alias-test.sh
+file tests/exec-test.sh
+file tests/file-test.sh
+file tests/tui-test.sh
+file tests/win-test.ps1
+file tests/win-cross-test.sh
+file tests/win-install-test.sh

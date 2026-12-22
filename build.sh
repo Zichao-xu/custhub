@@ -1,52 +1,54 @@
 #!/usr/bin/env bash
-# 构建 custhub(v3, 0.3 线)
-#   ./build.sh            本机编一份 ./mesh(开发 / 测试用); 环境变量: OUT 输出路径, VER 版本号(默认 0.0.0), PLAT 平台名(默认 dev), CC 编译器
-#   ./build.sh release    交叉编译全部发布目标 → ${OUTDIR:-dist/out}/custhub3-<版本>-<平台>[.exe], 版本号取 VERSION(VER 可覆盖), ONLY=平台名前缀 只编一部分
-#     一处交叉编译: zig cc(POSIX 目标静态链接 musl; Windows 用 zig 自带 mingw, 链 Win10 自带的 UCRT, 线是 Win10 1809)
-# 核心只用 C99 + 平台模块(design-v3 §0): POSIX 目标链 plat_posix.c, Windows 链 plat_win.c; 密码学只用 vendor/ 里的 Monocypher 4.0.2
+# Build custhub(v3, 0.3 series)
+#   ./build.sh            Build ./mesh on this machine(for development / testing); environment variables: OUT output path, VER version(default 0.0.0), PLAT platform name(default dev), CC compiler
+#   ./build.sh release    Cross-compile all release targets → ${OUTDIR:-dist/out}/custhub3-<version>-<platform>[.exe], version from VERSION(VER overrides), ONLY=platform-name-prefix builds a subset
+#     Cross-compile in one place: zig cc(POSIX targets statically link musl; Windows uses zig's bundled mingw, links Win10's built-in UCRT, minimum Win10 1809)
+# Core uses only C99 + platform modules(design-v3 §0): POSIX targets link plat_posix.c, Windows links plat_win.c; cryptography uses only Monocypher 4.0.2 in vendor/
 set -euo pipefail
 cd "$(dirname "$0")"
-[ -n "${CUSTHUB_PREBUILT:-}" ] && [ "${1:-}" != release ] && [ -z "${OUT:-}${VER:-}${PLAT:-}" ] && [ -x mesh ] && exit 0   # 并行测试: 容器里已经编好一份, 各套别再编(同时写同一个文件会坏)
-CORE=(main.c util.c b64.c noise.c link.c hop.c disc.c qual.c punch.c nat.c map.c fwd.c dht.c dnsseed.c udp.c bench.c file.c exec.c info.c events.c upnp.c app.c pass.c svc.c rel.c join.c kdf.c sh.c sig.c key.c sshsig.c tui.c alias.c
-      vendor/monocypher.c vendor/monocypher-ed25519.c vendor/ikcp.c)
+[ -n "${CUSTHUB_PREBUILT:-}" ] && [ "${1:-}" != release ] && [ -z "${OUT:-}${VER:-}${PLAT:-}" ] && [ -x mesh ] && exit 0   # Parallel tests: already built in the container, skip rebuilding per suite(concurrent writes to the same file cause corruption)
+CORE=(src/main.c src/util.c src/b64.c src/noise.c src/link.c src/hop.c src/disc.c src/qual.c src/punch.c src/nat.c src/map.c src/fwd.c src/dht.c src/dnsseed.c src/udp.c src/bench.c src/file.c src/exec.c src/info.c src/events.c src/upnp.c src/app.c src/pass.c src/svc.c src/rel.c src/join.c src/kdf.c src/sh.c src/sig.c src/key.c src/sshsig.c src/tui.c src/alias.c src/l10n.c src/vendor/monocypher.c src/vendor/monocypher-ed25519.c src/vendor/ikcp.c)
 CF=(-std=c99 -Wall -Wextra -Wno-unused-parameter)
 
 if [ "${1:-}" != release ]; then
-  W=; ${CC:-cc} --version 2>/dev/null | grep -qi "gcc\|free software" && W=-Wno-format-truncation   # gcc: snprintf 截断是故意的(装不下就截), 不报
+  # new interface texts go into the catalog; problems are only reported here, dist/ship.sh refuses to release with them
+  if [ -z "${OUT:-}" ] && [ -w src/l10n.inc ] && command -v python3 >/dev/null; then python3 tools/l10n.py collect; python3 tools/l10n.py check | tail -n 5 || true; fi
+  W=; ${CC:-cc} --version 2>/dev/null | grep -qi "gcc\|free software" && W=-Wno-format-truncation   # gcc: snprintf truncation is intentional(truncate if it does not fit), suppress warning
   ${CC:-cc} "${CF[@]}" -O2 $W -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -D_POSIX_C_SOURCE=200809L \
-    -DCH_VERSION="\"${VER:-0.0.0}\"" -DCH_PLAT="\"${PLAT:-dev}\"" -o "${OUT:-mesh}" mesh_main.c "${CORE[@]}" plat_posix.c
-  echo "${OUT:-mesh} ($(wc -c <"${OUT:-mesh}" | tr -d ' ') 字节)"
+    -DCH_VERSION="\"${VER:-0.0.0}\"" -DCH_PLAT="\"${PLAT:-dev}\"" -o "${OUT:-mesh}" src/mesh_main.c "${CORE[@]}" src/plat_posix.c
+  echo "${OUT:-mesh} ($(wc -c <"${OUT:-mesh}" | tr -d ' ') bytes)"
   exit 0
 fi
 
 V=${VER:-$(tr -d ' \n' <VERSION)}
-[[ $V =~ ^[0-9]{1,4}$ || $V =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "版本号不对: $V(写一个数, 如 37; 旧的三段式也认)" >&2; exit 1; }
+[[ $V =~ ^[0-9]{1,4}$ || $V =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "invalid version: $V(enter a number, e.g. 37; legacy three-part format also accepted)" >&2; exit 1; }
 OUT=${OUTDIR:-dist/out}; mkdir -p "$OUT"
 RF=("${CF[@]}" -Os -ffunction-sections -fdata-sections -DNDEBUG -DCH_VERSION="\"$V\"")
-b(){  # b zig目标 平台名 [额外参数…]
+b(){  # b zig-target platform-name [extra arguments…]
   local t=$1 n=$2; shift 2
   case $n in ${ONLY:-}*) ;; *) return 0 ;; esac
-  local ext= plat=(plat_posix.c) libs=(); case $n in win*) ext=.exe; plat=(plat_win.c plat_win10.c); libs=(-lws2_32 -ladvapi32 -lshell32 -luser32 -liphlpapi) ;; esac
+  local ext= plat=(src/plat_posix.c) libs=(); case $n in win*) ext=.exe; plat=(src/plat_win.c src/plat_win10.c); libs=(-lws2_32 -ladvapi32 -lshell32 -luser32 -liphlpapi) ;; esac
   local f="$OUT/custhub3-$V-$n$ext"
-  zig cc -target "$t" "${RF[@]}" -DCH_PLAT="\"$n\"" "$@" -o "$f" mesh_main.c "${CORE[@]}" "${plat[@]}" ${libs[@]+"${libs[@]}"}
+  zig cc -target "$t" "${RF[@]}" -DCH_PLAT="\"$n\"" "$@" -o "$f" src/mesh_main.c "${CORE[@]}" "${plat[@]}" ${libs[@]+"${libs[@]}"}
   rm -f "$f".pdb "${f%.exe}.pdb"
-  if [ -n "$ext" ]; then   # 只许依赖 Win10 自带的 DLL(查 PE 导入表; WinHTTP 是运行时按需加载的, 不在表里)
+  if [ -n "$ext" ]; then   # Allow only DLLs bundled with Win10(check PE import table; WinHTTP is loaded on demand at runtime and absent from the table)
     local bad; bad=$(objdump -p "$f" | awk '/DLL Name:/{print $3}' | grep -viE '^(kernel32|ws2_32|advapi32|shell32|user32|iphlpapi|ucrtbase|api-ms-win-crt-[a-z0-9-]+)\.dll$' || true)
-    [ -z "$bad" ] || { echo "$n 依赖了 Win10 不一定自带的 DLL: $bad" >&2; exit 1; }
+    [ -z "$bad" ] || { echo "$n depends on DLLs that may not ship with Win10: $bad" >&2; exit 1; }
   fi
   printf '%-14s %8s  %s\n' "$n" "$(wc -c <"$f" | tr -d ' ')" "$(shasum -a 256 "$f" | cut -d' ' -f1)"
 }
-# Win7 / 8 / 8.1(补丁模块 plat_win7.c): mingw-w64 链 msvcrt(Win7 自带; zig 的 mingw 只有 UCRT, Win7 要装补丁才有), 在容器里编
-b7(){  # b7 编译器前缀 平台名
+# Win7 / 8 / 8.1(patch module plat_win7.c): mingw-w64 links msvcrt(bundled with Win7; zig's mingw only supports UCRT, which requires a patch on Win7), build in the container
+b7(){  # b7 compiler-prefix platform-name
   local cc=$1 n=$2
   case $n in ${ONLY:-}*) ;; *) return 0 ;; esac
   local f="$OUT/custhub3-$V-$n.exe"
   docker image inspect custhub-mingw >/dev/null 2>&1 || printf 'FROM debian:bookworm-slim\nRUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 binutils-mingw-w64 >/dev/null && rm -rf /var/lib/apt/lists/*\n' | docker build -q -t custhub-mingw - >/dev/null
   docker run --rm -v "$PWD":/src:ro -v "$(cd "$OUT" && pwd)":/out -w /src custhub-mingw \
     "$cc-gcc" "${CF[@]}" -Os -fno-strict-aliasing -ffunction-sections -DNDEBUG -D__USE_MINGW_ANSI_STDIO=1 -D_WIN32_WINNT=0x0A00 \
-    -DCH_VERSION="\"$V\"" -DCH_PLAT="\"$n\"" -Wl,--gc-sections -s -static -o "/out/${f##*/}" mesh_main.c "${CORE[@]}" plat_win.c plat_win7.c -lws2_32 -ladvapi32 -lshell32 -luser32 -liphlpapi
+    -DCH_VERSION="\"$V\"" -DCH_PLAT="\"$n\"" -Wl,--gc-sections -s -static -o "/out/${f##*/}" src/mesh_main.c "${CORE[@]}" src/plat_win.c src/plat_win7.c -lws2_32 -ladvapi32 -lshell32 -luser32 -liphlpapi
   local bad; bad=$(objdump -p "$f" | awk '/DLL Name:/{print $3}' | grep -viE '^(kernel32|ws2_32|advapi32|shell32|user32|iphlpapi|msvcrt)\.dll$' || true)
-  [ -z "$bad" ] || { echo "$n 依赖了 Win7 不一定自带的 DLL: $bad" >&2; exit 1; }
+  [ -z "$bad" ] || { echo "$n depends on DLLs that may not ship with Win7: $bad" >&2; exit 1; }
+  [ -s "$f" ] || { echo "$n was not built" >&2; exit 1; }
   printf '%-14s %8s  %s\n' "$n" "$(wc -c <"$f" | tr -d ' ')" "$(shasum -a 256 "$f" | cut -d' ' -f1)"
 }
 P=(-D_DEFAULT_SOURCE -Wl,--gc-sections -s -static)

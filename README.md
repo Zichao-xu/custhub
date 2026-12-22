@@ -1,169 +1,171 @@
 # custhub
 
-远程维护一批机器用的小网络。Windows（7 起）、macOS、Linux、OpenWrt 都能装，机器都在 NAT 后面也能互相找到；管理员凭主钥匙签的**通行证**，直接进任何一台的 shell、传文件、接它本机的端口。
+English | [简体中文](README.zh-CN.md) <!-- l10n-ok -->
 
-它和别的东西的区别：
+A small network for remotely maintaining a fleet of machines. It runs on Windows (7 and later), macOS, Linux, and OpenWrt. Machines can find each other even when they're all behind NAT. With a **pass** signed by the master key, administrators can open a shell on any machine, transfer files, and connect to its local ports directly.
 
-- **像 SSH 一样用，但不用开端口、不用跳板机。** `custhub sh A-2` 就进去了，不管 A-2 在哪个内网后面。
-- **像 Tailscale 一样组网，但没有协调服务器。** 身份是每台机器的公钥，成员名单由主钥匙签名、在机器之间互传；找人、中转、打洞都由网里的机器互相帮忙，没有中心。
-- **默认什么都不让做。** 名单里的成员之间，没有有效通行证也开不了 shell、传不了文件。通行证写明能进哪几台、能做什么、到什么时候。
-- **一个静态程序**，C99，几百 KB，没有运行时依赖；密码学只用 [Monocypher](https://monocypher.org)。自己从 GitHub Release 升级，连不上网就自动回滚。
+What sets it apart:
 
-## 三分钟上手
+- **Works like SSH, without opening ports or setting up a jump host.** Just run `custhub sh A-2` to get in, regardless of which private network A-2 is on.
+- **Builds a network like Tailscale, without a coordination server.** Each machine's public key serves as its identity. The member list is signed by the master key and shared between machines. Machines help each other with peer discovery, relaying, and hole punching, with no central server.
+- **Denies all access by default.** Even members on the member list can't open a shell or transfer files without a valid pass. Each pass specifies which machines you can access, what you can do, and when access expires.
+- **A single statically linked executable**, written in C99, just a few hundred KB in size, with no runtime dependencies. All cryptography uses [Monocypher](https://monocypher.org). It updates itself from GitHub Releases and automatically rolls back if it can't reconnect to the network.
 
-**1. 机器接入**（在要被管的机器上跑一行）
+## Get started in three minutes
+
+**1. Join a machine to the network** (run one command on the machine you want to manage)
 
 ```sh
 curl -fsSL https://github.com/<owner>/<repo>/releases/latest/download/custhub3-join.sh | sh          # Linux / OpenWrt / macOS
 ```
 
 ```powershell
-irm https://github.com/<owner>/<repo>/releases/latest/download/custhub3-join.ps1 | iex                # Windows 10 / 11, 管理员 PowerShell
+irm https://github.com/<owner>/<repo>/releases/latest/download/custhub3-join.ps1 | iex                # Windows 10 / 11, PowerShell as administrator
 ```
 
-装好后屏幕上显示**接入码**（形如 `R44-CQP`），告诉管理员。
+After installation, a **join code** (such as `R44-CQP`) appears on the screen. Give it to the administrator.
 
-**2. 管理员批准、签通行证**
+**2. Approve the machine and sign passes as the administrator**
 
 ```sh
-custhub key unlock                                   # 输入 12 个词, 主钥匙进 ssh-agent(默认永久, 直到上锁或重启; unlock 8 = 限 8 小时)
-custhub key approve R44-CQP                          # 批准, 自动编号 A-1、A-2 …
-custhub key pass --to A-2 --hours 2                  # 给别人签 / 给自己签范围更小的(可选)
+custhub key unlock                                   # Enter the 12 words to load the master key into ssh-agent (permanent by default, until locked or rebooted; unlock 8 = 8 hours only)
+custhub key approve R44-CQP                          # Approve the machine and assign a name automatically: A-1, A-2, ...
+custhub key pass --to A-2 --hours 2                  # Sign a pass for someone else or a more limited pass for yourself (optional)
 ```
 
-主钥匙解锁着的时候，本机连别的机器如果没有合适的通行证（过期、不含这台、不含这项服务），守护会当场给本机签一张（进全部机器、全部服务、2 小时）再连，过期了下次连接再签。所以对管理员自己来说，**解锁 = 能用**；上锁后不再自动签。
+While the master key is unlocked, if this machine tries to connect to another machine without a suitable pass (the pass has expired or does not cover the target machine or service), the daemon immediately signs a pass for this machine (all machines, all services, permanent) and then connects. So for the administrator, **unlocking the master key is all it takes**. Locking it disables automatic signing.
 
-**3. 用起来**
+**3. Start using custhub**
 
 ```sh
-custhub                                              # 终端界面: 机器列表, 选中回车开 shell
-custhub sh A-2                                       # 进 A-2 的终端
-custhub send ./a.zip A-2 /tmp/                       # 传文件过去
+custhub                                              # Terminal interface: select a machine from the list and press Enter to open a shell
+custhub sh A-2                                       # Open a shell on A-2
+custhub send ./a.zip A-2 /tmp/                       # Send a file to A-2
 ```
 
-## 日常用法
+## Everyday Usage
 
-### 看全局
+### Network overview
 
 ```sh
-custhub                                              # 终端界面(见下)
-custhub ls                                           # 网里有谁、通不通
-custhub inventory [--json]                           # 所有机器: 系统、机型、版本、能力、本机到它怎么连(读位置记录, 不连机器)
+custhub                                              # Terminal interface (see below)
+custhub ls                                           # Who's on the network and whether they're reachable
+custhub inventory [--json]                           # all machines: OS, model, version, capabilities, and link from here (reads position records without connecting to the machines)
 ```
 
-### 外号（公司电脑、盒子、日本机……）
+### Aliases (office-pc, box, remote-host, ...)
 
 ```sh
-custhub alias A-8 公司电脑 办公室                    # 给 A-8 起外号(一台最多 8 个)
-custhub alias                                        # 列出: 哪台叫什么、谁加的(人 / AI)、哪天
-custhub alias del 办公室                             # 删(del A-8 办公室 = 只删这台的)
-custhub sh 公司电脑                                  # 填机器名的地方都认外号: sh / exec / send / forward / ping / wait / key …
+custhub alias A-8 office-pc office                   # Add aliases for A-8 (up to 8 per machine)
+custhub alias                                        # List aliases, which machine they refer to, who added them (human / AI), and when
+custhub alias del office                             # Delete an alias (del A-8 office = delete it from A-8 only)
+custhub sh office-pc                                 # Aliases work anywhere a machine name is accepted: sh / exec / send / forward / ping / wait / key ...
 ```
 
-外号只存在本机（节点目录下的 `aliases`），不签名、不广播：它只是称呼，认机器靠的还是公钥，别的机器也没法给自己起个"公司电脑"骗过来。名字优先于外号；一个外号挂在几台上时不猜，报出是哪几台、让写机器名；用外号动手前先打出 `(公司电脑 = A-8)`。AI 起的记成 AI 加的（环境变量 `CUSTHUB_BY=ai`，Claude Code 里自动），界面里按 `e` 改，人和 AI 看到的是同一份。
+Aliases are stored only on this machine (in `aliases` under the node directory). They are never signed or broadcast. An alias is just a label. Machines are still identified by their public keys, so another machine cannot impersonate your office PC by calling itself "office-pc". Machine names take precedence over aliases. If an alias refers to multiple machines, custhub lists them and asks you to enter a machine name instead of guessing. Before acting on an alias, custhub prints `(office-pc = A-8)`. Aliases added by AI are marked as such (via the `CUSTHUB_BY=ai` environment variable, set automatically in Claude Code). Press `e` in the interface to edit aliases. Humans and AI see the same list.
 
-### 进机器、跑命令
+### Access machines and run commands
 
 ```sh
-custhub sh A-2                                       # 交互终端
-custhub sh A-2 -- ipconfig                           # 跑一条命令, 退出码原样带回
-custhub exec @online -- uptime                       # 多台并行跑; 目标: A-2 / A-2,A-7 / @all @online @win @win7 @linux @android @mac
-custhub exec A-5,A-11 --script 检查.sh                 # 跑本机的脚本: 不用管引号, 对方不留文件; Windows 用 .ps1
-custhub connect A-2 3389                             # 标准输入输出接到对方本机端口
-ssh -o ProxyCommand="custhub connect %h 22" A-2      # 对方有 sshd 时, 22 当普通端口用
+custhub sh A-2                                       # Interactive terminal
+custhub sh A-2 -- ipconfig                           # Run one command and return its exit code unchanged
+custhub exec @online -- uptime                       # Run in parallel on multiple machines; targets: A-2 / A-2,A-7 / @all @online @win @win7 @linux @android @mac
+custhub exec A-5,A-11 --script check.sh              # Run a script from this machine: no quoting hassles, no files left on the remote machine; use .ps1 for Windows
+custhub connect A-2 3389                             # Connect stdin and stdout to a local port on the remote machine
+ssh -o ProxyCommand="custhub connect %h 22" A-2      # If the remote machine runs sshd, use port 22 like any other port
 ```
 
-`exec` 走 shell 服务（要 sh 通行证），可加 `--json`、`--timeout 秒`。输出去掉终端控制码；输出和退出码都一样的机器合成一组显示。全部退出码为 0 才返回 0。超时或中途断开时，已经收到的输出照样显示。`--script` 最长 15000 字节，按脚本第一行的 `#!` 选解释器（没写就用 sh）；脚本和对方系统对不上时一台都不跑。Windows 上命令交给 `cmd.exe /c`，代码页已切成 UTF-8。
+`exec` uses the shell service (requires an sh pass) and accepts `--json` and `--timeout seconds`. Terminal control codes are stripped from the output. Machines with identical output and exit codes are displayed as a group. The command returns 0 only if every exit code is 0. If the command times out or the connection drops, any output already received is still displayed. `--script` accepts scripts up to 15000 bytes long and selects the interpreter based on the `#!` line at the start of the script (defaults to sh if omitted). If the script is incompatible with any target operating system, it runs on none of the machines. On Windows, commands run through `cmd.exe /c` with the code page set to UTF-8.
 
-### 服务转发（把别的机器上的端口搬到本机）
+### Service forwarding (bring ports on other machines to this machine)
 
 ```sh
-custhub expose 8080                                  # 在服务端: 开放本机 8080
-custhub expose 192.168.1.10:80                       # 或开放本机局域网里的一台设备(路由器后面的 NAS 之类, 只认 IPv4 地址)
-custhub forward 18080 A-15 8080                      # 在访客端: 连 A-15 的地址:18080 = 连 A-15 的 8080(常驻, 重启照旧)
-custhub forward ip                                   # 各台机器的地址(127.a.b.1 + fd…::1, 每台机器上都一样)
-custhub forward 127.0.0.1:18080 A-15 8080            # 本地写 IP:端口 = 听指定地址
-custhub forward 18081 A-15 192.168.1.10:80           # A-15 局域网里的设备: 听 A-15 给它的号 127.a.b.N + fd…::N
-custhub forward 18082 A-15 8080 --lan                # --lan: 听所有地址(0.0.0.0 和 ::), 本机局域网里的别的设备也能用
-custhub forward                                      # 列出: 监听状态、连过几次、最近一次的结果(拒绝会写原因)
-custhub forward del 18080 / del A-15 / custhub expose del 8080  # 收回(TCP 已经连着的不断)
-custhub forward 5000 A-15 5000 --udp                 # UDP(--both: TCP、UDP 都转); 端口可写列表 / 区间: 47998-48000,48010
-custhub expose sunshine && custhub forward sunshine A-8 --lan   # 串流整套(Moonlight 连 A-8 的 Sunshine): TCP 47984,47989,48010 + UDP 47998-48000,48002,48010
+custhub expose 8080                                  # On the server: expose port 8080 on this machine
+custhub expose 192.168.1.10:80                       # Or expose a device on this machine's LAN (e.g. a NAS behind a router; IPv4 addresses only)
+custhub forward 18080 A-15 8080                      # On the guest: connecting to A-15's address:18080 reaches port 8080 on A-15 (persistent across restarts)
+custhub forward ip                                   # Addresses of each machine (127.a.b.1 + fd…::1, the same on every machine)
+custhub forward 127.0.0.1:18080 A-15 8080            # Specify a local IP:port to listen on that address only
+custhub forward 18081 A-15 192.168.1.10:80           # Device on A-15's LAN: listen on 127.a.b.N + fd…::N using the number A-15 assigned it
+custhub forward 18082 A-15 8080 --lan                # --lan: listen on all addresses (0.0.0.0 and ::) so other devices on this machine's LAN can use it
+custhub forward                                      # List listener status, connection attempts and the last result (including the reason for any refusal)
+custhub forward del 18080 / del A-15 / custhub expose del 8080  # Remove a forward or withdraw an exposed service (existing TCP connections stay up)
+custhub forward 5000 A-15 5000 --udp                 # UDP (--both forwards both TCP and UDP); ports can be lists / ranges: 47998-48000,48010
+custhub expose sunshine && custhub forward sunshine A-8 --lan   # Full game streaming set (Moonlight to Sunshine on A-8): TCP 47984,47989,48010 + UDP 47998-48000,48002,48010
 ```
 
-**每台机器一组地址（双栈，不分主次）**：`forward` 默认同时听两个地址，IPv4 `127.a.b.1` 和 IPv6 `fdXX:XXXX:XXXX:XXXX::1`，都是那台机器专属的，每台客户端算出来都一样（`custhub forward ip` 查）。所以同一个端口可以同时转给好几台（A-8 和 A-10 都开 Sunshine 的 47989 也不冲突），串流软件这类只认 IP 的填这个地址就行。
-- 号段：每台机器一段，IPv4 `127.a.b.0/24`（起点由公钥算，被名单里排在前面的机器占了就往后挪）、IPv6 一个 `/64`（直接由公钥算）。`.1` / `::1` 是机器自己。
-- 局域网设备：那台机器 `expose` 一个局域网设备时给它发号（2、3…，记在它 conf 的 `lanid` 行，发了不变、删了不回收），访客开转发时问它要（凭这个设备的 port 通行证，对方要在线），听 `127.a.b.N` 和 `…::N`（两边写成同样的数字）。
-- 回环网卡：不装虚拟网卡，只在系统自带的回环网卡上加地址。Linux、Windows 的 `127.x` 本来就能用，IPv6 地址由守护自己加（root / 系统账号；每次开机重加）；macOS 两样都要加别名：开转发时在终端问一次本机密码，之后开机自动加（`/Library/LaunchDaemons/com.custhub.lo.<地址>.plist`）。哪个地址开不了，列表里写原因（`custhub forward ip` 补）。
-- 本地写 `IP:端口` 只听指定的那个地址（如 `127.0.0.1:8080`、`[::1]:8080`）；`--lan` 听所有地址（`0.0.0.0` 和 `::`），给手机等别的设备用，这时同一端口只能转给一台。
+**One set of addresses per machine (dual stack, neither takes priority)**: By default, `forward` listens on both an IPv4 address, `127.a.b.1`, and an IPv6 address, `fdXX:XXXX:XXXX:XXXX::1`. Both are unique to that machine, and every client calculates the same addresses (check with `custhub forward ip`). This lets you forward the same port to several machines at once (A-8 and A-10 can both expose Sunshine port 47989 without a conflict). For software that only accepts an IP address, such as game streaming clients, just enter the machine's address.
+- Address ranges: Each machine gets an IPv4 `127.a.b.0/24` subnet (the starting point is calculated from its public key and moves forward if a machine earlier in the member list already occupies it) and an IPv6 `/64` subnet (calculated directly from its public key). `.1` / `::1` belongs to the machine itself.
+- LAN devices: When a machine uses `expose` to expose a LAN device, it assigns the device a number (2, 3… recorded on the `lanid` line in its conf file; the number never changes and is never reused after deletion). When setting up a forward, the guest requests the number from that machine (which must be online, and the guest must have a port pass for the device) and listens on `127.a.b.N` and `…::N` (write the same digits in both addresses).
+- Loopback interface: No virtual network adapter is installed. Addresses are added to the system's built-in loopback interface. On Linux and Windows, `127.x` addresses already work, and the daemon adds the IPv6 addresses itself (running as root / SYSTEM, re-adding them at every boot). On macOS, both address types require aliases. When you set up a forward, the terminal prompts you once for your password on this machine. The aliases are then added automatically at boot (`/Library/LaunchDaemons/com.custhub.lo.<address>.plist`). If an address cannot be used, the list shows why (run `custhub forward ip` to add missing addresses).
+- Specifying a local `IP:port` makes the forward listen only on that address (e.g. `127.0.0.1:8080` or `[::1]:8080`). `--lan` listens on all addresses (`0.0.0.0` and `::`) so other devices such as phones can use the forward. In this mode, each port can be forwarded to only one machine.
 
-流量自动走最好的路：IPv6 直连、打洞、UDP，都不行就经可达节点中转（端到端加密，中转看不到内容）。每条连接都带访客的通行证，服务是 `port:<端口>` 或 `port:<局域网IP:端口>`（`port:*` 都行；同一个端口 TCP、UDP 用同一张证、同一条 expose），没有就被拒。开放和转发都写进 conf（`allow`、`forward` 行）。
+Traffic automatically takes the best available path: a direct IPv6 link, punching, or UDP. If all fail, a reachable node relays the traffic (end-to-end encryption prevents the relay from reading the contents). Every connection carries the guest's pass for the service `port:<port>` or `port:<LAN-IP:port>` (`port:*` covers both; TCP and UDP on the same port share one pass and one `expose` entry). Connections without a valid pass are refused. Both exposed services and forwards are saved in the conf file (`allow` and `forward` lines).
 
-UDP：本地每个客户端（源 IP:端口）一个会话，一个数据报原样送到对方（不拆不合；隧道自己分段重组，大包不受路径 MTU 限制，最大 65400 字节，更大的丢掉）。不排队：隧道跟不上就丢包并计数（实时流宁丢不迟），`custhub forward` 列表里看会话数和丢包数。每条转发最多 16 个客户端，空闲 60 秒两头回收。隧道本身是可靠传输（TCP / KCP），线路丢包时表现为延迟抖动而不是丢包。对方要 0.3.68 以上（功能 `udpfwd`），旧版本列表里会写明“对方版本不支持 UDP 转发”。
+UDP: Each local client (source IP:port) gets one session. Each datagram reaches the other end intact (no splitting or merging at the datagram level; the tunnel handles fragmentation and reassembly internally, so large datagrams are independent of the path MTU, up to 65400 bytes; larger datagrams are dropped). There is no queue. If the tunnel cannot keep up, packets are dropped and counted (for real-time streams, dropping packets is preferable to delaying them). The `custhub forward` list shows session and packet drop counts. Each forward supports up to 16 clients, and both ends release idle sessions after 60 seconds. The tunnel itself uses reliable transport (TCP / KCP), so packet loss on the network appears as latency jitter rather than packet loss. The remote machine must run version 0.3.68 or later (feature `udpfwd`). For older versions, the list shows “the remote version does not support UDP forwarding (udpfwd), waiting for its upgrade”.
 
-### 传文件
+### File transfers
 
 ```sh
-custhub send 本机文件 A-2 对方路径                   # 对方路径是已有目录或以 / \ 结尾, 就放进去、用原文件名
-custhub pull 本机路径 A-2 对方文件                   # 本机路径是目录就放进去
+custhub send local-file A-2 remote-path              # If the remote path is an existing directory or ends in / or \, save the file there under its original name
+custhub pull local-path A-2 remote-file              # If the local path is a directory, save the file there
 ```
 
-本机路径永远在前，对方在后。通行证里有 `file` 或 `sh` 都行。支持中文和空格路径。传完按 BLAKE2b 核对整个文件，对不上就丢弃。传到一半断了会在同一次调用里自动重连、按对方已收到的部分接着传（连续 6 次一点进度都没有才放弃，`--json` 里 `reconnects` 是重连次数）；放弃后再执行同一条命令也会接着传（没收完的部分存为 `目标.<哈希前 8 位>.custhub-part`）。一次传一个文件。
+The local path always comes first, followed by the remote machine and path. A pass with either `file` or `sh` works. Paths containing Chinese characters and spaces are supported. Once the transfer completes, custhub verifies the entire file using BLAKE2b and discards it if the hashes don't match. If the connection drops mid-transfer, custhub automatically reconnects within the same invocation and resumes from the point the receiver reached (it gives up only after 6 consecutive attempts with no progress; `reconnects` in the `--json` output is the number of reconnection attempts). Even after custhub gives up, running the same command again resumes the transfer (the partial file is saved as `destination.<first 8 characters of the hash>.custhub-part`). Transfers are limited to one file at a time.
 
-### 看状况、测速、排查
+### Check status, test speed, and troubleshoot
 
 ```sh
-custhub ping A-2                                     # 到它的各条直连(TCP IPv4 / IPv6、UDP)和延迟, 标出正在走的那条
-custhub netcheck [A-2] [--json]                      # 网络状况: 地址、TCP / UDP 入站、UPnP、IPv6、打洞、NAT 类型、各直连延迟
-custhub bench A-2 [秒] [--via-relay]                 # 上传、下载速度(走平常的加密流; 要 sh 通行证; 没有直连默认不测)
-custhub log [A-2] [--grep 关键字] [--lines N]        # 日志; 不给名字是本机
+custhub ping A-2                                     # All direct links to A-2 (TCP over IPv4 / IPv6, UDP) and their latencies, with the active link marked
+custhub netcheck [A-2] [--json]                      # Network status: addresses, inbound TCP / UDP, UPnP, IPv6, punching, NAT type, latency of each direct link
+custhub bench A-2 [seconds] [--via-relay]            # Upload and download speeds (uses the usual encrypted stream; requires an sh pass; skips the test by default if there is no direct link)
+custhub log [A-2] [--grep keyword] [--lines N]       # Logs; omit the name for this machine
 ```
 
-看别的机器的 `netcheck`、`log` 是只读的，通行证里有 `info` 或 `sh` 都行。`bench` 只在有直连时测：经别的机器中转测出来的是中转那台的带宽，还会占它的上行（它可能是客户的机器），一定要测加 `--via-relay`。
+Running `netcheck` or `log` on another machine is read-only. A pass with either `info` or `sh` is sufficient. By default, `bench` only runs when there is a direct link. Testing through a relay measures the relay's bandwidth and uses its uplink (the relay could be a customer's machine). To run the test anyway, add `--via-relay`.
 
-**访问日志**：每台机器的日志里，每条放进来的连接记一行 `访问 开始`（谁、开什么、直连还是经谁中转）、一行 `访问 结束`（多少秒、收发多少字节），被拒的记 `访问 拒绝`（原因）。`custhub log A-2 --grep 访问` 就是谁什么时候用了 A-2 的什么。日志超过 1MB 换到 `.1`（只留一份旧的），守护不重启也照换。
+**Access logs**: Each machine logs two lines for every accepted connection: `access start` (who connected, what they opened, and whether the link was direct or which machine relayed it) and `access end` (duration in seconds and bytes sent and received). Rejected connections are logged as `access denied` with the reason. Run `custhub log A-2 --grep access` to see who used what on A-2 and when. When the log exceeds 1 MB, it rotates to `.1` (only one previous log is kept). Rotation works without restarting the daemon.
 
-`ping`、`netcheck`、`bench`、`send`、`pull`、`inventory`、`exec` 都能加 `--json`。
+`ping`, `netcheck`, `bench`, `send`, `pull`, `inventory`, and `exec` all support `--json`.
 
-### 等待、事件、告警
+### Waiting, Events, and Alerts
 
 ```sh
-custhub wait A-2 version 0.3.49 [--timeout 秒]       # 等到条件成立: online offline reachable direct version; 超时返回 4
-custhub watch [--json] [--notify]                    # 持续看事件: 上线、离线、版本、能力、直连
-custhub alerts on | off | status                     # 这台电脑、当前用户: 登录时自动在后台 watch --notify
+custhub wait A-2 version 0.3.49 [--timeout seconds]  # Wait for a condition: online offline reachable direct version; return 4 on timeout
+custhub watch [--json] [--notify]                    # Continuously monitor events: machines coming online or going offline, version changes, capability changes, and direct connections
+custhub alerts on | off | status                     # For the current user on this machine: automatically run watch --notify in the background at login
 ```
 
-告警只提醒三件事：离线满 10 分钟、版本落后网里最新的满 30 分钟、能力变差。谁管机器谁开。登录自启动用系统自带的方式（Mac 登录项、Windows 登录时的计划任务、Linux 桌面自启动），通知也是（Mac 通知中心、Windows 10/11 系统通知、Linux notify-send；Win7 没有系统通知）。终端界面的提示行也显示告警。
+Alerts cover only three conditions: a machine has been offline for 10 minutes, its version has been behind the latest on the network for 30 minutes, or its capability has dropped. Whoever manages the machines should enable alerts. Automatic startup at login uses native OS mechanisms (Mac Login Items, Windows scheduled tasks triggered at login, Linux desktop autostart), as do notifications (Mac Notification Center, Windows 10/11 system notifications, Linux notify-send; Windows 7 has no system notifications). Alerts also appear on the message line in the terminal interface.
 
-### 终端界面
+### Terminal interface
 
-直接敲 `custhub`：机器列表（在线没有、版本、能力、直连还是经哪台转、TCP / UDP），选中按 Enter 开 shell，`v` 看本机通行证，`i` 装别人发来的通行证，`e` 改选中这台的外号，`f` 看本机的转发、开放和各台的转发地址（选中一台时详情里也有它的外号和地址）。按 `u` 解锁主钥匙后多出管理功能：`a` 批准待接入的机器、`s` 签通行证、`n` 新机器的一行接入命令、`d` 移出名单、`l` 上锁。
+Run `custhub` to see the machine list (online status, version, capabilities, direct connection or which machine acts as the relay, TCP / UDP). Select a machine and press Enter to open a shell, `v` to view passes on this machine, `i` to install a pass someone sent you, `e` to edit the selected machine's aliases, or `f` to view forwards and open ports on this machine and the forwarding addresses of all machines (the selected machine's details also show its aliases and addresses). Press `u` to unlock the master key and enable admin functions: `a` to approve a machine waiting to join, `s` to sign a pass, `n` to get a one-line join command for a new machine, `d` to remove a machine from the member list, or `l` to lock the master key.
 
-### 给 AI 用
+### For AI agents
 
-说明书在 `skills/custhub/SKILL.md`（Claude Code 的 skill 格式，其他 AI 也能当说明书读）：先 `inventory --json` 看全局，用 `exec` 而不是往终端里灌按键，被拒时请人签通行证。
+The instructions are in `skills/custhub/SKILL.md` (in Claude Code skill format, but other AI agents can read them too). Start with `inventory --json` to get an overview, use `exec` instead of sending keystrokes to the terminal, and ask a human to sign a pass if access is denied.
 
-## 接入的细节
+## Joining the network in detail
 
-**从网里的机器装（Win7 也行）**：管理员跑 `custhub line`（或界面里按 `n`）得到一行命令，地址是网里一台**局域网内外都连得到**的机器。每台可达机器定期用自己的对外地址给自己下一次接入脚本（回环自测，`custhub netcheck` 里看结果）：外面连得进来是别的机器测的，局域网里连得到靠这一下——路由器没开回流（hairpin）时，和它同一局域网的新机器连它的公网地址不通，它就不进接入命令。一台都没通过才退回只从外面测通的，第一行写明同一局域网的用不了：
+**Installing from a machine on the network (works on Win7 too)**: The administrator runs `custhub line` (or presses `n` in the interface) to get a one-line command that uses the address of a machine on the network **reachable from both inside and outside the LAN**. Each reachable machine periodically fetches the join script from its own public address (a loopback self-test; see `custhub netcheck` for the results). Other machines test whether they can connect from outside the LAN. The self-test checks whether the address also works from inside the LAN. If the router does not support NAT loopback (hairpinning) or has it disabled, new machines on the same LAN cannot reach the machine at its public address, so custhub leaves it out of the join command. Only if no machine passes the self-test does custhub fall back to one that works from outside only. The first line warns that machines on the same LAN cannot use this command:
 
 ```
 powershell -c "start powershell -verb runas -args '-NoExit -c iex(New-Object Net.WebClient).DownloadString(''http://IP:8444/ps1'')'"; curl -fsSL http://IP:8444/sh|sh
 ```
 
-Windows 在 Win+R / cmd / PowerShell 里粘贴（弹 UAC），Mac / Linux 在终端里粘贴。每台机器都缓存最新版的全部发布物（各平台程序、接入脚本、源码，清单由主钥匙签名），在监听端口上用只读 HTTP 照 GitHub Release 的路径发出去，所以连不了 GitHub HTTPS 的机器也能装。注意普通 HTTP 不防半路调包：接入脚本会按清单核对程序的 sha512，但脚本本身没有校验。
+On Windows, paste the command into Win+R / cmd / PowerShell (a UAC prompt appears). On Mac / Linux, paste it into a terminal. Every machine caches all artifacts from the latest release (binaries for all platforms, join scripts, and source code, with a manifest signed by the master key) and serves them over read-only HTTP on its listening port using the same paths as the GitHub Release. This lets machines install custhub even if they cannot reach GitHub over HTTPS. Note that plain HTTP does not protect against tampering in transit. The join script checks the binary's sha512 hash against the manifest, but the script itself is not verified.
 
-**装了什么**：接入脚本下载本平台程序（GitHub 连不上时走镜像），按发布清单核对 sha512，装进系统目录、注册成系统服务，向网里报到。`custhub` 命令加进 PATH（Linux / macOS `/usr/local/bin`，OpenWrt `/usr/bin`，用户模式 `~/.local/bin`，Windows 把安装目录加进系统 PATH）。
+**What gets installed**: The join script downloads the binary for this platform (using a mirror if GitHub is unreachable), checks its sha512 hash against the release manifest, installs it in a system directory, registers it as a system service, and checks in with the network. The `custhub` command is added to PATH (Linux / macOS `/usr/local/bin`, OpenWrt `/usr/bin`, user mode `~/.local/bin`; on Windows, the installation directory is added to the system PATH).
 
-**本机谁能用**：跑接入的账号（用 sudo 时是 sudo 之前的账号）加进本机的 `custhub` 用户组，重新登录后不用 sudo 就能 `sh / connect / ls / pass`。别的账号用 `sudo custhub user add <账号>` 加（`user del` 移出，`user ls` 列出）。组里的账号碰不到节点钥匙，但能用本机的通行证进别的机器，只加可信的人。`join`、`remove`、`user`、`key` 要 root，不是 root 时自动换成 sudo（Windows 上提示用管理员终端）。
+**Who can use custhub on this machine**: The account that runs the join command (the original account when using sudo) is added to the local `custhub` group. After logging in again, that account can run `sh / connect / ls / pass` without sudo. Add other accounts with `sudo custhub user add <account>` (use `user del` to remove them and `user ls` to list them). Accounts in the group cannot access the node key, but they can use this machine's passes to access other machines. Add trusted people only. `join`, `remove`, `user`, and `key` require root. If you are not root, custhub automatically uses sudo (on Windows, it prompts you to use a terminal opened with "Run as administrator").
 
-**安卓**：在 `adb shell` 里跑接入命令（不要 root，装在 `/data/local/tmp/custhub`，以 adb 身份运行，默认 `relay off`、`upnp off`）。拿得到 root 且有 `/data/adb/service.d`（Magisk 等）就自动放一个开机脚本，开机起、挂了拉起；没有 root 的会说明重启后不会自己回来。老版本装的，升级后守护自己补上。
+**Android**: Run the join command in `adb shell` (no root required; custhub installs in `/data/local/tmp/custhub`, runs as the adb user, and defaults to `relay off` and `upnp off`). If root access is available and `/data/adb/service.d` exists (Magisk or similar), custhub automatically installs a startup script that starts custhub at boot and restarts it if it crashes. Without root, custhub warns that it will not come back after the phone restarts. For installations made with an older version, the daemon adds the startup script automatically after an upgrade.
 
-**卸载**：`custhub remove`（服务、PATH、安装目录一起撤）。
+**Uninstalling**: `custhub remove` (removes the service, PATH entry, and installation directory together).
 
-## 管理员
+## Administrators
 
-管理员自己的电脑用**用户模式**装（装在 `~/.custhub`，用自己账号的登录项跑，不要 root）：
+On your own computer, install custhub in **user mode** (installs in `~/.custhub`, runs from your own login items, no root required):
 
 ```sh
 custhub join --user --github <owner>/<repo>
@@ -171,164 +173,192 @@ custhub join --user --github <owner>/<repo>
 
 ```sh
 custhub key unlock | lock | status
-custhub key pending                                  # 待批准的机器, 带接入码
-custhub key approve R44-CQP [名字]                   # 批准; 不给名字就自动编号(对方机器名记进备注)
-custhub key rename A-3 office-pc                     # 改名(编号不会再分给别人)
-custhub key remove office-pc                         # 移出名单
-custhub key pass --to A-2,A-7 [--for 人] [--svc "sh file port:3389 info"] [--hours 2]
-custhub key pass --to A-2 --for li --cmd "systemctl restart cups"     # 限定命令: 进 shell 只能跑这一条
-custhub key pass --to A-2 --for li --svc drop --path /srv/inbox      # 投递箱: 只能往这个目录放新文件
-custhub line                                         # 新机器的一行接入命令
+custhub key pending                                  # Machines waiting for approval, with join codes
+custhub key approve R44-CQP [name]                   # Approve; omit the name for automatic numbering (the remote host name is saved in the notes)
+custhub key rename A-3 office-pc                     # Rename (the number will never be reassigned)
+custhub key remove office-pc                         # Remove from the member list
+custhub key pass --to A-2,A-7 [--for name] [--svc "sh file port:3389 info"] [--hours 2]
+custhub key pass --to A-2 --for sam --cmd "systemctl restart cups"    # Restricted command: the shell may only run this command
+custhub key pass --to A-2 --for sam --svc drop --path /srv/inbox     # Drop box: only new files may be uploaded to this directory
+custhub line                                         # One-line join command for a new machine
 ```
 
-**给工程师开权限**：
+**Granting access to an engineer**:
 
-1. 工程师电脑照常接入（自己的 Mac 建议用户模式：`curl … | CUSTHUB_JOIN_ARGS=--user sh`），把接入码给管理员。
-2. 管理员：`custhub key approve <接入码> zhang`，再 `custhub key pass --for zhang --to web1,web2 --hours 8`，把得到的 `zhang.pass` 发给工程师。
-3. 工程师：`custhub pass zhang.pass`，然后 `custhub sh web1`。`custhub pass` 不带参数列出本机的通行证和剩余时间。
+1. The engineer joins the network as usual (user mode is recommended on a personal Mac: `curl … | CUSTHUB_JOIN_ARGS=--user sh`) and gives the join code to the administrator.
+2. The administrator runs `custhub key approve <join code> alex`, then `custhub key pass --for alex --to web1,web2 --hours 8`, and sends the resulting `alex.pass` file to the engineer.
+3. The engineer runs `custhub pass alex.pass`, then `custhub sh web1`. Running `custhub pass` without arguments lists the passes on this machine and the time remaining on each.
 
-通行证里的服务：`sh`（终端、跑命令、测速）、`file`（传文件）、`info`（只读看网络状况和日志）、`port:N`（接本机端口）。`sh` 包含 `file` 和 `info`。默认 2 小时，时长不设上限（`--hours 0` = 永久）。
+Services available in a pass: `sh` (terminal access, command execution, speed tests), `file` (file transfers), `info` (read-only access to network status and logs), and `port:N` (access to a port on this machine). `sh` includes `file` and `info`. Passes default to 2 hours, with no upper limit on duration (`--hours 0` = permanent).
 
-**收窄**（给不需要全权的人）：
+**Restricting access** (for people who don't need full access):
 
-- `cmd`（`--cmd "命令"`）：进 shell 只能跑通行证里这一条，对方要什么命令、要交互都一样，像 OpenSSH 的 ForceCommand。不含传文件、看日志、测速。
-- `file` + `--path 目录`：传文件只能在这个目录里（符号链接、`..` 解开后还要在里面）；相对路径按这个目录算，拿证的人不用知道它在对方机器上的绝对位置。
-- `drop` + `--path 目录`：投递箱，只能往目录里放新文件，不能取、不能覆盖。客户要把文件交给你，就给客户的机器签一张 `drop`。
+- `cmd` (`--cmd "command"`): The shell runs only the command specified in the pass, regardless of which command the user requests or whether they request an interactive session. This works like OpenSSH's ForceCommand. It does not include file transfers, log access, or speed tests.
+- `file` + `--path dir`: File transfers are restricted to this directory (paths must still be inside it after resolving symbolic links and `..`). Relative paths are resolved from this directory, so the pass holder doesn't need to know its absolute path on the remote machine.
+- `drop` + `--path dir`: A drop box that only allows new files to be uploaded to the directory. Files cannot be downloaded or overwritten. If a customer needs to send you files, sign a `drop` pass for the customer's machine.
 
-收窄的通行证里多了 `cmd` / `dir` 行，老版本不认、整张拒，所以不会在老机器上变成全权。签的时候 svc 里同时有 `sh` 会提示：能进 shell 就能碰全盘，限定目录只是摆设。
+Restricted passes contain additional `cmd` / `dir` lines. Older versions don't recognize these lines and reject the entire pass, so a restricted pass cannot grant full access on an older machine. If `svc` also contains `sh`, you'll see a warning when signing the pass: a shell reaches the whole disk, so `--path` restricts nothing.
 
-### 第一次建网
+### Setting up the network for the first time
 
-1. `custhub key unlock`：还没有节点时会打印由口令推出的主公钥。
-2. 每台准备当种子的机器（有公网地址的服务器）上 `custhub keygen /opt/custhub/node`，管理电脑上 `custhub keygen ~/.custhub/node`，记下公钥。
-3. 写第一份名单正文，签名，出种子：
+1. Run `custhub key unlock`. If there are no nodes yet, it prints the master public key derived from the passphrase.
+2. Run `custhub keygen /opt/custhub/node` on each machine that will serve as a seed (a server with a public address) and `custhub keygen ~/.custhub/node` on the admin computer. Record the public keys.
+3. Write the initial member list, sign it, and generate the seed:
    ```
    custhub-mesh-trust 1
-   node  seed1 <公钥> <公网地址>:8444
-   node  admin <公钥>
+   node  seed1 <public-key> <public-address>:8444
+   node  admin <public-key>
    --end--
    ```
    ```sh
-   custhub key sign-trust 正文 --master "ssh-ed25519 AAAA…" --out trust
+   custhub key sign-trust content --master "ssh-ed25519 AAAA…" --out trust
    custhub key seed --trust trust --master "ssh-ed25519 AAAA…" --github <owner>/<repo> --out custhub3.seed
    ```
-4. 发版（见「开发」），然后种子机器、管理电脑照常接入。种子机器要在防火墙 / 安全组放行 TCP 和 UDP 8444。
+4. Publish a release (see “Development”), then join the seed machines and the admin computer to the network as usual. Allow both TCP and UDP on port 8444 in the firewall / security group for each seed machine.
 
-名单里的地址只在第一次建网时用（老写法 `relay <名字> <公钥> <地址>` 照样认）。之后名单只管谁是成员，每次改名单都会顺手去掉这些地址。
+Addresses in the member list are used only during initial network setup (the legacy syntax `relay <name> <public-key> <address>` is still supported). After that, the member list determines membership only. Each update to the member list automatically removes these addresses.
 
-## 原理
+## How It Works
 
-### 找人：可达、地址簿、种子
+### Finding peers: reachability, the address book, and seeds
 
-- **可达**由各台机器自己判断：回连自检通过，再过观察期（默认 5 分钟，期间每分钟回连测一次，中途不通就从头算），就在**位置记录**里声明。能用 UPnP 时自动在路由器上开端口；同一局域网里多台都要用 8444 时自动顺延，不会撞。
-- **地址簿**（节点目录下的 `peers`）：每台把见过的可达地址记下来，重启后靠它找人。上次就可达的机器重启后免观察期；观察期中重启（比如升级），已观察的时长接着算（`obs`）。
-- **种子**：发出去的种子附上地址簿里的可达地址（`hint` 行），新机器接入后记进自己的地址簿。地址错了不要紧，握手时核对公钥。一台机器谁都连不上超过 1 分钟时，自己去发布源取最新的 `custhub3.seed`。
-- 「可达」只用在一件事上：新机器第一次接触网时找得到它。别的协助（中转、查映射、接待报到、接待访客）每个节点都能做。
+- **Reachability** is determined by each machine independently. Once it passes a connect-back test and completes the observation period (5 minutes by default, with a connect-back test every minute and the timer resetting on any failure), it declares itself reachable in its **position record**. When UPnP is available, it automatically opens a port on the router. If multiple machines on the same LAN need port 8444, they automatically try successive ports to avoid conflicts.
+- **Address book** (`peers` in the node directory): Each machine records the reachable addresses it has seen and uses them to find peers after a restart. Machines that were reachable before a restart skip the observation period. If a machine restarts during the observation period (for example, during an upgrade), it resumes where it left off (`obs`).
+- **Seed**: Seeds distributed to new machines include reachable addresses from the address book (`hint` lines). Once a new machine joins, it saves these addresses in its own address book. Incorrect addresses are harmless because public keys are verified during the handshake. If a machine cannot connect to any peer for more than 1 minute, it automatically fetches the latest `custhub3.seed` from the publication source.
+- Being reachable serves just one purpose: allowing new machines to find a node when they first contact the network. Every node can provide other forms of assistance (relaying traffic, checking mappings, handling check-ins, and accepting guests).
 
-### 直连：局域网、打洞、UDP、双栈
+### Direct connections: LAN, punching, UDP, and dual stack
 
-能直连就直连，连不上才经别的机器中转。规则对所有机器一样，没有特例。
+Machines connect directly whenever possible and use another machine as a relay only when a direct connection fails. The same rules apply to every machine, without exception.
 
-- **局域网直连**：监听所有地址的机器把自己各个局域网 IPv4 地址写进位置记录（`端点=`），别的机器把它和公网地址一起轮流试，通了就留下。同一局域网的机器自然走局域网。只有局域网端点、对方又不可达时，重试间隔放长到 1 分钟。
-- **TCP 打洞**：两台都连不进来时，各自用固定的打洞端口（监听端口 + 10）去问两台不同的成员「我在公网上是什么地址」（STUN，`/whoami`），两次一样才写进位置记录（`打洞=`），不一样就是对称型 NAT，不报。双方都有打洞端点时，在同一个时间窗里（每 15 秒的前 6 秒）每秒互拨，握手包交错时两边 NAT 都开了口，合成一条 TCP。公钥小的一方当 Noise 发起方。
-- **NAT 类型**：开着监听的用固定端口「监听端口 + 2」（本机防火墙自动放行，否则会被自己的防火墙挡成「端口受限」），不监听的另开一个临时端口（都和 UDP 链路那个分开，那个跟所有成员都打过招呼），问两台公网 IP 不同的可达节点自己的映射，不一样就是对称型；一样再请人往这个映射发带暗号的包测「谁发的进得来」：一台从没联系过的机器发进来了 = 全锥，只有问过的可达节点换个端口发进得来 = 地址受限锥，都进不来 = 端口受限锥。对称型再测端口分配规律：一口气开 5 个临时端口按顺序问同一台可达节点，看 NAT 依次分的公网端口是保留本地端口、顺序（步长固定，能预测）、大致顺序（有别的连接插队）还是随机（报样本落在的端口段）；两台可达节点看到的出口 IP 都不一样时提示「疑似走了代理或多条线路分流」。只在真收到包时往「更开放」判，没测到全锥 10 分钟后再测，测到了 30 分钟复查，网络变了马上重测。结果写进位置记录（`|n=`），`netcheck` 说人话，`inventory` 的能力栏跟在后面，比如 `IPv6(全锥)`。
-- **映射公网（全锥自动当公网）**：判为全锥、又没有固定公网 IPv4 的节点（比如电信 CGNAT 后面的路由器），从打洞端口（监听端口 + 10）挂一条到可达节点的长连接，让运营商 NAT 一直记着这个映射；同一端口同时监听（端口复用，本机防火墙自动放行）。每分钟经这条链路问一次「你看我是什么地址」= 当前入口；入口新出现或变了，马上请一台直连着的成员按这个地址拨回来（Noise 握手证明连到的是本机），通了就在位置记录里报成可达地址，带 `|m=1`（映射，会变），沿链路几秒传遍全网，别人照常拨它直连，它也能替别人中转。重拨 / 换 IP：保映射的链路断了马上换一台重拨，问到新入口、验证、重发；入口超过 150 秒没确认、验证不通、不再是全锥，就马上不报。能力栏区分固定和映射：`公网` / `公网(映射)`、`双栈` / `双栈(映射)`；`netcheck` 有「映射入口」一行（当前入口、几秒前确认、几分钟前回连验证过）。替代 NATMap。
-- **DHT 兜底（赋能不依赖）**：有入口（固定公网 / 映射公网 / IPv6 可达）的节点把入口签名后放进 BitTorrent 主线 DHT（BEP44 可变记录：键就是节点的 ed25519 公钥，salt `custhub`，值 `custhub1 v4=… m=… v6=… t=…`）。入口变了马上发（seq = 当前秒），没变 45 分钟续一次（DHT 里约 2 小时过期），入口没了发一条空的盖掉旧的。本机孤立（一分钟没有任何链路）时轮流从 DHT 查名单里成员的入口，签名用名单里的公钥验、超过 3 小时的不用，查到就记进地址簿去拨。只做客户端（查询带 `ro=1`），引导节点是 BT 社区的公共路由节点（域名被污染时用内置 IP），回过话的节点存进 `<目录>/dht.nodes` 下次直接用；SHA1 / bencode 自己写，不引库。custhub 只是搬运和缓存，网络里的位置记录照旧是主路。`custhub dht` 看发布状态，`custhub dht get <名字>` 直接从 DHT 查，`custhub dht selftest` 用临时钥匙放一条再取回来看通不通。
-- **DNS TXT 兜底（赋能不依赖）**：孤立时去 GitHub 取种子、查 DHT 之外，再查一个自己域名的 TXT。管理员把几台**固定公网 IP** 的节点放进去，每台一条 `custhub1 <节点公钥> <IPv4:端口>`（`custhub dns` 打印建议的记录；映射入口会变，不放）。记录不签名：它只是候选地址，拨过去握手时核对公钥，假的连不上。域名由种子的 `dns` 行带下去（`custhub key seed --dns <域名>`，或在可达节点的 conf 里加 `dnsseed <域名>`，网内发的种子就带上），接入时写进 conf 的 `dnsseed`。DNS 报文自己拼、走 UDP，不引库；解析器用系统的（`/etc/resolv.conf`、Windows 网卡设置），conf `dns_server IP[:端口]` 可指定。孤立时每 2 分钟查一次，连上了就不查。
-- **UDP 链路（热备）**：每台在 TCP 监听的同一个端口号上开 UDP，和每个在线成员都挂一条 UDP 链路，里面跑 KCP（`vendor/ikcp.c`，流模式，MTU 1200）上的同一套 Noise 握手和帧。地址轮流试局域网端点、可达地址、UDP 打洞端点。平时流量走 TCP，TCP 断了新流量马上落到 UDP，不用重新拨号。UPnP 同时映射 UDP，并请一台不在同一局域网的成员发带暗号的包验证，收到了才报「UDP 入站开着」，每 10 分钟复查。
-- **双栈热备**：本机有公网 IPv6 时同时监听 IPv4 和 IPv6，两种地址分开做自检、分开算可达。对方两种都通时两条链路都挂着，新流量优先走 IPv6，断了马上落到 IPv4。声明的是网卡上的固定 IPv6 地址，不用临时地址。Windows 启动时在防火墙里放行自己。conf 可用 `listen6` / `announce6` 指定。
-- **经 HTTP 代理外连**：有的机器只能经代理上网（公司网、只放行代理的防火墙）。conf 里有 `proxy 主机:端口` 时，到某台成员的直拨连续失败 2 次，就改经代理拨（HTTP `CONNECT`），之后直拨和代理轮流试，网络好了会回到直拨。代理只是一条管道，里面照样是端到端的 Noise，代理看不到内容。经代理的链路看不出本机真实出口，不拿来查映射、判 NAT、打洞。只支持不解开 TLS 的普通 HTTP 代理（Clash / mihomo 的 HTTP 入口、Squid、大多数公司代理）；会解开 TLS 检查内容的代理不支持（那要自带 TLS，违背"密码学只用 Monocypher"）。`custhub join` 时自动探测装的人在用的代理（`HTTPS_PROXY` / `HTTP_PROXY`；Windows 再看当前用户的系统代理）写进 conf 并提示；`--proxy 主机:端口` 指定，`--proxy off` 不用。注意 `sudo` 默认会清掉代理环境变量，这时用 `--proxy`。
-- **中转**：没有直连时，对方直连着的成员里本机也直连着谁，就挑延迟最低的那台经它转，它可不可达都行。转发的流里再套一层端到端加密，转发的机器只看得到谁连谁。
+- **Direct LAN connections**: A machine listening on all addresses writes all its LAN IPv4 addresses to its position record (`endpoint=`). Other machines try these addresses in rotation with its public addresses and keep whichever ones work. Machines on the same LAN naturally communicate over the LAN. If only LAN endpoints are available and the other machine is unreachable, the retry interval increases to 1 minute.
+- **TCP punching**: When neither machine accepts inbound connections, each uses its fixed punch port (listening port + 10) to ask two different members what its public address is (STUN, `/whoami`). It writes the address to its position record (`punch=`) only if both answers match. Different answers indicate symmetric NAT, so it advertises nothing. When both machines have punch endpoints, they dial each other once per second during the same time window (the first 6 seconds of every 15-second interval). As the handshake packets cross, both NATs open up, establishing a single TCP connection. The machine with the smaller public key acts as the Noise initiator.
+- **NAT type**: Machines with a listener use a fixed port (listening port + 2). The local firewall automatically allows traffic on this port to prevent the firewall itself from causing a false `port-restricted` result. Machines without a listener open a temporary port. Both use a port separate from the UDP link port, which has already communicated with every member. Each machine asks two reachable nodes with different public IPs what mapping they see. Different mappings indicate symmetric NAT. If the mappings match, the machine asks others to send packets containing a secret token to the mapping to determine whose packets get through. If a machine it has never contacted gets through, the NAT is full cone. If only a reachable node it queried can get through from a different port, the NAT is address-restricted cone. If neither gets through, the NAT is port-restricted cone. For symmetric NAT, the machine also tests the port allocation pattern. It opens 5 temporary ports in quick succession and queries the same reachable node from each in turn to determine whether the NAT preserves local ports, assigns public ports sequentially (a fixed, predictable increment), roughly sequentially (other connections intervene), or randomly (reports the port range containing the samples). If the two reachable nodes see different public IPs, it reports "probably a proxy or several uplinks". A machine classifies its NAT as more open only when it actually receives a packet. It retests after 10 minutes if it does not detect full cone NAT, after 30 minutes if it does, and immediately whenever the network changes. The result goes into the position record (`|n=`). `netcheck` explains it in plain English, and `inventory` appends it to the capabilities column, for example `IPv6(full cone)`.
+- **Mapped public addresses (full cone NAT automatically counts as public)**: A node classified as full cone that has no fixed public IPv4 address (for example, a router behind an ISP's CGNAT) maintains a persistent connection from its punch port (listening port + 10) to a reachable node so the ISP's NAT keeps the mapping. It also listens on the same port using port reuse, and the local firewall automatically allows traffic on that port. Once a minute, it asks the reachable node over this link what address it sees. That address is the current entry. Whenever an entry first appears or changes, the node immediately asks a directly connected member to dial back at that address. A Noise handshake proves that the connection reaches this machine. If the connect-back test succeeds, the node advertises the entry as a reachable address in its position record, marked `|m=1` (mapped, subject to change). The record propagates across the entire network over existing links within seconds. Other machines dial it directly as usual, and it can also relay traffic for others. Redialing / IP changes: If the link used to keep the mapping goes down, the node immediately dials another reachable node, queries the new entry, verifies it, and republishes it. It immediately stops advertising the entry if it goes unconfirmed for more than 150 seconds, verification fails, or the NAT is no longer full cone. The capabilities column distinguishes fixed and mapped addresses: `Public` / `Public (mapped)`, `Dual stack` / `Dual stack (mapped)`. `netcheck` includes a "Mapped entry" line showing the current entry, how many seconds ago it was confirmed, and how many minutes ago it passed a connect-back test. This replaces NATMap.
+- **DHT fallback (optional, no dependency)**: Nodes with an entry (fixed public IPv4, mapped public IPv4, or reachable IPv6) sign it and publish it to the BitTorrent Mainline DHT as a BEP44 mutable record. The key is the node's ed25519 public key, the salt is `custhub`, and the value is `custhub1 v4=… m=… v6=… t=…`. Nodes publish immediately when an entry changes (seq = current time in seconds), refresh unchanged entries every 45 minutes (DHT records expire after about 2 hours), and overwrite the old record with an empty one when the entry disappears. When this machine is isolated (no links for 1 minute), it looks up the entries of members on the member list in the DHT in rotation. It verifies signatures using the public keys on the member list, rejects records older than 3 hours, and adds any entries it finds to the address book for dialing. It operates only as a client (queries include `ro=1`). It bootstraps from public routing nodes run by the BitTorrent community, using built-in IPs if DNS responses are poisoned. It saves nodes that responded to `<directory>/dht.nodes` for direct use next time. SHA1 and bencode are implemented in-house with no external libraries. custhub only transports and caches these records. Position records distributed within the network remain the primary mechanism. `custhub dht` shows publication status, `custhub dht get <name>` queries the DHT directly, and `custhub dht selftest` publishes a record with a temporary key and reads it back to test connectivity.
+- **DNS TXT fallback (optional, no dependency)**: When isolated, this machine also queries TXT records on a domain you control, in addition to fetching the seed from GitHub and querying the DHT. The administrator adds several nodes with **fixed public IPs**, one record per node in the format `custhub1 <node public key> <IPv4:port>` (`custhub dns` prints suggested records. Mapped entries can change, so leave them out). The records are unsigned. They provide only candidate addresses, and the public key is checked during the handshake when dialing, so a bogus entry cannot establish a connection. The seed distributes the domain in its `dns` line (use `custhub key seed --dns <domain>`, or add `dnsseed <domain>` to a reachable node's conf so seeds issued within the network include it). When a machine joins, it saves the domain as `dnsseed` in its conf. custhub constructs DNS messages itself and sends them over UDP without external libraries. It uses the system resolvers (`/etc/resolv.conf` or Windows network adapter settings). You can specify a resolver with `dns_server IP[:port]` in the conf. It queries every 2 minutes while isolated and stops once connected.
+- **UDP links (hot standby)**: Each machine opens UDP on the same port number as its TCP listener and maintains a UDP link to every online member. Each link carries the same Noise handshake and frames over KCP (`src/vendor/ikcp.c`, stream mode, MTU 1200). Machines try LAN endpoints, reachable addresses, and UDP punch endpoints in rotation. Traffic normally goes over TCP. If TCP goes down, new traffic immediately switches to UDP without redialing. UPnP also maps UDP, and the machine asks a member outside its LAN to send a packet containing a secret token for verification. It reports "inbound UDP is open" only after receiving the packet and rechecks every 10 minutes.
+- **Dual-stack hot standby**: When this machine has a public IPv6 address, it listens on both IPv4 and IPv6, runs separate self-tests for each address family, and determines reachability independently for each. When the other machine is reachable over both, it keeps both links up. New traffic prefers IPv6 and immediately switches to IPv4 if the IPv6 link goes down. The machine advertises the network interface's stable IPv6 address and excludes temporary addresses. On Windows, custhub adds a firewall rule to allow its own traffic at startup. You can specify `listen6` / `announce6` in the conf.
+- **Outbound connections through an HTTP proxy**: Some machines can access the internet only through a proxy (corporate networks or firewalls that allow only proxy traffic). With `proxy host:port` in the conf, after 2 consecutive failed attempts to dial a member directly, the machine dials through the proxy (HTTP `CONNECT`). It then alternates between direct and proxy attempts, returning to direct connections when the network recovers. The proxy simply carries the end-to-end Noise connection and cannot see its contents. Links through a proxy do not reveal this machine's actual public address, so they are excluded from mapping queries, NAT classification, and punching. Only ordinary HTTP proxies that do not decrypt TLS are supported (Clash / mihomo HTTP listeners, Squid, and most corporate proxies). Proxies that decrypt TLS to inspect traffic are unsupported because they would require a bundled TLS implementation, violating the rule that "all cryptography must use Monocypher exclusively". During `custhub join`, custhub automatically detects the installing user's proxy (`HTTPS_PROXY` / `HTTP_PROXY`, plus the current user's system proxy settings on Windows), writes it to the conf, and notifies the user. Use `--proxy host:port` to specify a proxy or `--proxy off` to disable proxy use. Note that `sudo` clears proxy environment variables by default. Use `--proxy` in that case.
+- **Relay**: When there is no direct link, this machine selects the lowest-latency member among those directly connected to both machines and relays traffic through it. The relay itself need not be a reachable node. Each relayed stream has an additional layer of end-to-end encryption, so the relay can see only which machines are communicating.
 
-### 选路、速度、自修
+### Route selection, speed, and self-repair
 
-- **按延迟选路**：每条直连都用带时间戳的心跳测来回延迟（有流量时每 5 秒测一次）。新连接挑最近 30 秒里最低延迟的那条，偏好 IPv6 > IPv4 > UDP：IPv4 要比 IPv6 快 20ms 以上才换，UDP 要比 TCP 快 5ms 以上才换。
-- **窗口自动调整**：每条流起步给对方 256KB 在途额度，收方消费得过来就翻倍，最多 8MB，所有流合计最多多给 64MB。来回 50ms 的线路从约 5 MB/s 提到约 50 MB/s。
-- **网络变化马上重连**：每 2 秒看一次本机地址，一变就重查映射、UPnP、回连测试，重新拨号、重新挂 UDP；各条链路立刻发心跳，3 秒内没回音的关掉。
-- **UPnP 自修**：路由器说映射着、回连却不通时（比如路由器防火墙重载清掉了转发规则），删掉映射重新申请，最多 5 分钟一次。
+- **Latency-based route selection**: Each direct link uses timestamped heartbeats to measure round-trip latency (every 5 seconds when there is traffic). New connections use the link with the lowest latency measured in the last 30 seconds, with a preference for IPv6 > IPv4 > UDP. Switching to IPv4 requires it to be at least 20 ms faster than IPv6, and switching to UDP requires it to be at least 5 ms faster than TCP.
+- **Automatic window adjustment**: Each stream initially allows the peer to have 256 KB of data in flight. The window doubles as long as the receiver can keep up, up to 8 MB per stream, with a total of up to 64 MB of additional window space across all streams. On a link with a 50 ms round-trip time, throughput increases from about 5 MB/s to about 50 MB/s.
+- **Immediate reconnection on network changes**: The addresses of this machine are checked every 2 seconds. Any change triggers fresh mapping and UPnP checks, new connect-back tests, new connection attempts, and UDP rebinding. All links immediately send a heartbeat, and any link that receives no reply within 3 seconds is closed.
+- **UPnP self-repair**: If the router reports an active mapping but the connect-back test fails (for example, because a router firewall reload cleared the forwarding rules), the mapping is deleted and requested again, at most once every 5 minutes.
 
-### 升级与兼容
+### Upgrades and Compatibility
 
-- **自升级**：每台机器自己从 GitHub Release 拉签名的发布清单；网里已有新版的机器就先从网里取，取不到再去 GitHub。每台缓存最新发布物，并留一份本机上次运行的程序。换上后试用，连不上网络就自动回滚。
-- **版本号**：从 37 起是一个数（`v37`、`v38`……，每次发版 +1）；之前是三段式（0.3.70）。旧版按三段比，把 37 当 37.0.0，所以照样认得它新、会升上来。
-- **功能协商**：每台在位置记录里报自己支持哪些功能（`|f=`，`inventory --json` 的 `features`）。用某个功能前先看对方有没有，没有就当场说「对方还不支持」，不按版本号猜，新旧版本混跑也不会误判。
+- **Self-upgrade**: Each machine fetches the signed release manifest from GitHub Releases. If a machine on the network already has the new version, other machines try to fetch it from the network first and fall back to GitHub if that fails. Each machine caches the latest release artifacts and keeps a copy of the last executable it ran. After switching to the new version, it runs it on a trial basis and automatically rolls back if it cannot connect to the network.
+- **Version numbers**: Starting with 37, versions use a single number (`v37`, `v38`, etc., incremented by 1 with each release). Earlier versions used three components (0.3.70). Older versions compare all three components and treat 37 as 37.0.0, so they still recognize it as newer and upgrade to it.
+- **Feature negotiation**: Each machine advertises the features it supports in its position record (`|f=`, the `features` field in `inventory --json`). Before using a feature, custhub checks whether the remote machine supports it. If it does not, custhub immediately reports that “the remote version (%s) does not support %s yet, try again after it upgrades itself”. It never infers support from version numbers, so it identifies supported features correctly even when different versions run on the same network.
 
-## 安全模型
+## Security model
 
-- **链路**：TCP / KCP 上跑 Noise IK（X25519 / ChaCha20-Poly1305 / BLAKE2b），只收名单里的公钥。经别的机器转发的流再套一层端到端 Noise。
-- **签名**：名单、发布清单、通行证、种子都用主钥匙签，格式同 `ssh-keygen -Y sign`（ssh-keygen 也能验）。
-- **通行证**：绑定持有人的节点公钥，写明能进哪些机器、能用哪些服务、有效期，对方自己验，不问任何中心。名单外的机器持证也能挂进网里当访客，只能连通行证里写的机器。
-- **主钥匙**：12 个词 → scrypt(N=2^17, r=8, p=1) → ed25519；私钥不落盘，只在 ssh-agent 里。没有特权机器：批准、签证、发版都只认主钥匙。
-- **本机**：节点钥匙、通行证、日志只给 root / 管理员。`custhub` 组只能读 conf 和控制口令牌（POSIX：节点目录 0710、这两个文件 0640 root:custhub；Windows：本地组 custhub 只对这两个文件可读）。本机控制口要出示每次启动随机生成的令牌。
+- **Links**: Noise IK (X25519 / ChaCha20-Poly1305 / BLAKE2b) runs over TCP / KCP. Only public keys on the member list are accepted. Streams relayed through another machine get an additional layer of end-to-end Noise encryption.
+- **Signatures**: The master key signs the member list, release manifests, passes, and seeds using the same format as `ssh-keygen -Y sign` (ssh-keygen can also verify the signatures).
+- **Passes**: Each pass is bound to the holder's node public key and specifies which machines the holder can access, which services they can use, and how long the pass is valid. The receiving machine verifies the pass independently, without consulting any central authority. A machine outside the member list can also join the network as a guest with a pass, but can only connect to the machines listed in that pass.
+- **Master key**: 12 words → scrypt(N=2^17, r=8, p=1) → ed25519. The private key is never written to disk and is held only in ssh-agent. No machine has special privileges. Only the master key authorizes approvals, pass issuance, and releases.
+- **This machine**: Only root / administrators can access the node key, passes, and logs. The `custhub` group can read only conf and the control token (POSIX: node directory 0710, both files 0640 root:custhub; Windows: the local custhub group has read access only to these two files). Access to the local control port requires a token generated randomly at each startup.
 
-## 平台
+## Platforms
 
-| | 服务 | shell |
+| | Service | shell |
 |---|---|---|
-| Linux（x86_64 / arm64 / armv5 / mips / mipsel，静态 musl） | systemd | 伪终端 |
-| OpenWrt | procd | 伪终端 |
-| macOS（arm64 / x86_64） | launchd | 伪终端 |
-| Windows 10 1809 及以上（x64 / x86） | 计划任务（SYSTEM） | 交互用 ConPTY，跑命令用管道 |
-| Windows 7 / 8 / 8.1（x64 / x86，补丁模块 `plat_win7.c`，链 msvcrt） | 计划任务（SYSTEM） | 管道 + 守护这边做行编辑回显（没有 ConPTY）；没有终端界面 |
+| Linux (x86_64 / arm64 / armv5 / mips / mipsel, statically linked with musl) | systemd | Pseudoterminal |
+| OpenWrt | procd | Pseudoterminal |
+| macOS (arm64 / x86_64) | launchd | Pseudoterminal |
+| Windows 10 1809 and later (x64 / x86) | Scheduled task (SYSTEM) | ConPTY for interactive sessions, pipes for command execution |
+| Windows 7 / 8 / 8.1 (x64 / x86, compatibility module `plat_win7.c`, linked with msvcrt) | Scheduled task (SYSTEM) | Pipes with line editing and echo handled by the daemon (no ConPTY); no terminal UI |
 
-## 开发
+## Development
 
 ```sh
-./build.sh                                           # 本机编一份 ./mesh(就是 custhub, 测试用)
-./build.sh release                                   # 交叉编译全部发布目标(要 zig) → dist/out/
-./linux-test.sh [套名 …]                             # Debian 容器里并行跑全部 POSIX 验收(约 2.5 分钟; JOBS=并行数)
-dist/ship.sh "说明"                                  # 发版: 提交干净、全套验收全过 → 同步公开仓库 → release.sh
-dist/release.sh <owner>/<repo> [--dry]               # 只发版: 编、签发布清单和种子(主钥匙要已解锁)、gh release create
+./build.sh                                           # Build ./mesh on this machine (custhub itself, for testing)
+./build.sh release                                   # Cross-compile all release targets (requires zig) → dist/out/
+tests/run-all.sh [suite …]                           # Run all POSIX acceptance tests in parallel in a Debian container (about 8 minutes; JOBS=number of parallel jobs)
+tools/l10n.py sync                                   # Collect new UI strings and add missing translations (runs automatically at release time)
+dist/ship.sh "notes"                                 # Release: clean working tree, all acceptance tests passed → sync public repository → release.sh
+dist/release.sh <owner>/<repo> [--dry]               # Release only: build, sign the release manifest and seeds (master key must be unlocked), run gh release create
 ```
 
-### 测试
+### Directories
 
-| 测试 | 内容 |
+| Directory | Contents |
 |---|---|
-| `purity.sh` | 核心文件里没有条件编译、只用 C99 标准头文件（系统差异只在平台模块） |
-| `pass-test.sh` | 通行证：验与签 |
-| `test.sh` | 两台可达节点 + NAT 后节点 + 访客：连通、大流量、转发方读不到内容、换节点、换地址、兜底、拒绝 |
-| `role-test.sh` | 可达自检、观察期、报到 / 批准 |
-| `lan-test.sh` | 局域网直连：不可达的两台靠各自报的局域网端点连上 |
-| `punch-test.sh` | TCP 打洞：查映射、端点随位置记录传开、两台不可达的同时拨直连（iptables 丢 RST 模拟 NAT） |
-| `udp-test.sh` | UDP 链路：查映射、打洞、KCP 上跑握手和帧；丢 20% 的包 1MB 原样到达 |
-| `v6-test.sh` | 双栈：IPv4、IPv6 分开算可达；两条链路热备，优先 IPv6，断了马上走 IPv4 |
-| `map-test.sh` | 网络命名空间模拟全锥路由器：判全锥 → 保映射 → 回连验证 → 公布（公网(映射)）→ 别人直连；模拟重拨换公网 IP 后跟上新入口、别人拿到新地址重新直连；不再是全锥就撤 |
-| `dht-test.sh` | Python 假 DHT 节点：可达节点发布入口、名单里只有旧地址的孤立节点从 DHT 查到新入口并连上、`dht get` 直接查、篡改过（签名对不上）的不认 |
-| `dns-test.sh` | Python 假 DNS：名单里只有错地址的孤立节点查 TXT 找到对方并连上；乱写的、名单外的、本机自己的记录不要；连上后不再查 |
-| `proxy-test.sh` | Python 假 HTTP 代理：直拨必被拒时经代理（CONNECT）挂上、能传文件；代理 403 说清楚；直拨通时代理一次不用 |
-| `fwd-test.sh` | 服务转发：开放端口 / 局域网设备、本机端口转过去（含 1MB）、没开放 / 收回 / 没通行证被拒并写原因、重启后转发还在 |
-| `nat-test.sh` | 网络命名空间搭模拟路由器：全锥 / 地址受限 / 端口受限 / 对称 / 没有 NAT 各判一遍，别的机器 `inventory` 看到的一样 |
-| `net-test.sh` | 心跳测延迟、`ping` / `netcheck`、网络变化马上重连、高延迟下窗口自动调整 |
-| `decentral-test.sh` | 去中心化：唯一的可达节点关掉后经不可达节点中转；新机器向不可达节点报到 |
-| `file-test.sh` | 传文件：send / pull、放进目录、中文和空格路径、断了续传、中途掐断链路自动重连（一次调用传完、不两边一起写、有上限、旧对端不重连）、内容核对、权限 |
-| `exec-test.sh` | inventory、exec 多台并行、合并相同输出、退出码、`--json`、超时、不在线、没权限 |
-| `alerts-test.sh` | 告警：on 写好自启动并马上起来、status、off 去掉并停掉 |
-| `sh-test.sh` | shell：命令、退出码、大输出、交互、窗口大小、Ctrl-C、收尾 |
-| `upnp-test.sh` | UPnP 自动映射（假路由器） |
-| `rel-test.sh` | 发布物：GitHub、网内取包、缓存、只读 HTTP、只留最新版、灰度、坏 sha512、回滚 |
-| `join-test.sh` | 接入（演练模式，不碰系统）、用户模式、权限、控制口令牌、卸载 |
-| `admin-test.sh` | 管理端：解锁（和参考实现对照）、批准、移除、种子、发布清单、第一次建网 |
-| `group-test.sh` | 本机谁能用：custhub 组、`user add / del`（要 root，只在容器里跑） |
-| `alias-test.sh` | 外号：起 / 列 / 删、人和 AI 分开记、填机器名的地方都认、挂在几台上不猜、不合法的拒绝、只存本机、重启还在 |
-| `tui-test.sh` | 终端界面：伪终端里按键，列表、批准、签证、外号、转发地址 |
-| `dist-test.sh [win主机 本机地址]` | 一行命令的引导脚本 |
-| `win-test.sh` / `win-cross-test.sh` / `win-install-test.sh` / `posix-install-test.sh` | 实机：Windows 平台模块、跨机器、真装 → 升级 → 卸载 |
+| `src/` | C source code, translation table `l10n.inc`, third-party libraries in `vendor/` |
+| `tests/` | Acceptance test scripts |
+| `dist/` | One-line join script, release scripts |
+| `tools/` | Localization tools |
+| `skills/` | Usage instructions for AI assistants |
 
-### 代码分层
+### Language Support
 
-| 层 | 文件 |
+Source code, logs, `--json` output, and data exchanged between machines are all in English. User-facing text is available in English, Simplified Chinese, Spanish, Portuguese, French, Russian, and Japanese. By default, custhub uses the system language. Set `CUSTHUB_LANG=en` to specify a language explicitly. Unsupported languages fall back to English.
+
+Write new features in English as usual and mark user-facing text as follows:
+
+- `T("…")`: For text displayed immediately. Looks up the translation for the current language.
+- `N_("…")`: For text stored for later use or sent to another machine. Keeps the text in English. Use `Tx(value)` to translate it when displayed.
+- Log messages (`logf_`) do not need to be marked.
+
+Each local build automatically collects new strings in `src/l10n.inc` and reports any issues. The release process automatically fills in missing translations (using the local codex or claude CLI). It stops the release if any translations are missing, format specifiers do not match, any strings are unmarked, or the source code contains text in a language other than English. You can edit translations directly in `src/l10n.inc` without having your changes overwritten. To add a language, add an entry to both `LANGS` in `tools/l10n.py` and `CODE` in `src/l10n.c`.
+
+### Tests
+
+All tests are in `tests/`.
+
+
+| Test | Coverage |
 |---|---|
-| 命令行、界面、控制口 | `main.c` `tui.c` `app.c` |
-| 给人和 AI 的工具 | `alias.c`（外号）`exec.c`（多台跑命令）`file.c`（传文件）`bench.c`（测速）`info.c`（只读查看）`events.c`（事件、告警） |
-| 服务（shell / 端口 / 取包） | `svc.c` `sh.c` `rel.c` |
-| 通行证 | `pass.c` |
-| 连通（链路、转发、找人、自检、打洞、NAT 类型、UDP、UPnP） | `link.c` `hop.c` `disc.c` `qual.c` `punch.c` `nat.c` `map.c` `dht.c` `dnsseed.c` `udp.c` `fwd.c` `upnp.c` |
-| 身份（握手、签名、口令派生） | `noise.c` `sig.c` `sshsig.c` `kdf.c` `b64.c` |
-| 部署 / 管理端 | `join.c` `key.c` |
-| 公用 | `util.c` |
-| 平台模块（编译时选一个） | `plat_posix.c` / `plat_win.c` + 版本模块 `plat_win10.c` 或 `plat_win7.c`，接口 `plat.h` |
+| `purity.sh` | Core files contain no conditional compilation and use only C99 standard headers (all system-specific code is confined to platform modules) |
+| `pass-test.sh` | Pass verification and signing |
+| `core-test.sh` | Two reachable nodes + a node behind NAT + a guest: connectivity, high traffic volumes, forwarding nodes cannot read the content, switching nodes, address changes, fallback, and access denial |
+| `role-test.sh` | Reachability self-check, observation period, registration / approval |
+| `lan-test.sh` | Direct LAN connections: two unreachable nodes connect using the LAN endpoints they each advertise |
+| `punch-test.sh` | TCP punching: mapping discovery, endpoint propagation via position records, and simultaneous dialing by two unreachable nodes to establish a direct link (iptables drops RST packets to simulate NAT) |
+| `udp-test.sh` | UDP links: mapping discovery, punching, handshake and frames over KCP; 1 MB arrives intact despite 20% packet loss |
+| `v6-test.sh` | Dual stack: IPv4 and IPv6 reachability is assessed separately; both links stay active for immediate failover, with IPv6 preferred and IPv4 taking over as soon as IPv6 fails |
+| `map-test.sh` | Network namespaces simulate a full-cone NAT router: detect full-cone NAT → keep the mapping → run a connect-back test → publish the entry (public IP (mapped)) → other nodes connect directly; after a simulated redial changes the public IP, the node tracks the new entry and other nodes obtain the new address and reconnect directly; the entry is withdrawn when the NAT is no longer full-cone |
+| `dht-test.sh` | Mock DHT node in Python: a reachable node publishes its entry, an isolated node with only an old address in its member list discovers the new entry via the DHT and connects, `dht get` queries the DHT directly, and tampered records (signature mismatch) are rejected |
+| `dns-test.sh` | Mock DNS server in Python: an isolated node with only an incorrect address in its member list finds the peer via a TXT lookup and connects; malformed records, records for nonmembers, and this machine's own records are ignored; lookups stop once connected |
+| `proxy-test.sh` | Mock HTTP proxy in Python: when direct connections are always refused, the node connects through the proxy (CONNECT) and can transfer files; proxy 403 errors are clearly explained; the proxy is never used when direct connections work |
+| `fwd-test.sh` | Service forwarding: expose ports / LAN devices, forward local ports to them (including a 1 MB transfer), reject requests with an explanation when the service was never exposed, exposure was withdrawn, or the pass is missing, and preserve forwards across restarts |
+| `nat-test.sh` | Network namespaces simulate a router: detect full-cone, address-restricted, port-restricted, and symmetric NAT, as well as no NAT; `inventory` on another machine reports the same result |
+| `net-test.sh` | Heartbeat-based latency measurement, `ping` / `netcheck`, immediate reconnection on network changes, automatic window adjustment under high latency |
+| `decentral-test.sh` | Decentralization: an unreachable node acts as a relay after the only reachable node shuts down; a new machine registers with an unreachable node |
+| `file-test.sh` | File transfers: send / pull, transfer into a directory, paths containing Chinese characters and spaces, resuming interrupted transfers, automatic reconnection when the link is cut mid-transfer (completion in a single invocation, no simultaneous writes from both ends, bounded retries, no reconnection with older peers), content verification, and permissions |
+| `exec-test.sh` | inventory, parallel exec across multiple machines, grouping identical output, exit codes, `--json`, timeouts, offline machines, and insufficient permissions |
+| `alerts-test.sh` | Alerts: on configures automatic startup and starts alerts immediately, status reports their state, off removes automatic startup and stops alerts |
+| `sh-test.sh` | Shell: commands, exit codes, large output, interactive use, window size, Ctrl-C, and cleanup |
+| `upnp-test.sh` | Automatic UPnP mapping (mock router) |
+| `rel-test.sh` | Release artifacts: GitHub, package retrieval from within the network, caching, read-only HTTP, retaining only the latest version, staged rollout, invalid sha512, and rollback |
+| `join-test.sh` | Joining (dry run, no system changes), user mode, permissions, control token, and uninstallation |
+| `admin-test.sh` | Administration: unlocking (compared against the reference implementation), approval, removal, seeds, release manifests, and initial network creation |
+| `group-test.sh` | Who can use custhub on this machine: the custhub group, `user add / del` (requires root, runs only in a container) |
+| `alias-test.sh` | Aliases: add / list / delete, separate storage for human and AI aliases, acceptance wherever a machine name is allowed, no guessing when an alias refers to multiple machines, rejection of invalid aliases, storage only on this machine, and persistence across restarts |
+| `tui-test.sh` | Terminal UI: simulated keystrokes in a pseudoterminal, lists, approval, pass signing, aliases, and forwarding addresses |
+| `dist-test.sh [win-host local-address]` | One-line bootstrap script |
+| `win-test.sh` / `win-cross-test.sh` / `win-install-test.sh` / `posix-install-test.sh` | Tests on real machines: Windows platform module, cross-machine operation, actual installation → upgrade → uninstallation |
 
-## 许可证
+### Code Layers
 
-GPL-3.0。`vendor/` 里的 Monocypher 是 CC0-1.0 / BSD-2-Clause 双许可（见 `vendor/LICENCE.md`）；KCP（`vendor/ikcp.c`，1.7 版）是 MIT 许可（见 `vendor/LICENSE-kcp`）。
+All files are under `src/`.
+
+| Layer | Files |
+|---|---|
+| Command line, user interface, control port | `main.c` `tui.c` `app.c` |
+| Tools for humans and AI | `alias.c` (aliases) `exec.c` (run commands on multiple machines) `file.c` (file transfers) `bench.c` (speed tests) `info.c` (read-only inspection) `events.c` (events and alerts) |
+| Services (shell / ports / package retrieval) | `svc.c` `sh.c` `rel.c` |
+| Passes | `pass.c` |
+| Connectivity (links, forwarding, peer discovery, self-checks, punching, NAT types, UDP, UPnP) | `link.c` `hop.c` `disc.c` `qual.c` `punch.c` `nat.c` `map.c` `dht.c` `dnsseed.c` `udp.c` `fwd.c` `upnp.c` |
+| Identity (handshakes, signatures, password-based key derivation) | `noise.c` `sig.c` `sshsig.c` `kdf.c` `b64.c` |
+| Deployment / administration | `join.c` `key.c` |
+| Shared utilities | `util.c` `l10n.c` (multilingual support) |
+| Platform modules (select one at compile time) | `plat_posix.c` / `plat_win.c` + version-specific module `plat_win10.c` or `plat_win7.c`, interface `plat.h` |
+
+## License
+
+GPL-3.0. Monocypher in `src/vendor/` is dual-licensed under CC0-1.0 / BSD-2-Clause (see `src/vendor/LICENCE.md`). KCP (`src/vendor/ikcp.c`, version 1.7) is licensed under the MIT License (see `src/vendor/LICENSE-kcp`).

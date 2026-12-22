@@ -1,99 +1,99 @@
 ---
 name: custhub
-description: 用 custhub 操作远程机器(查机器信息、多台跑命令、传文件、查网络、测速)。触发: custhub / 远程机器 / 客户机 / 在 A-2 上跑 / 传文件到某台 / 看看哪些机器在线 / 批量执行。
+description: Use custhub to manage remote machines (get machine information, run commands on multiple machines, transfer files, check network status, and test network speed). Triggers: custhub / remote machine / client machine / run on A-2 / transfer files to a machine / see which machines are online / batch execution.
 ---
-# custhub 给 AI 的用法
+# Using custhub as an AI agent
 
-custhub 是一张去中心化的远程维护网络。每台机器有个名字(如 `A-2`), 本机跑着守护进程, 命令都问本机守护, 不用 SSH。
+custhub is a decentralized remote maintenance network. Each machine has a name (e.g. `A-2`). A daemon runs on this machine, and all commands go through the local daemon. No SSH is required.
 
-## 规矩(先看)
-- **在别人的机器上执行、传文件、测速之前, 先问人同意**(说清楚哪几台、做什么)。只读本机守护的命令(`inventory` `ls` `netcheck` `ping`)不用问。
-- 权限靠通行证。主钥匙解锁着时本机会自动给自己签(0.3.51 起), 所以被拒(`没有通行证` / `通行证…`)一般 = 主钥匙锁着。**不要自己解锁主钥匙或签证**, 告诉人「解锁一下」或缺哪台、什么服务, 由人签:
-  `custhub key pass --to A-2,A-7 --svc sh --hours 1`(人执行; 要先 `custhub key unlock`)。给只需要做一件事的人签窄的: `--cmd "命令"`(shell 只能跑这一条)、`--svc file --path 目录`(文件只能在目录里)、`--svc drop --path 目录`(只能往里投新文件)。时长不设上限, `--hours 0` = 永久; 解锁时自动给本机签的是永久的。
-- 不要往 `custhub sh` 里灌按键再抠终端输出: 用 `exec`。
+## Rules (read first)
+- **Get permission before running commands, transferring files, or testing speeds on someone else's machines** (specify which machines and what you plan to do). Commands that only read from the local daemon (`inventory` `ls` `netcheck` `ping`) do not require permission.
+- Passes control access. Starting with 0.3.51, this machine automatically signs its own passes when the master key is unlocked, so an access denial (`no pass` / `pass...`) usually means the master key is locked. **Do not unlock the master key or sign passes yourself**. Ask the user to unlock it or tell them which machines and services you need access to so they can sign the pass:
+  `custhub key pass --to A-2,A-7 --svc sh --hours 1` (the user runs this after `custhub key unlock`). For someone who only needs to do one thing, issue a narrowly scoped pass: `--cmd "command"` (the shell may only run this command), `--svc file --path dir` (file operations are restricted to this directory), or `--svc drop --path dir` (only new files may be uploaded to this directory). There is no upper limit on pass duration. `--hours 0` = permanent. Passes automatically signed for this machine when the master key is unlocked are permanent.
+- Do not feed keystrokes into `custhub sh` and scrape the terminal output. Use `exec`.
 
-## 第一步: 看全局(一次调用)
+## Step 1: Get an overview (one call)
 ```
 custhub inventory --json
 ```
-每台一条: `name self online version platform host os model capability addr addr6 last_seen_s link`。
-- `capability`: `dualstack` / `public`(能被连进来) / `ipv6` / `p2p`(能打洞) / `relay`(只能中转)
-- `link`: 本机到它现在怎么连 `{kind: tcp4|tcp6|udp, addr, rtt_ms}`, 或 `{kind: relay, via}`, 或 `null`(不通)
-- `platform` 以 `win7-` 开头的是 Win7, `win-` 是 Win10/11, `linux-`、`mac-`
-- `features`: 它支持的功能(`file` 传文件、`bench` 测速、`info` 远程查看…); 没有的就别对它用, 会直接报「对方还不支持」
-- `aliases`: 人或 AI 给它起的外号(公司电脑、盒子、日本机…)
+One entry per machine: `name self online version platform host os model capability addr addr6 last_seen_s link`.
+- `capability`: `dualstack` / `public` (accepts incoming connections) / `ipv6` / `p2p` (supports punching) / `relay` (relay only)
+- `link`: How this machine currently connects to the remote machine: `{kind: tcp4|tcp6|udp, addr, rtt_ms}`, `{kind: relay, via}`, or `null` (unreachable)
+- `platform` prefixes: `win7-` for Win7, `win-` for Win10/11, `linux-` for Linux, `mac-` for macOS
+- `features`: Features the remote machine supports (`file` for file transfers, `bench` for speed tests, `info` for remote inspection, etc.). Don't use features it doesn't list. You'll immediately get the error "ERR the remote version (%s) does not support %s yet, try again after it upgrades itself"
+- `aliases`: Aliases assigned by a person or AI (office-pc, box, remote-pc, etc.)
 
-## 人说的是哪台(外号)
-人常说「公司电脑」「盒子」「日本机」「鸿泰服务器」而不是 `A-8`。按这个顺序对上:
-1. 先看 `inventory --json` 的 `aliases`(或 `custhub alias`): 对上一台就是它。填机器名的地方都直接认外号(`custhub sh 公司电脑`), 动手前 custhub 会打 `(公司电脑 = A-8)`, 把这行转述给人
-2. 没有这个外号: 按特征猜 — 地区看 `addr` / `addr6` 的公网 IP 归属地, 「盒子 / 路由器」看 `platform` / `os` / `model`(OpenWrt), 「Mac / Windows 那台」看 `platform`, 机器名看 `host`。猜出来**先问人**「日本机是 A-5(host xxx, 东京 IP)吗?」, 别直接动手
-3. 人说了(「鸿泰服务器就是 A-12」)或确认了你的猜测, 当场记下: `custhub alias A-12 鸿泰服务器`(在 Claude Code 里自动记成 AI 加的; 别的 AI 环境前面加 `CUSTHUB_BY=ai`)。**只凭猜测不记**
-4. 外号挂在几台上时 custhub 会报「外号 X 挂在 A-5、A-7 上」: 问人是哪台, 别自己挑
-- 地区、系统、机型这类能现算的特征不要存成外号(会过时); 外号只存本机, 换台管理机要重新起
-- 删: `custhub alias del <外号>` / `custhub alias del <机器> <外号>`; 起错了就删掉重起
+## Identifying the machine the user means (aliases)
+Users often say "office-pc", "the box", "the overseas machine", or "client-server" instead of `A-8`. Match the machine in this order:
+1. Check `aliases` in `inventory --json` (or run `custhub alias`) first. If exactly one machine matches, that's the one. Aliases work anywhere a machine name is accepted (`custhub sh office-pc`). Before taking action, custhub prints `(office-pc = A-8)`. Pass this line on to the user
+2. If there's no such alias, infer the machine from its characteristics — for location, check the geolocation of the public IP in `addr` / `addr6`; for "the box / router", check `platform` / `os` / `model` (OpenWrt); for "the Mac / Windows machine", check `platform`; for the host name, check `host`. Once you have a guess, **ask the user first**: "Is the overseas machine A-5 (host xxx, IP located overseas)?" Don't take action yet
+3. When the user tells you ("client-server is A-12") or confirms your guess, record it immediately: `custhub alias A-12 client-server` (Claude Code automatically marks the alias as added by AI; in other AI environments, prefix the command with `CUSTHUB_BY=ai`). **Never record an alias based on a guess alone**
+4. If an alias belongs to multiple machines, custhub reports "alias X is assigned to A-5, A-7". Ask the user which machine they mean. Don't pick one yourself
+- Don't save characteristics you can determine on demand, such as location, operating system, or model, as aliases (they can become outdated). Aliases are stored only on this machine. If you switch to another management machine, you'll need to set them up again
+- Delete an alias: `custhub alias del <alias>` / `custhub alias del <machine> <alias>`. If you assigned an alias incorrectly, delete it and add it again
 
-## 跑命令(一台或多台, 并行)
+## Run commands (on one or more machines in parallel)
 ```
-custhub exec <目标> [--json] [--timeout 秒] -- 命令…
-custhub exec <目标> [--json] [--timeout 秒] --script <本机脚本>
+custhub exec <targets> [--json] [--timeout seconds] -- command...
+custhub exec <targets> [--json] [--timeout seconds] --script <local script>
 ```
-- 目标: `A-2` / `A-2,A-7` / 分组 `@all` `@online` `@win` `@win7` `@linux` `@android` `@mac`(都不含本机, 能混用: `@win7,A-3`)
-- **命令里有引号、循环、多行就用 `--script`**: 脚本写在本机文件里原样跑, 不用转义、base64 或先 `send`; 对方不留文件。`--` 后面分成几段的参数会用空格拼起来, 引号会丢
-  - sh / bash / python 按第一行 `#!` 选解释器, 没写就是 sh; Windows 用 `.ps1`(UTF-8); 最长 15000 字节; 不能带参数; 需要 root 的安卓机在脚本里写 `su <<'EOF'`
-- `--json`: 每台 `{name, ok, code, ms, truncated, output, error}`; `error` 非空 = 没跑成(不在线、没权限、超时); 超时或中途断开时 `output` 里是已经收到的部分, 不加 `--json` 也会显示
-- 不加 `--json` 时输出一样的机器合成一组显示, 一眼看出哪台不一样
-- 全部退出码 0 才返回 0; 用法错返回 2
-- **Windows 上命令交给 `cmd.exe /c`(代码页已切 UTF-8, 中文正常)**: 用 cmd 语法; 要 PowerShell 就写 `powershell -NoProfile -Command "…"`
-- 输出是伪终端里的: 标准输出和错误输出合在一起, 已去掉颜色和控制码; 每台最多收 1MB
-- 默认超时 60 秒; 长任务加 `--timeout`
+- Targets: `A-2` / `A-2,A-7` / groups `@all` `@online` `@win` `@win7` `@linux` `@android` `@mac` (all groups exclude this machine, and you can mix groups and names: `@win7,A-3`)
+- **Use `--script` for commands with quotes, loops, or multiple lines**: Write the script to a file on this machine and run it as written. No need to escape it, encode it in base64, or use `send` first. No file is left on the remote machine. Separate arguments after `--` are joined with spaces, and quotes are lost
+  - For sh / bash / python, the `#!` on the first line selects the interpreter. The default is sh. On Windows, use a `.ps1` file (UTF-8). Maximum size: 15000 bytes. Scripts cannot take arguments. On Android devices that require root access, include `su <<'EOF'` in the script
+- `--json`: Returns `{name, ok, code, ms, truncated, output, error}` for each machine. A nonempty `error` means execution failed (offline, permission denied, or timeout). If the command times out or the connection drops, `output` contains whatever was received so far. This partial output is also displayed without `--json`
+- Without `--json`, machines with identical output are grouped together so you can immediately see which ones differ
+- Returns 0 only if every exit code is 0. Returns 2 for incorrect usage
+- **On Windows, commands run through `cmd.exe /c` (the code page is set to UTF-8 so Chinese text displays correctly)**: Use cmd syntax. For PowerShell, use `powershell -NoProfile -Command "…"`
+- Output comes from a pseudoterminal. Standard output and standard error are combined, with colors and control codes stripped. Up to 1 MB is received per machine
+- The default timeout is 60 seconds. Use `--timeout` for long-running tasks
 
-## 长任务(几分钟以上: 装软件、打包、下载)
+## Long-running tasks (several minutes or more: installing software, building packages, downloading files)
 ```
-custhub sh <名字> -- "$(cat 本机脚本.sh)" </dev/null
+custhub sh <name> -- "$(cat local-script.sh)" </dev/null
 ```
-- 没有时间上限, 边跑边出输出, 退出码原样带回; 整段脚本放在一对双引号的 `$(cat …)` 里, 里面的引号和换行都不会丢(对方是 sh; Windows 写一行 cmd 命令)
-- **在 Claude Code 里用 Bash 的 `run_in_background` 跑这条**: 跑完会自动通知, 中途读它的输出文件看进度。不要自己写 `sleep` 轮询, 也不要用 `exec` 猜一个很大的 `--timeout`(它跑完才一次显示)
-- 连接断了对方的命令会一起停。只有命令本身会断网、重启 custhub 或重启机器时, 才在对方用 `setsid … >日志 2>&1 </dev/null &` 脱离出去, 再回来看日志
+- There is no time limit. Output streams as the command runs, and the exit code is returned unchanged. Enclose `$(cat …)` in double quotes to pass the entire script with all its quotes and line breaks intact (the remote shell is sh. On Windows, use a single-line cmd command).
+- **In Claude Code, run this command using the Bash tool's `run_in_background` option**. You'll be notified automatically when it finishes. Read its output file to check progress while it runs. Don't write your own polling loop with `sleep` or use `exec` with an arbitrarily large `--timeout` (it displays all output at once when the command finishes).
+- If the connection drops, the remote command stops too. Only if the command itself will disconnect the network, restart custhub, or reboot the machine should you detach it on the remote machine with `setsid … >log 2>&1 </dev/null &` and come back later to check the log.
 
-## 传文件
+## File transfers
 ```
-custhub send <本机文件> <名字> <对方路径>     # 对方路径是目录(或以 / \ 结尾)就放进去、同名
-custhub pull <本机路径> <名字> <对方文件>     # 本机路径是目录就放进去
+custhub send <local file> <name> <remote path>     # If the remote path is a directory (or ends in / or \), save the file there under the same name
+custhub pull <local path> <name> <remote file>     # If the local path is a directory, save the file there
 ```
-一次一个文件; 传到一半断了会在同一次调用里自动重连续传(换路照选, 连续 6 次没进度才放弃; send 要对方 ≥0.3.64, pull 对方哪个版本都行), 放弃了再执行同一条命令也会续传; 传完核对哈希, 对不上不留文件; 中文和空格路径都行。要 `file` 或 `sh` 通行证。
-加 `--json`: 只在最后打一行 `{op, ok, name, path, bytes, resumed_from, reconnects, resumes, ms, error}`(resumed_from = 开始时接着以前留下的位置, reconnects = 这次中途自动重连几次, resumes = 每次重连接着传的位置), 不刷进度。
+One file at a time. If the connection drops during a transfer, custhub automatically reconnects and resumes within the same invocation (it can select a different route and gives up only after 6 consecutive attempts without progress; send requires remote version ≥0.3.64, while pull works with any remote version). If it gives up, running the same command again resumes the transfer. Once the transfer finishes, custhub verifies the hash and discards the file if the hashes do not match. Paths containing Chinese characters or spaces are supported. Requires a `file` or `sh` pass.
+Add `--json` to suppress progress updates and print a single line at the end: `{op, ok, name, path, bytes, resumed_from, reconnects, resumes, ms, error}` (resumed_from = the offset where the transfer resumed from a previous invocation, reconnects = the number of automatic reconnections during this invocation, resumes = the offsets where the transfer resumed after each reconnection).
 
-## 端口转发(常驻, 改的是本机和对方的配置, **先问人**)
-- 服务端开放: `custhub expose <端口 | 列表 47998-48000,48010 | sunshine | 局域网IP:端口>`(TCP、UDP 都算); `expose del …` 收回
-- 访客端: `custhub forward <本地端口> <名字> <端口 | 局域网IP:端口> [--udp | --both] [--lan]`; 端口可写列表 / 区间(两边个数一样)
-- 默认同时听那台机器的两个地址 127.a.b.1 和 fd…::1(双栈平级; 每台机器上都一样; 同一端口可同时转给好几台), 连的时候用这个地址不是 127.0.0.1; `custhub forward ip [名字]` 查
-- 转到局域网设备(`<名字> 192.168.1.10:80`): 听那台机器给这个设备发的号 127.a.b.N + fd…::N(开转发时问它要, 它要在线)
-- 本地写 `IP:端口` / `[IPv6]:端口` 只听指定地址; `--lan` 听 0.0.0.0 和 ::; macOS 第一次用某个地址要输一次本机密码
-- 收回: `custhub forward del <本地端口 | 名字 | IP:端口 | sunshine>`
-- 串流整套: `custhub forward sunshine <名字> [--lan]`(Moonlight 连那台的 Sunshine: TCP 47984,47989,48010 + UDP 47998-48000,48002,48010)
-- `custhub forward` 列出: 每条 TCP / UDP、连过几次、最近一次结果(拒绝原因); UDP 加会话数和丢包数。UDP 要对方报了 `udpfwd`
-- 要对方的 `port:<端口>` 通行证(TCP、UDP 同一张)
+## Port forwarding (persistent, changes the configuration on both this machine and the remote machine, **ask first**)
+- On the server: `custhub expose <port | list 47998-48000,48010 | sunshine | LAN-IP:port>` (both TCP and UDP); `expose del …` to withdraw
+- On the guest: `custhub forward <local port> <name> <port | LAN-IP:port> [--udp | --both] [--lan]`; ports can be lists / ranges (the port counts must match on both ends)
+- By default, the forward listens on both addresses of the remote machine, 127.a.b.1 and fd…::1 (IPv4 and IPv6 have equal priority; the addresses are the same on every machine; the same port can forward to several machines at once). Connect using one of these addresses instead of 127.0.0.1; look them up with `custhub forward ip [name]`
+- Forwarding to a LAN device (`<name> 192.168.1.10:80`): the forward listens on 127.a.b.N + fd…::N, where N is the number the remote machine assigns to the device (the remote machine must be online when the forward is set up so it can supply the number)
+- Specify `IP:port` / `[IPv6]:port` locally to listen only on that address; `--lan` listens on 0.0.0.0 and ::; on macOS, you must enter your local password once for each address the first time you use it
+- Remove: `custhub forward del <local port | name | IP:port | sunshine>`
+- Full game streaming set: `custhub forward sunshine <name> [--lan]` (Moonlight connects to Sunshine on the remote machine: TCP 47984,47989,48010 + UDP 47998-48000,48002,48010)
+- `custhub forward` lists each forward's protocol (TCP / UDP), connection count, and result of the last attempt (including the reason for any rejection); UDP forwards also show session and dropped packet counts. UDP requires the remote machine to advertise `udpfwd`
+- Requires a `port:<port>` pass from the remote machine (the same pass covers TCP and UDP)
 
-## 网络和诊断(只读本机, 不用问)
-- `custhub ping <名字> [--json]`: 到它的每条直连(TCP IPv4/IPv6、UDP)和延迟, 走哪条
-- `custhub netcheck [--json]`: 本机能不能被连进来、UPnP、IPv6、打洞、到各台的延迟
-- `custhub log [--grep 关键字] [--lines N]`: 本机日志
-- `custhub ls`: 守护的原始状态(人看的)
-- `custhub bench <名字> [秒] [--json] [--via-relay]`: 测上传 / 下载速度(会占对方带宽, **先问人**; 要 `sh` 通行证; 没有直连默认拒测, 经中转测的是中转那台的带宽、还占它上行, 别轻易加 --via-relay)
+## Network and diagnostics (read-only on this machine, no need to ask)
+- `custhub ping <name> [--json]`: Shows each direct link to the node (TCP IPv4/IPv6, UDP), its latency, and which link is in use
+- `custhub netcheck [--json]`: Checks whether this machine can accept incoming connections, UPnP, IPv6, punching, and latency to each node
+- `custhub log [--grep keyword] [--lines N]`: Shows logs from this machine
+- `custhub ls`: Shows the daemon's raw status (human-readable)
+- `custhub bench <name> [seconds] [--json] [--via-relay]`: Measures upload / download speeds (uses the other machine's bandwidth, so **ask first**; requires an `sh` pass; refuses to run by default if there is no direct link; testing through a relay measures the relay's bandwidth and uses its uplink, so use --via-relay sparingly)
 
-## 看别的机器(只读, 要 info 或 sh 通行证; 也算连别人的机器, 先问人)
-- `custhub netcheck <名字> [--json]`: 它的网络状况
-- `custhub log <名字> [--grep 关键字] [--lines N]`: 它的日志(只要含关键字的最后几行)
-  - `--grep 访问`: 谁什么时候用了它的什么(`访问 开始` / `访问 结束` 带时长和字节 / `访问 拒绝` 带原因)
+## Inspect another machine (read-only, requires an info or sh pass; this counts as connecting to someone else's machine, so ask first)
+- `custhub netcheck <name> [--json]`: Check its network status
+- `custhub log <name> [--grep keyword] [--lines N]`: View its logs (only the last few lines matching the keyword)
+  - `--grep access`: See who accessed what and when (`access start` / `access end` with duration and byte count / `access denied` with the reason)
 
-## 等待和事件(不用自己写轮询)
-- `custhub wait <名字> online|offline|reachable|direct|version <版本> [--timeout 秒]`: 条件成立返回 0, 超时返回 4
-  例: 发版后 `custhub wait A-2 version 0.3.48 --timeout 600`
-- `custhub watch --json`: 持续输出事件, 每行 `{id, time, name, type, from, to}`;
-  type: `online` `offline` `offline_long`(离线满 10 分钟) `version` `capability` `link`(direct/relay/none) `behind`(版本落后满 30 分钟)
-- `custhub alerts on|off|status`: 这台电脑、当前用户登录时自动后台看着, 有问题弹系统通知(改的是人的电脑配置, **先问人**)
+## Waiting and events (no need to write your own polling loop)
+- `custhub wait <name> online|offline|reachable|direct|version <version> [--timeout seconds]`: Returns 0 when the condition is met, or 4 on timeout
+  Example: After a release, run `custhub wait A-2 version 0.3.48 --timeout 600`
+- `custhub watch --json`: Continuously outputs events, one `{id, time, name, type, from, to}` per line;
+  type: `online` `offline` `offline_long` (offline for 10 min) `version` `capability` `link` (direct/relay/none) `behind` (behind on version for 30 min)
+- `custhub alerts on|off|status`: Automatically starts watching in the background when the current user logs in to this machine and displays system notifications when problems occur (this changes the user's computer settings, so **ask the user first**)
 
-## 常见情况
-- `exec` 某台 `✘ 名单里没有…` / 分组不认识: 用 `inventory` 看名字
-- 某台 `online:false`: 不在线, 别重试; 告诉人
-- 刚发版后有的机器版本落后: 正常, 它们会自己升级; `inventory` 看 `version`
+## Common situations
+- `exec` returns `✘ … is not a member` for a machine or does not recognize a group: use `inventory` to check the names
+- A machine shows `online:false`: it is offline. Do not retry. Tell the user
+- Some machines are behind on version right after a release: this is normal. They will update automatically. Check `version` in `inventory`
