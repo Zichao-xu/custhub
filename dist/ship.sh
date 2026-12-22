@@ -1,15 +1,10 @@
 #!/usr/bin/env bash
 # End-to-end release: dist/ship.sh "<public repo commit message>"
-#   1 On main, with a clean working tree in this directory (only committed content ships)
-#   2 All acceptance tests (tests/run-all.sh) must pass, stop on any failure, no release
-#   3 Sync to the local public repo copy (PUB, default ~/.custhub-pub, clone if missing), commit and push
-#   4 dist/release.sh publishes the GitHub Release (master key must be unlocked in ssh-agent, colima must be running)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 MSG=${1:?Usage: dist/ship.sh "<public repo commit message>"}
 REPO=${REPO:-Zichao-xu/custhub}
 PUB=${PUB:-$HOME/.custhub-pub}
-LOG=${TMPDIR:-/tmp}/custhub-ship; mkdir -p "$LOG"
 V=$(tr -d ' \n' <VERSION)
 [ "$(git branch --show-current)" = main ] || { echo "Release only from main (currently on $(git branch --show-current)): merge into main first" >&2; exit 1; }
 [ -z "$(git status --porcelain -- .)" ] || { echo "Uncommitted changes, commit first" >&2; git status --short -- . >&2; exit 1; }
@@ -19,13 +14,14 @@ echo "== Languages"
 tools/l10n.py sync || { echo "Some texts could not be translated, release aborted" >&2; exit 1; }
 tools/l10n.py check || exit 1
 git diff --quiet -- src/l10n.inc || git commit -q -m "Update translations" -- src/l10n.inc
-echo "== Acceptance tests $V (log $LOG/suite.log)"
-s=$(date +%s)
-if ! tests/run-all.sh >"$LOG/suite.log" 2>&1 || grep -qE "failed [1-9]|incomplete" "$LOG/suite.log"; then
-  echo "Not all acceptance tests passed, release aborted:" >&2; grep -E "failed [1-9]|incomplete|✘" "$LOG/suite.log" >&2; exit 1; fi
-echo "   All passed ($(( $(date +%s) - s )) seconds)"
+export REPO
+MASTER=$(ssh-add -L | awk '$NF=="custhub-master"{print $1,$2}')
+export MASTER
+[ "$(gh variable get CUSTHUB_MASTER_PUBLIC -R "$REPO")" = "$MASTER" ] || { echo "Check the public signing key configured in Actions" >&2; exit 1; }
 echo "== Public repo $PUB"
 [ -d "$PUB/.git" ] || git clone -q "https://github.com/$REPO.git" "$PUB"
+test -z "$(git -C "$PUB" status --porcelain)"
+test "$(git -C "$PUB" branch --show-current)" = main
 git -C "$PUB" pull -q --ff-only
 git ls-files -z . | rsync -a --from0 --files-from=- ./ "$PUB/"
 # Also delete locally removed files from the public repo
@@ -34,6 +30,25 @@ git -C "$PUB" add -A
 if git -C "$PUB" diff --cached --quiet; then echo "   No changes"; else
   git -C "$PUB" -c user.name=Zichao-xu -c user.email=86253726+Zichao-xu@users.noreply.github.com commit -q -m "$V: $MSG"
   git -C "$PUB" push -q; echo "   Pushed"; fi
-echo "== Release"
-dist/release.sh "$REPO" >"$LOG/release.log" 2>&1 || { echo "Release failed:" >&2; tail -8 "$LOG/release.log" >&2; exit 1; }
-grep -m1 "releases/tag" "$LOG/release.log"
+sha=$(git -C "$PUB" rev-parse HEAD)
+test "$(git -C "$PUB" rev-parse HEAD^{tree})" = "$(git rev-parse HEAD:src/mesh)"
+find_build(){
+  gh run list -R "$REPO" -w release.yml --commit "$sha" --branch main --json displayTitle,databaseId --jq '[.[]|select(.displayTitle=="Build and test")][0].databaseId // empty'
+}
+sleep 4
+run=$(find_build)
+if [ -z "$run" ]; then
+  gh workflow run release.yml --ref main -R "$REPO" -f run=
+  sleep 5
+  run=$(find_build)
+fi
+: "${run:?Build not found, retry ship}"
+gh run watch "$run" -R "$REPO" --exit-status --interval 20 --compact
+rm -rf dist/out
+gh run download "$run" -R "$REPO" -n candidate -D dist/out
+dist/release.sh sign
+encode(){ base64 <"$1" | tr -d '\n'; }
+url=$(gh workflow run release.yml --ref main -R "$REPO" -f run="$run" -f manifest="$(encode dist/out/custhub3.release)" -f seed="$(encode dist/out/custhub3.seed)")
+echo "$url"
+gh run watch "${url##*/}" -R "$REPO" --exit-status --compact
+gh release view "v$V" -R "$REPO" --json url -q .url

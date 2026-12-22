@@ -252,9 +252,10 @@ Machines connect directly whenever possible and use another machine as a relay o
 ./build.sh release                                   # Cross-compile all release targets (requires zig) → dist/out/
 tests/run-all.sh [suite …]                           # Run all POSIX acceptance tests in parallel in a Debian container (about 8 minutes; JOBS=number of parallel jobs)
 tools/l10n.py sync                                   # Collect new UI strings and add missing translations (runs automatically at release time)
-dist/ship.sh "notes"                                 # Release: clean working tree, all acceptance tests passed → sync public repository → release.sh
-dist/release.sh <owner>/<repo> [--dry]               # Release only: build, sign the release manifest and seeds (master key must be unlocked), run gh release create
+dist/ship.sh "notes"                                 # Actions tests and builds, the admin signs locally, Actions verifies and publishes
 ```
+
+Set the Actions variable `CUSTHUB_MASTER_PUBLIC` to the SSH public key (type and key only). List public entry names in the untracked `dist/seed-entry`, separated by commas. For the first release, set `CUSTHUB_SEED_FILE` to the initial signed seed. Keep the private key on the admin machine. A push builds a candidate. Only `dist/ship.sh` completes the signed release.
 
 ### Directories
 

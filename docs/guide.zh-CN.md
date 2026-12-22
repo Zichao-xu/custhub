@@ -252,9 +252,10 @@ custhub line                                         # 新机器的一行接入�
 ./build.sh release                                   # 交叉编译全部发布目标(要 zig) → dist/out/
 tests/run-all.sh [套名 …]                            # Debian 容器里并行跑全部 POSIX 验收(约 8 分钟; JOBS=并行数)
 tools/l10n.py sync                                   # 收集新界面文字并补译(发版时自动跑)
-dist/ship.sh "说明"                                  # 发版: 提交干净、全套验收全过 → 同步公开仓库 → release.sh
-dist/release.sh <owner>/<repo> [--dry]               # 只发版: 编、签发布清单和种子(主钥匙要已解锁)、gh release create
+dist/ship.sh "说明"                                  # Actions 测试和构建，管理电脑本地签名，Actions 验签并发布
 ```
+
+把 SSH 公钥（类型和公钥两列）填入 Actions 变量 `CUSTHUB_MASTER_PUBLIC`，私钥留在管理电脑。公开入口名用逗号分隔，写入不入库的 `dist/seed-entry`。首次发版用 `CUSTHUB_SEED_FILE` 指定初始签名种子。推送只生成候选包，运行 `dist/ship.sh` 完成签名和发布。
 
 ### 目录
 

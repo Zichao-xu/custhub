@@ -1,0 +1,113 @@
+name: Release
+run-name: ${{ inputs.run && format('Publish {0}', inputs.run) || 'Build and test' }}
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'docs/**']
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Successful build run on this commit (leave empty to build)
+        type: string
+      manifest:
+        description: Signed release manifest (base64)
+        type: string
+      seed:
+        description: Public seed (base64)
+        type: string
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    if: "!inputs.run"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - run: tools/l10n.py check
+      - run: time tests/run-all.sh
+
+  build:
+    if: "!inputs.run"
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [win7, win-x, mac, linux]
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: mlugg/setup-zig@v2
+        if: matrix.target != 'win7'
+        with: { version: 0.15.2 }
+      - run: ./build.sh release
+        env:
+          ONLY: ${{ matrix.target }}
+      - uses: actions/upload-artifact@v5
+        with:
+          name: bin-${{ matrix.target }}
+          path: dist/out/*
+          if-no-files-found: error
+
+  package:
+    if: "!inputs.run"
+    needs: [acceptance, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: dist/out
+      - run: dist/release.sh package
+      - uses: actions/upload-artifact@v5
+        with:
+          name: candidate
+          path: dist/out/*
+          if-no-files-found: error
+
+  publish:
+    if: inputs.run && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    concurrency: release-publish
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - name: Require this workflow and the exact tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ inputs.run }}
+        run: |
+          [[ "$BUILD" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD" |
+            jq -e --arg sha "$GITHUB_SHA" '.head_sha==$sha and .head_branch=="main" and .path==".github/workflows/release.yml" and .conclusion=="success" and (.event=="push" or .event=="workflow_dispatch")'
+      - uses: actions/download-artifact@v5
+        with:
+          name: candidate
+          run-id: ${{ inputs.run }}
+          github-token: ${{ github.token }}
+          path: dist/out
+      - name: Verify signatures and files
+        env:
+          MASTER: ${{ vars.CUSTHUB_MASTER_PUBLIC }}
+          MANIFEST: ${{ inputs.manifest }}
+          SEED: ${{ inputs.seed }}
+        run: |
+          echo "$MANIFEST" | base64 -d >dist/out/custhub3.release
+          echo "$SEED" | base64 -d >dist/out/custhub3.seed
+          dist/release.sh verify
+      - name: Publish the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=v$(cat VERSION)
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent ||
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$tag" --verify-tag --latest --title "custhub $tag" --generate-notes dist/out/*
