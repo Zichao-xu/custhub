@@ -250,7 +250,7 @@ Machines connect directly whenever possible and use another machine as a relay o
 ```sh
 ./build.sh                                           # Build ./mesh on this machine (custhub itself, for testing)
 ./build.sh release                                   # Cross-compile all release targets (requires zig) → dist/out/
-tests/run-all.sh [suite …]                           # Run all POSIX acceptance tests in parallel in a Debian container (about 8 minutes; JOBS=number of parallel jobs)
+tests/run-all.sh [suite …]                           # Run all POSIX acceptance tests in parallel in Debian containers (JOBS controls the shared group)
 tools/l10n.py sync                                   # Collect new UI strings and add missing translations (runs automatically at release time)
 dist/ship.sh "notes"                                 # Actions tests and builds, the admin signs locally, Actions verifies and publishes
 ```

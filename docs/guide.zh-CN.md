@@ -250,7 +250,7 @@ custhub line                                         # 新机器的一行接入�
 ```sh
 ./build.sh                                           # 本机编一份 ./mesh(就是 custhub, 测试用)
 ./build.sh release                                   # 交叉编译全部发布目标(要 zig) → dist/out/
-tests/run-all.sh [套名 …]                            # Debian 容器里并行跑全部 POSIX 验收(约 8 分钟; JOBS=并行数)
+tests/run-all.sh [套名 …]                            # 在多个 Debian 容器并行跑全部 POSIX 验收，JOBS 控制共享容器的并行数
 tools/l10n.py sync                                   # 收集新界面文字并补译(发版时自动跑)
 dist/ship.sh "说明"                                  # Actions 测试和构建，管理电脑本地签名，Actions 验签并发布
 ```

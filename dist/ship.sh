@@ -27,22 +27,27 @@ git ls-files -z . | rsync -a --from0 --files-from=- ./ "$PUB/"
 # Also delete locally removed files from the public repo
 ( cd "$PUB" && git ls-files -z | while IFS= read -r -d '' f; do [ -e "$OLDPWD/$f" ] || git rm -q -- "$f"; done )
 git -C "$PUB" add -A
+test "$(git -C "$PUB" write-tree)" = "$(git rev-parse HEAD:src/mesh)"
+pushed=no
 if git -C "$PUB" diff --cached --quiet; then echo "   No changes"; else
   git -C "$PUB" -c user.name=Zichao-xu -c user.email=86253726+Zichao-xu@users.noreply.github.com commit -q -m "$V: $MSG"
-  git -C "$PUB" push -q; echo "   Pushed"; fi
+  git -C "$PUB" push -q; pushed=yes; echo "   Pushed"; fi
 sha=$(git -C "$PUB" rev-parse HEAD)
 test "$(git -C "$PUB" rev-parse HEAD^{tree})" = "$(git rev-parse HEAD:src/mesh)"
 find_build(){
   gh run list -R "$REPO" -w release.yml --commit "$sha" --branch main --json displayTitle,databaseId --jq '[.[]|select(.displayTitle=="Build and test")][0].databaseId // empty'
 }
-sleep 4
+# A push can take a while to appear in the run list. Never dispatch a second build for it.
 run=$(find_build)
-if [ -z "$run" ]; then
+if [ -z "$run" ] && [ "$pushed" = no ]; then
   gh workflow run release.yml --ref main -R "$REPO" -f run=
-  sleep 5
-  run=$(find_build)
 fi
-: "${run:?Build not found, retry ship}"
+for delay in 1 2 4 8 16 32; do
+  [ -z "$run" ] || break
+  sleep "$delay"
+  run=$(find_build)
+done
+: "${run:?Build not visible yet. Check Actions and retry ship.}"
 gh run watch "$run" -R "$REPO" --exit-status --interval 20 --compact
 rm -rf dist/out
 gh run download "$run" -R "$REPO" -n candidate -D dist/out
