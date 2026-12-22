@@ -29,6 +29,7 @@ text custhub sh: %s
 text sh file info port:*
 file src/l10n.inc
 file README.zh-CN.md
+file docs/guide.zh-CN.md
 file tools/l10n.py
 # tests that send Chinese aliases, file names and text through on purpose
 file tests/alias-test.sh

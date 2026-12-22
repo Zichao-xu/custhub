@@ -202,7 +202,9 @@ def check():
             except (UnicodeDecodeError, OSError): continue
             bad += ['%s:%d: not English: %s' % (p, i, l.strip()[:80]) for i, l in enumerate(lines, 1) if CJK.search(l) and 'l10n-ok' not in l]
     shape = lambda p: re.findall(r'^(#+) |^(```)', open(os.path.join(ROOT, p), encoding='utf-8').read(), re.M)
-    if shape('README.md') != shape('README.zh-CN.md'): bad.append('README.zh-CN.md: headings / code blocks differ from README.md')
+    for base in ('README', 'docs/guide'):
+        if shape(base + '.md') != shape(base + '.zh-CN.md'):
+            bad.append(base + '.zh-CN.md: headings / code blocks differ from ' + base + '.md')
     print('\n'.join(bad)); print('l10n check: %s' % ('%d problems' % len(bad) if bad else 'ok, %d texts in %d languages' % (len(keys), len(LANGS) + 1)))
     return 1 if bad else 0
 
