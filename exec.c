@@ -1,7 +1,8 @@
-/* custhub exec <目标> [--json] [--timeout 秒] -- 命令…
+/* custhub exec <目标> [--json] [--timeout 秒] <-- 命令… | --script 本机脚本>
  *   在一台或多台机器上跑一条命令, 并行, 拿每台的输出和退出码; 输出一样的合并显示, 一眼看出哪台不一样
  *   目标: 名字、逗号分开的几个、分组(@all @online @win @win7 @linux @android @mac), 能混用("@win7,A-3")
  *   走的是现成的 sh 服务(带命令跑完就退, 回退出码): 对方不用新功能、不用新权限(要有 sh 通行证); 全在发起这头做
+ *   --script: 脚本内容原样送过去, 不经过引号拼接, 对方不落文件; 普通脚本交给对方 sh(有 #! 就用它写的解释器), .ps1 交给 PowerShell
  *   输出: 去掉终端控制码(颜色、光标、标题)和回车, 只留文字; 伪终端里标准输出和错误输出是合在一起的 */
 #include "mesh.h"
 #include <stdio.h>
@@ -10,6 +11,7 @@
 
 #define MAXX 64
 #define XCAP (1024 * 1024)       /* 每台最多收这么多输出 */
+#define CMDCAP 15000             /* 命令 / 脚本最长: 要装进 sh 服务的一帧(16000) */
 typedef struct { char name[32]; int fd, st, code, trunc; buf_t in, out; char err[200]; int64_t t0, ms; } xt_t;   /* st: 0 等 OK, 1 在跑, 2 完 */
 
 static int frame(int fd, int type, const void *p, size_t n)
@@ -52,41 +54,112 @@ static void finish(xt_t *x, const char *err)
     clean(&x->out);
 }
 
+/* 目标 → 名字(空格分开; 守护有位置记录, 知道谁是什么平台、在不在线)。0 成功; 1 问不到守护; 2 守护说不行(out 是原因) */
+static int ask_names(const char *dir, const char *expr, char *out, size_t cap)
+{
+    char rq[1100]; int rl = snprintf(rq, sizeof rq, "TARGETS %s\n", expr);
+    if (rl >= (int)sizeof rq) { snprintf(out, cap, "目标太长"); return 2; }
+    int fd = ctl_open_raw(dir);
+    if (fd < 0) return 1;
+    if (p_send(fd, rq, (size_t)rl) != rl) { p_close(fd); return 1; }
+    size_t n = 0; long r;
+    while (n < cap - 1 && (r = p_recv(fd, out + n, cap - 1 - n)) > 0) n += (size_t)r;
+    p_close(fd); out[n] = 0;
+    char *nl = strchr(out, '\n'); if (nl) *nl = 0;
+    if (!out[0]) { snprintf(out, cap, "守护没回话(旧版本?)"); return 2; }
+    if (!strncmp(out, "ERR ", 4)) { memmove(out, out + 4, strlen(out + 4) + 1); return 2; }
+    return 0;
+}
+
+static int has_name(const char *list, const char *name)
+{
+    size_t l = strlen(name);
+    for (const char *p = list; (p = strstr(p, name)); p += l)
+        if ((p == list || p[-1] == ' ') && (!p[l] || p[l] == ' ')) return 1;
+    return 0;
+}
+
+/* 读本机脚本 → 要跑的命令 cmd, 和要从标准输入送的内容 in(只有 .ps1 用)。0 成功, 失败时已说明原因 */
+static int load_script(const char *path, int ps, char *cmd, size_t cap, buf_t *in)
+{
+    static char s[CMDCAP + 2];
+    void *f = p_fopen(path, "rb");
+    if (!f) { fprintf(stderr, "打不开脚本 %s\n", path); return -1; }
+    size_t n = fread(s, 1, sizeof s - 1, f); int bad = ferror((FILE *)f); fclose(f);
+    if (bad) { fprintf(stderr, "读不了脚本 %s\n", path); return -1; }
+    if (n > CMDCAP) { fprintf(stderr, "脚本太长(最多 %d 字节): 先用 custhub send 传过去, 再 exec 执行\n", CMDCAP); return -1; }
+    s[n] = 0;
+    if (memchr(s, 0, n)) { fprintf(stderr, "%s 不是 UTF-8 文本脚本\n", path); return -1; }
+    char *p = s;
+    if (n >= 3 && !memcmp(p, "\xef\xbb\xbf", 3)) { p += 3; n -= 3; }      /* BOM */
+    if (!p[strspn(p, " \t\r\n")]) { fprintf(stderr, "脚本是空的: %s\n", path); return -1; }
+    if (ps) {     /* 命令行只有 8191 字符, 脚本走标准输入; base64 免得受代码页影响; 用 $input 读: PowerShell 2.0(Win7)会先把标准输入收走, [Console]::In 读到的是空 */
+        static char b[CMDCAP / 3 * 4 + 8]; b64_encode((const uint8_t *)p, n, b); buf_add(in, b, strlen(b));
+        snprintf(cmd, cap, "powershell -NoProfile -Command \"iex ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]::Join('',@($input)))))\"");
+        return 0;
+    }
+    size_t w = 0;                                        /* Windows 换行 → \n */
+    for (size_t i = 0; i < n; i++) if (p[i] != '\r' || p[i + 1] != '\n') p[w++] = p[i];
+    p[w] = 0;
+    if (strncmp(p, "#!", 2)) { snprintf(cmd, cap, "%s", p); return 0; }
+    /* 有 #!: exec 解释器 -c '脚本'(单引号写成 '\''); 只认能用 -c 的(各种 sh、python) */
+    size_t ll = strcspn(p, "\n"), o; char line[200], t[200], *sv = NULL; int known = 0;
+    if (ll - 2 >= sizeof line) { fprintf(stderr, "脚本第一行太长\n"); return -1; }
+    memcpy(line, p + 2, ll - 2); line[ll - 2] = 0; snprintf(t, sizeof t, "%s", line);
+    for (char *k = m_tok(t, " \t", &sv); k; k = m_tok(NULL, " \t", &sv)) {
+        const char *b = strrchr(k, '/'); b = b ? b + 1 : k; size_t bl = strlen(b);
+        if (!strncmp(b, "python", 6) || (bl >= 2 && !strcmp(b + bl - 2, "sh"))) known = 1;
+    }
+    if (!known) { fprintf(stderr, "--script 只支持 sh / bash 一类、python 和 .ps1; 这个脚本写的是 #!%s\n", line); return -1; }
+    o = (size_t)snprintf(cmd, cap, "exec %s -c '", line);
+    for (char *c = p; *c; c++) {
+        if (o + 6 >= cap) { fprintf(stderr, "脚本太长(单引号转义后超过 %d 字节): 先用 custhub send 传过去, 再 exec 执行\n", CMDCAP); return -1; }
+        if (*c == '\'') { memcpy(cmd + o, "'\\''", 4); o += 4; } else cmd[o++] = *c;
+    }
+    cmd[o++] = '\''; cmd[o] = 0;
+    return 0;
+}
+
 int cmd_exec(int argc, char **argv)
 {
-    /* argv: 目录 目标 [--json] [--timeout 秒] -- 命令… */
-    const char *dir = argv[0], *tg = argc > 1 ? argv[1] : "";
+    /* argv: 目录 目标 [--json] [--timeout 秒] <-- 命令… | --script 文件> */
+    const char *dir = argv[0], *tg = argc > 1 ? argv[1] : "", *script = NULL;
     int json = 0, tmo = 60, i = 2;
     for (; i < argc && strcmp(argv[i], "--"); i++) {
         if (!strcmp(argv[i], "--json")) json = 1;
         else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) tmo = atoi(argv[++i]);
-        else { i = argc; break; }
+        else if (!strcmp(argv[i], "--script") && i + 1 < argc) script = argv[++i];
+        else { i = argc + 1; break; }
     }
-    if (i >= argc - 1 || tmo <= 0) {
+    if ((script ? i != argc : i >= argc - 1) || tmo <= 0) {
         fprintf(stderr, "用法: custhub exec <目标> [--json] [--timeout 秒] -- 命令…\n"
+                        "      custhub exec <目标> [--json] [--timeout 秒] --script <本机脚本>   (sh / bash / python 脚本, 或给 Windows 的 .ps1)\n"
                         "  目标: 名字 / 逗号分开的几个 / 分组 @all @online @win @win7 @linux @android @mac(能混用, 如 @win7,A-3)\n"
                         "  要有对方的 sh 通行证; 输出一样的机器合并显示; 全部退出码 0 才返回 0\n");
         return 2;
     }
-    static char cmd[15000]; size_t cl = 0;
-    for (int k = i + 1; k < argc; k++) {
+    static char cmd[CMDCAP + 1]; size_t cl = 0; buf_t in = { 0 };
+    size_t sl = script ? strlen(script) : 0;
+    int ps = sl > 4 && script[sl - 4] == '.' && (script[sl - 3] | 32) == 'p' && (script[sl - 2] | 32) == 's' && script[sl - 1] == '1';
+    if (script) { if (load_script(script, ps, cmd, sizeof cmd, &in)) return 2; }
+    else for (int k = i + 1; k < argc; k++) {
         size_t l = strlen(argv[k]);
         if (cl + l + 2 >= sizeof cmd) { fprintf(stderr, "命令太长\n"); return 2; }
         if (cl) cmd[cl++] = ' ';
         memcpy(cmd + cl, argv[k], l); cl += l;
     }
-    cmd[cl] = 0;
-    /* 目标 → 名字(守护有位置记录, 知道谁是什么平台、在不在线) */
-    char rq[1100], names[2048]; snprintf(rq, sizeof rq, "TARGETS %s", tg);
-    int cfd = ctl_open_raw(dir);
-    if (cfd < 0) return 1;
-    size_t rl = strlen(rq); rq[rl] = '\n';
-    if (p_send(cfd, rq, rl + 1) != (long)(rl + 1)) { p_close(cfd); return 1; }
-    size_t nn = 0; long r;
-    while (nn < sizeof names - 1 && (r = p_recv(cfd, names + nn, sizeof names - 1 - nn)) > 0) nn += (size_t)r;
-    p_close(cfd); names[nn] = 0;
-    char *nl = strchr(names, '\n'); if (nl) *nl = 0;
-    if (!strncmp(names, "ERR", 3) || !names[0]) { fprintf(stderr, "%s\n", names[0] ? names + 4 : "守护没回话(旧版本?)"); return 2; }
+    if (!script) cmd[cl] = 0;
+    char names[2048]; int rc = ask_names(dir, tg, names, sizeof names);
+    if (rc) { if (rc == 2) fprintf(stderr, "%s\n", names); return rc; }
+    if (script) {                                        /* 脚本和系统对不上: 一台都不跑, 先说清楚 */
+        char win[2048], t[2048], *sv = NULL; int wr = ask_names(dir, "@win", win, sizeof win), bad = 0;
+        if (wr == 1) return 1;
+        if (wr) win[0] = 0;                              /* 一台 Windows 都没有 */
+        snprintf(t, sizeof t, "%s", names);
+        for (char *k = m_tok(t, " ", &sv); k; k = m_tok(NULL, " ", &sv))
+            if (has_name(win, k) != ps) { fprintf(stderr, ps ? "%s 不是 Windows, 跑不了 .ps1\n" : "%s 是 Windows, 脚本要写成 .ps1\n", k); bad = 1; }
+        if (bad) return 2;
+    }
     static xt_t X[MAXX]; int nx = 0;
     char *sv = NULL;
     for (char *t = m_tok(names, " ", &sv); t && nx < MAXX; t = m_tok(NULL, " ", &sv)) {
@@ -109,7 +182,7 @@ int cmd_exec(int argc, char **argv)
         for (int j = 0; j < nq; j++) {
             if (!q[j].rev) continue;
             xt_t *x = &X[map[j]];
-            r = p_recv(x->fd, b, sizeof b);
+            long r = p_recv(x->fd, b, sizeof b);
             if (r == P_AGAIN) continue;
             if (r <= 0) { finish(x, x->st == 0 ? "守护断开了" : "连接断了(命令还没跑完)"); continue; }
             buf_add(&x->in, b, (size_t)r);
@@ -123,7 +196,9 @@ int cmd_exec(int argc, char **argv)
                 }
                 buf_eat(&x->in, ll + 1); x->st = 1;
                 char o[15200]; int ol = snprintf(o, sizeof o, "50 400 dumb\n%s", cmd);   /* 宽一点, 免得伪终端折行 */
-                if (frame(x->fd, 'O', o, (size_t)ol) || frame(x->fd, 'E', NULL, 0)) { finish(x, "发不出去"); continue; }
+                int bad = frame(x->fd, 'O', o, (size_t)ol);
+                for (size_t d = 0; !bad && d < in.len; d += 16000) bad = frame(x->fd, 'D', in.p + d, in.len - d < 16000 ? in.len - d : 16000);
+                if (bad || frame(x->fd, 'E', NULL, 0)) { finish(x, "发不出去"); continue; }
             }
             size_t off = 0;                              /* 帧: 'D' 输出, 'X' 退出码 */
             while (x->st == 1 && x->in.len - off >= 3) {
@@ -166,9 +241,9 @@ int cmd_exec(int argc, char **argv)
                 done[j] = 1;
                 wl += (size_t)snprintf(who + wl, sizeof who - wl, "%s%s", wl ? " " : "", y->name);
             }
-            if (x->err[0]) printf("── %s  ✘ %s\n", who, x->err);
+            if (x->err[0]) printf("── %s  ✘ %s%s%s\n", who, x->err, x->out.len ? "(下面是断开前收到的输出)" : "", x->trunc ? "(输出太长, 截掉了)" : "");
             else printf("── %s  %s 退出码 %d%s\n", who, x->code ? "✘" : "✔", x->code, x->trunc ? "(输出太长, 截掉了)" : "");
-            if (!x->err[0] && x->out.len) { fwrite(x->out.p, 1, x->out.len, stdout); printf("\n"); }
+            if (x->out.len) { fwrite(x->out.p, 1, x->out.len, stdout); printf("\n"); }
         }
         int ok = 0; for (int k = 0; k < nx; k++) if (!X[k].err[0] && !X[k].code) ok++;
         printf("(%d 台, 成功 %d, %.1f 秒)\n", nx, ok, tmax / 1000.0);

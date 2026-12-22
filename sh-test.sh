@@ -40,6 +40,9 @@ o=$(S -- echo hello </dev/null | od -An -c | tr -s ' ' | sed 's/ *$//'); c=$?
 [ "$o" = " h e l l o \n" ] && [ $c = 0 ] && ok "命令模式输出逐字节原样(没有 \\r、没有回显), 退出码 0" || ng "echo: [$o] $c"
 S -- 'exit 3' </dev/null >/dev/null; c=$?
 [ $c = 3 ] && ok "退出码原样带回(3)" || ng "退出码: $c"
+$M sh "$T/e" b -- 'echo first; sleep 4; echo last' </dev/null >"$T/live" 2>/dev/null & lp=$!; sleep 2
+o=$(cat "$T/live"); wait $lp
+[ "$o" = first ] && grep -qx last "$T/live" && ok "长任务边跑边出输出, 不等跑完" || ng "实时输出: 2 秒时 [$o]"
 S -- 'kill -9 $$' </dev/null >/dev/null; c=$?
 [ $c = 137 ] && ok "被信号杀: 128+9" || ng "被杀退出码: $c"
 o=$(S -- stty size </dev/null | tr -d '\r')

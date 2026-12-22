@@ -68,11 +68,12 @@ custhub sh 公司电脑                                  # 填机器名的地方
 custhub sh A-2                                       # 交互终端
 custhub sh A-2 -- ipconfig                           # 跑一条命令, 退出码原样带回
 custhub exec @online -- uptime                       # 多台并行跑; 目标: A-2 / A-2,A-7 / @all @online @win @win7 @linux @android @mac
+custhub exec A-5,A-11 --script 检查.sh                 # 跑本机的脚本: 不用管引号, 对方不留文件; Windows 用 .ps1
 custhub connect A-2 3389                             # 标准输入输出接到对方本机端口
 ssh -o ProxyCommand="custhub connect %h 22" A-2      # 对方有 sshd 时, 22 当普通端口用
 ```
 
-`exec` 走 shell 服务（要 sh 通行证），可加 `--json`、`--timeout 秒`。输出去掉终端控制码；输出和退出码都一样的机器合成一组显示。全部退出码为 0 才返回 0。Windows 上命令交给 `cmd.exe /c`，代码页已切成 UTF-8。
+`exec` 走 shell 服务（要 sh 通行证），可加 `--json`、`--timeout 秒`。输出去掉终端控制码；输出和退出码都一样的机器合成一组显示。全部退出码为 0 才返回 0。超时或中途断开时，已经收到的输出照样显示。`--script` 最长 15000 字节，按脚本第一行的 `#!` 选解释器（没写就用 sh）；脚本和对方系统对不上时一台都不跑。Windows 上命令交给 `cmd.exe /c`，代码页已切成 UTF-8。
 
 ### 服务转发（把别的机器上的端口搬到本机）
 
@@ -279,40 +280,6 @@ custhub line                                         # 新机器的一行接入�
 dist/ship.sh "说明"                                  # 发版: 提交干净、全套验收全过 → 同步公开仓库 → release.sh
 dist/release.sh <owner>/<repo> [--dry]               # 只发版: 编、签发布清单和种子(主钥匙要已解锁)、gh release create
 ```
-
-### AXIS UDP 试验
-
-用 AXIS 源码工作树构建试验版：
-
-```sh
-AXIS_ROOT=/path/to/axis OUT=mesh-axis ./build.sh
-```
-
-两端使用试验版，保持原有成员名单和端口通行证。服务端用 `custhub expose 49000` 开放端口，客户端用 `custhub forward 127.0.0.1:49000 对方机器 49000 --axis-udp` 开转发。转发列表会显示 `UDP (AXIS)`、连接结果和丢包数。
-
-显式试验模式每个 UDP 数据报最多 1199 字节，超出时计入丢包。
-
-启用了 AXIS 的双方会在新建普通 UDP 转发会话时自动协商 AXIS。原有转发配置、地址、端口和 UDP 报文大小上限继续使用。旧端和未能完成 AXIS 握手的普通转发走兼容 UDP。直连和中转沿用 CustHub 的链路，旧版中转也可转发。成员身份和端口通行证仍由 CustHub 核验。
-
-本机回归可执行 `python3 axis-udp-test.py ./mesh-axis /path/to/stock-custhub`。脚本启动隔离节点、用临时密钥和回环 UDP 服务验证转发。
-
-### ARM64 灰度包
-
-在 ARM64 Mac 上用 Zig 打包，命令只在指定目录写两个程序和签名清单。SSH agent 需要加载该灰度网主公钥对应的签名钥匙。
-
-```sh
-dist/axis-pilot.sh /path/to/axis /path/to/new-pilot-directory 39 "pilot-a pilot-b" pilot-master.pub
-```
-
-用隔离灰度网和独立发布地址分发。灰度清单限定允许安装的节点，名单外成员仍可能缓存它。升级会重启守护进程，应在空闲时逐台升级。先检查普通转发，再另开端口试 AXIS。
-
-本机签名升级回归可用 `python3 axis-release-test.py prepare <临时目录> <旧版程序>` 生成测试主钥匙和节点。用这把临时钥匙签发只给 `x y` 的包，再执行 `python3 axis-release-test.py run <临时目录> <签名包目录> <旧版程序>`。执行环境需要 CustHub 支持的下载工具。
-
-需要手动退回时，在节点目录的 `upgrade.bad` 中记录试验版本及次数 `2`，然后在停止服务的状态下换回程序旁的 `.old` 并启动。这个记录能拦住缓存清单再次触发安装。再次升级前另存一份需要长期保留的旧程序。
-
-### AXIS 切换版
-
-`AXIS_ROOT=/path/to/axis ./build.sh release` 生成全部发布平台的程序。使用发布包附的源码重建时，可在解压目录执行 `AXIS_ROOT="$PWD/axis" ./build.sh release`。签发已经验收的包可执行 `AXIS_ROOT=/path/to/axis dist/release.sh <owner>/<repo> --built <产物目录> --dry`。放量期间沿用同一批程序和摘要，按已连接设备的验收结果更新签名清单，扩到全网时去掉 `only` 限制。
 
 ### 测试
 

@@ -45,6 +45,33 @@ ok "--json: 每台一条, 有 ok / code / output / error" '$M exec "$T/x" r,y --
 import json,sys; a=json.load(sys.stdin); assert len(a)==2 and all(x[\"ok\"] and x[\"code\"]==0 and x[\"output\"]==\"hi\" and x[\"error\"] is None for x in a)"'
 o=$($M exec "$T/x" r --timeout 2 -- sleep 30 2>&1)
 ok "超时: 标出来, 不卡住" 'echo "$o" | grep -q "✘ 超时"'
+o=$($M exec "$T/x" r --timeout 2 -- 'echo 走到第一步; sleep 30' 2>&1); rc=$?
+ok "超时: 已经收到的输出照样显示, 返回非 0" 'echo "$o" | grep -q "✘ 超时" && echo "$o" | grep -qx "走到第一步" && [ $rc != 0 ]'
+
+echo "== 3b --script: 本机脚本原样跑"
+cat >"$T/a.sh" <<'EOF'
+for i in 1 2; do echo "第 $i 个 '单' \"双\" \$x"; done
+exit 5
+EOF
+o=$($M exec "$T/x" r,y --script "$T/a.sh" 2>&1)
+ok "循环、单双引号、中文原样, 退出码带回, 多台合并" 'echo "$o" | grep -q "^── r y  ✘ 退出码 5" && echo "$o" | grep -qxF "第 2 个 '"'单'"' \"双\" \$x"'
+printf '#!/usr/bin/env bash\r\na=(x "y z")\r\necho "${a[1]}" '"'q'"'\r\n' >"$T/b.sh"
+o=$($M exec "$T/x" r --script "$T/b.sh" 2>&1)
+ok "#! 写了 bash 就用 bash; Windows 换行也行" 'echo "$o" | grep -qx "y z q"'
+printf '#!/usr/bin/env python3\nprint("it'"'"'s", 1+1)\n' >"$T/c.py"
+o=$($M exec "$T/x" r --script "$T/c.py" 2>&1)
+ok "python 脚本" 'echo "$o" | grep -qx "it'"'"'s 2"'
+echo 'echo 不该跑' >"$T/d.ps1"
+o=$($M exec "$T/x" r --script "$T/d.ps1" 2>&1); rc=$?
+ok ".ps1 发给不是 Windows 的: 不跑, 说清楚" 'echo "$o" | grep -q "r 不是 Windows" && [ $rc = 2 ]'
+{ head -c 15001 /dev/zero | tr '\0' '#'; } >"$T/e.sh"
+o=$($M exec "$T/x" r --script "$T/e.sh" 2>&1); rc=$?
+ok "太长: 不跑, 说清楚" 'echo "$o" | grep -q "脚本太长" && [ $rc = 2 ]'
+o=$($M exec "$T/x" r --script "$T/none.sh" 2>&1); rc=$?
+ok "没有这个脚本: 说清楚" 'echo "$o" | grep -q "打不开脚本" && [ $rc = 2 ]'
+o=$($M exec "$T/x" r --script "$T/a.sh" -- echo hi 2>&1); rc=$?
+ok "--script 和 -- 命令 不能一起写" 'echo "$o" | grep -q "^用法" && [ $rc = 2 ]'
+
 o=$($M exec "$T/x" nobody -- echo 2>&1); rc=$?
 ok "名单里没有的名字: 说清楚, 返回用法错" 'echo "$o" | grep -q "名单里没有 nobody" && [ $rc = 2 ]'
 o=$($M exec "$T/x" z -- echo hi 2>&1)

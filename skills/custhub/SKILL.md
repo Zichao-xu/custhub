@@ -35,14 +35,25 @@ custhub inventory --json
 ## 跑命令(一台或多台, 并行)
 ```
 custhub exec <目标> [--json] [--timeout 秒] -- 命令…
+custhub exec <目标> [--json] [--timeout 秒] --script <本机脚本>
 ```
 - 目标: `A-2` / `A-2,A-7` / 分组 `@all` `@online` `@win` `@win7` `@linux` `@android` `@mac`(都不含本机, 能混用: `@win7,A-3`)
-- `--json`: 每台 `{name, ok, code, ms, truncated, output, error}`; `error` 非空 = 没跑成(不在线、没权限、超时)
+- **命令里有引号、循环、多行就用 `--script`**: 脚本写在本机文件里原样跑, 不用转义、base64 或先 `send`; 对方不留文件。`--` 后面分成几段的参数会用空格拼起来, 引号会丢
+  - sh / bash / python 按第一行 `#!` 选解释器, 没写就是 sh; Windows 用 `.ps1`(UTF-8); 最长 15000 字节; 不能带参数; 需要 root 的安卓机在脚本里写 `su <<'EOF'`
+- `--json`: 每台 `{name, ok, code, ms, truncated, output, error}`; `error` 非空 = 没跑成(不在线、没权限、超时); 超时或中途断开时 `output` 里是已经收到的部分, 不加 `--json` 也会显示
 - 不加 `--json` 时输出一样的机器合成一组显示, 一眼看出哪台不一样
 - 全部退出码 0 才返回 0; 用法错返回 2
 - **Windows 上命令交给 `cmd.exe /c`(代码页已切 UTF-8, 中文正常)**: 用 cmd 语法; 要 PowerShell 就写 `powershell -NoProfile -Command "…"`
 - 输出是伪终端里的: 标准输出和错误输出合在一起, 已去掉颜色和控制码; 每台最多收 1MB
 - 默认超时 60 秒; 长任务加 `--timeout`
+
+## 长任务(几分钟以上: 装软件、打包、下载)
+```
+custhub sh <名字> -- "$(cat 本机脚本.sh)" </dev/null
+```
+- 没有时间上限, 边跑边出输出, 退出码原样带回; 整段脚本放在一对双引号的 `$(cat …)` 里, 里面的引号和换行都不会丢(对方是 sh; Windows 写一行 cmd 命令)
+- **在 Claude Code 里用 Bash 的 `run_in_background` 跑这条**: 跑完会自动通知, 中途读它的输出文件看进度。不要自己写 `sleep` 轮询, 也不要用 `exec` 猜一个很大的 `--timeout`(它跑完才一次显示)
+- 连接断了对方的命令会一起停。只有命令本身会断网、重启 custhub 或重启机器时, 才在对方用 `setsid … >日志 2>&1 </dev/null &` 脱离出去, 再回来看日志
 
 ## 传文件
 ```
