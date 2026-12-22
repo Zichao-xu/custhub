@@ -64,12 +64,13 @@ v4up(){ $M ls "$T/a" | grep -qE "^  r +127.0.0.1:$PR +ok$"; }
 echo_ok(){ [ "$(printf "$1" | $M connect "$T/a" r $ECHO 2>/dev/null)" = "$1" ]; }
 
 echo "== 1 Test and track IPv4 and IPv6 reachability separately"
-wait_for 20 grep -q "reachable: public address \[::1\]:$PX" "$T/r.log"
+# Observe the CLI itself within the original deadline. The log and CLI are separate observations.
+v6_visible(){ $M ls "$T/r" | grep -q "^IPv6: open: \[::1\]:$PX accepts outside connections, reachable"; }
+ok "ls on r includes an IPv6 line" 'wait_for 20 v6_visible'
 ok "r is reachable over IPv4 (existing member list seed skips observation)" 'grep -q "reachable: public address 127.0.0.1:$PR" "$T/r.log"'
 ok "r is reachable over IPv6 only after a passes the connect-back test for r and the observation period ends" 'grep -q "IPv6 port: open: \[::1\]:$PX accepts outside connections, under observation" "$T/r.log" && grep -q "reachable: public address \[::1\]:$PX (observation period passed)" "$T/r.log"'
-ok "ls on r includes an IPv6 line" '$M ls "$T/r" | grep -q "^IPv6: open: \[::1\]:$PX accepts outside connections, reachable"'
-wait_for 15 eval '$M ls "$T/a" | grep -q "IPv6=\[::1\]:$PX"'
-ok "a receives a position record for r with an IPv6 address" '$M ls "$T/a" | grep -q "^  r .*IPv6=\[::1\]:$PX"'
+v6_record(){ $M ls "$T/a" | grep -q "^  r .*IPv6=\[::1\]:$PX"; }
+ok "a receives a position record for r with an IPv6 address" 'wait_for 15 v6_record'
 ok "a reports outbound IPv6 but is unreachable (6=-)" '$M ls "$T/r" | grep -q "^  a .*IPv6=-"'
 
 echo "== 2 Both links stay up, new traffic prefers IPv6"
