@@ -1,4 +1,4 @@
-# custhub
+# <img src="./custhub.svg" width="48" height="48" alt="" align="absmiddle"> custhub
 
 English · [简体中文](README.zh-CN.md) <!-- l10n-ok -->
 
