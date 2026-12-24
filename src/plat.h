@@ -162,6 +162,11 @@ const char *Tx(const char *s);
 void   T_LINES(FILE *o, const char *s);
 #define N_(s) s
 void   lang_init(void);
+int    lang_count(void);
+int    lang_choice(void);
+const char *lang_name(int i);
+int    lang_save(int i);
+int    cmd_lang(int argc, char **argv, int json);
 void   lang_set(const char *s);
 const char *lang_get(void);
 int  cp_next(const char *s, int *w);         /* bytes of the first character of s, *w = the terminal cells it takes */

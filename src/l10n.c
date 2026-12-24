@@ -25,11 +25,71 @@ void lang_set(const char *s)
         if (!strncmp(s, CODE[i], 2) && !((s[2] >= 'a' && s[2] <= 'z') || (s[2] >= 'A' && s[2] <= 'Z'))) cur = i;
 }
 
+/* Choice zero follows the system. Keep native names readable in every locale. */
+static const char *const names[] = { "English", "简体中文", "Español", "Português", "Français", "Русский", "日本語" }; /* l10n-ok */
+static int saved, system_lang, overridden;
+int lang_count(void) { return NLANG + 1; }
+int lang_choice(void) { return saved; }
+const char *lang_name(int i) { return i ? names[i-1] : T("System default"); }
+static const char *code(int i) { return i ? CODE[i-1] : "auto"; }
+
+static int choice(const char *s)
+{
+    for (int i = 0; i < lang_count(); i++) if (!strcmp(s, code(i))) return i;
+    return -1;
+}
+
+static int pref_path(char *path, size_t cap)
+{
+    int n = snprintf(path, cap, "%s%clanguage", p_user_dir(), p_sep());
+    return n > 0 && (size_t)n < cap ? 0 : -1;
+}
+
 void lang_init(void)
 {
-    static const char *const V[] = { "CUSTHUB_LANG", "LC_ALL", "LC_MESSAGES", "LANG" };
-    for (int i = 0; i < 4; i++) { const char *e = getenv(V[i]); if (e && *e) { lang_set(e); return; } }
-    char b[32]; if (!p_ui_lang(b, sizeof b)) lang_set(b);
+    const char *e = getenv("CUSTHUB_LANG");
+    overridden = e && *e;
+    static const char *const V[] = { "LC_ALL", "LC_MESSAGES", "LANG" };
+    char b[32] = "", path[1200];
+    const char *locale = NULL;
+    for (size_t i = 0; i < sizeof V / sizeof *V; i++) {
+        locale = getenv(V[i]); if (locale && *locale) break;
+    }
+    if (!locale || !*locale) locale = !p_ui_lang(b, sizeof b) ? b : "en";
+    lang_set(locale);
+    system_lang = cur;
+    saved = !pref_path(path, sizeof path) && m_read(path, b, sizeof b) > 0 ? choice(b) : 0;
+    if (saved < 0) saved = 0;
+    if (overridden) lang_set(e);
+    else if (saved) cur = saved - 1;
+}
+
+int lang_save(int i)
+{
+    char path[1200];
+    if (pref_path(path, sizeof path) || p_mkdir(p_user_dir()) || m_write(path, code(i), strlen(code(i)))) return -1;
+    saved = i;
+    cur = saved ? saved - 1 : system_lang;
+    return 0;
+}
+
+int cmd_lang(int argc, char **argv, int json)
+{
+    int effective = cur;
+    if (json) cur = 0;
+    int i = argc == 2 ? saved : argc == 3 ? choice(argv[2]) : -1;
+    if (i < 0) {
+        fprintf(stderr, T("Usage: custhub lang [auto|en|zh|es|pt|fr|ru|ja]\n"));
+        return 2;
+    }
+    if (argc == 3 && lang_save(i)) { fprintf(stderr, "%s\n", T("Cannot save language")); return 1; }
+    if (argc == 2 || overridden) cur = effective;
+    if (json) printf("{\"language\":\"%s\",\"effective\":\"%s\"}\n", code(saved), lang_get());
+    else {
+        printf("%s: %s (%s)\n", T("Language"), lang_name(saved), code(saved));
+        if (!saved || overridden) printf("%s: %s (%s)\n", overridden ? "CUSTHUB_LANG" : T("System"), names[cur], lang_get());
+    }
+    return 0;
 }
 
 const char *T(const char *en)

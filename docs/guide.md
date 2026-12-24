@@ -99,6 +99,8 @@ Alerts cover only three conditions: a machine has been offline for 10 minutes, i
 
 ### Terminal interface
 
+Select a machine to see its connection and forwarding addresses below the list. Press `Tab` to reveal its join code, public key prefix and punch endpoints. Press `Tab` again to collapse. Narrow terminals use fewer columns.
+
 Run `custhub` to see the machine list (online status, version, capabilities, direct connection or which machine acts as the relay, TCP / UDP). Select a machine and press Enter to open a shell, `v` to view passes on this machine, `i` to install a pass someone sent you, `e` to edit the selected machine's aliases, or `f` to view forwards and open ports on this machine and the forwarding addresses of all machines (the selected machine's details also show its aliases and addresses). Press `u` to unlock the master key and enable admin functions: `a` to approve a machine waiting to join, `s` to sign a pass, `n` to get a one-line join command for a new machine, `d` to remove a machine from the member list, or `l` to lock the master key.
 
 ### For AI agents
@@ -269,7 +271,9 @@ Set the Actions variable `CUSTHUB_MASTER_PUBLIC` to the SSH public key (type and
 
 ### Language Support
 
-Source code, logs, `--json` output, and data exchanged between machines are all in English. User-facing text is available in English, Simplified Chinese, Spanish, Portuguese, French, Russian, and Japanese. By default, custhub uses the system language. Set `CUSTHUB_LANG=en` to specify a language explicitly. Unsupported languages fall back to English.
+Source code, logs, `--json` output, and data exchanged between machines are all in English. User-facing text is available in English, Simplified Chinese, Spanish, Portuguese, French, Russian, and Japanese.
+
+Run `custhub lang` to see the saved and effective languages. Use `custhub lang zh` to save Simplified Chinese for your account, or `custhub lang auto` to follow the system. In the terminal UI press `g` even when locked, select with ↑↓, then press Enter to save or Esc to cancel. `CUSTHUB_LANG=en` overrides the preference at startup. Unset it to use the saved choice.
 
 Write new features in English as usual and mark user-facing text as follows:
 
@@ -277,7 +281,7 @@ Write new features in English as usual and mark user-facing text as follows:
 - `N_("…")`: For text stored for later use or sent to another machine. Keeps the text in English. Use `Tx(value)` to translate it when displayed.
 - Log messages (`logf_`) do not need to be marked.
 
-Each local build automatically collects new strings in `src/l10n.inc` and reports any issues. The release process automatically fills in missing translations (using the local codex or claude CLI). It stops the release if any translations are missing, format specifiers do not match, any strings are unmarked, or the source code contains text in a language other than English. You can edit translations directly in `src/l10n.inc` without having your changes overwritten. To add a language, add an entry to both `LANGS` in `tools/l10n.py` and `CODE` in `src/l10n.c`.
+Each local build automatically collects new strings in `src/l10n.inc` and reports any issues. The release process automatically fills in missing translations (using the local codex or claude CLI). It stops the release if any translations are missing, format specifiers do not match, any strings are unmarked, or the source code contains text in a language other than English. You can edit translations directly in `src/l10n.inc` without having your changes overwritten. To add a language, update `LANGS` in `tools/l10n.py` and the matching `names` and `CODE` entries in `src/l10n.c`.
 
 ### Tests
 

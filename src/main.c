@@ -76,6 +76,10 @@ int cmd_mesh(int argc, char **argv)
     if (!js && !(argc > 1 && !strcmp(argv[1], "run"))) lang_init();       /* the daemon and --json speak English */
     p_private_files();                                   /* Keys, tokens, passes, logs: only the owner can read and write */
     const char *c = argc > 1 ? argv[1] : "";
+    if (!strcmp(c, "lang")) {
+        if (JSON) lang_init();
+        return cmd_lang(argc, argv, JSON);
+    }
     /* The node directory is optional for sh / connect / ls / code: if the first argument is not a node directory, use the default (prefer the user-mode installation if present) */
     static char *av2[64];
     if (argc >= 2 && argc < 62 && (!strcmp(c, "sh") || !strcmp(c, "connect") || !strcmp(c, "ls") || !strcmp(c, "code") || !strcmp(c, "line") || !strcmp(c, "ping") || !strcmp(c, "netcheck") || !strcmp(c, "bench") || !strcmp(c, "send") || !strcmp(c, "pull") || !strcmp(c, "inventory") || !strcmp(c, "exec") || !strcmp(c, "log") || !strcmp(c, "watch") || !strcmp(c, "wait") || !strcmp(c, "alerts") || !strcmp(c, "expose") || !strcmp(c, "forward") || !strcmp(c, "dht") || !strcmp(c, "dns") || !strcmp(c, "alias")) &&
@@ -323,6 +327,7 @@ int cmd_mesh(int argc, char **argv)
                  "\n"
                  "Everyday\n"
                  "  custhub ls                        who is in the network and whether they are up\n"
+                 "  custhub lang [auto|en|zh|es|pt|fr|ru|ja]  display language (g in the terminal UI)\n"
                  "  custhub alias [<machine> <alias>...]  give machines aliases (local only), usable wherever a name is; alias del <alias> removes one\n"
                  "  custhub sh <machine>              open a terminal on it\n"
                  "  custhub sh <machine> -- <command> run one command there, exit code passed through\n"

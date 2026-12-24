@@ -21,6 +21,8 @@ static char my6[200] = "", mycap[32] = "", mytp[200] = "", myup[200] = "";   /* 
 static char tdir[1200], tself[1200], me[64] = "?", info[200] = "", msg[600] = "", mykey[48] = "";
 static int unlocked, sel, top, rows = 24, cols = 80, msg_err;
 static int64_t t_ls, t_status, t_pend;
+static unsigned alerts;
+static char alert_node[32];
 static int watching; static char watch_base[1024]; static int64_t watch_end;
 
 /* ---------- Output ---------- */
@@ -33,14 +35,53 @@ static void out(const char *fmt, ...)
 }
 static void flush_out(void) { p_stdout_write(S.p, S.len); S.len = 0; }
 
-/* Truncate or pad with spaces to w cells by display width */
+/* Fade only overflowing text. ANSI has no alpha, so use the xterm gray
+   ramp over the last few cells, keeping the row background intact. */
+static int fade_edges;
 static void cell(const char *s, int w)
 {
-    int used = 0, cw;
-    for (int n; *s && (n = cp_next(s, &cw)) && used + cw <= w; s += n, used += cw) buf_add(&S, s, (size_t)n);
-    for (; used < w; used++) buf_add(&S, " ", 1);
+    if (w <= 0) return;
+    int cut = disp_w(s) > w, fade = cut && fade_edges && w >= 4;
+    int limit = w - (cut && !fade), used = 0, cw;
+    int span = w / 2 < 5 ? w / 2 : 5;  /* keep at least half of short fields clear */
+    for (int n; *s && (n = cp_next(s, &cw)) && used + cw <= limit; s += n, used += cw) {
+        int left = limit - used - cw;
+        if (fade && left < span) out("\x1b[38;5;%dm", 237 + 14 * left / (span - 1));
+        buf_add(&S, s, (size_t)n);
+    }
+    if (fade) out("\x1b[39m");
+    for (; used < limit; used++) buf_add(&S, " ", 1);
+    if (cut && !fade) out("…");
 }
-static void col(const char *s, int w) { cell(s, w - 1); buf_add(&S, " ", 1); }       /* a column: always a gap before the next one */
+
+static void col(const char *s, int w)
+{
+    if (w > 2) { cell(s, w - 2); out("  "); }
+}
+
+static void rule(void)
+{
+    out("\x1b[2m");
+    for (int i = 0; i < cols; i++) out("─");
+    out("\x1b[0m\r\n");
+}
+
+/* Existing translations separate shortcuts with two spaces. */
+static void hints(const char *s, int width)
+{
+    while (*s && width > 0) {
+        s += strspn(s, " ");
+        const char *end = strstr(s, "  "), *key = strchr(s, ' ');
+        if (!end) end = s + strlen(s);
+        if (!key || key >= end) break;
+        char part[256];
+        snprintf(part, sizeof part, "%.*s", (int)(end - s), s);
+        int w = disp_w(part) + 2;
+        if (w > width) { cell(s, width); break; }
+        out(" \x1b[1m%.*s\x1b[0m\x1b[2m%s\x1b[0m ", (int)(key - s), s, part + (key - s));
+        width -= w; s = end;
+    }
+}
 
 /* ---------- Fetch data ---------- */
 static int show;                                         /* 1: the answer goes to the screen as it is, 0: it is parsed here, so ask for English */
@@ -84,6 +125,7 @@ static void set_msg(int err, const char *fmt, ...)
 {
     va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof msg, fmt, ap); va_end(ap);
     msg_err = err;
+    alert_node[0] = 0;
 }
 
 static void load_ls(void)
@@ -104,7 +146,10 @@ static void load_ls(void)
                     else if (!strcmp(ty, "behind")) snprintf(m, sizeof m, T("Alert: %s stuck on version %s (the network is on %s)"), nm, fr, to);
                     else if (!strcmp(ty, "capability") && (!strcmp(to, "relay") || (!strcmp(to, "p2p") && strcmp(fr, "relay")))) snprintf(m, sizeof m, T("Alert: %s capability dropped %s -> %s"), nm, fr, to);
                     else continue;
-                    set_msg(1, m);
+                    if (!unlocked) continue;
+                    alerts++;
+                    set_msg(1, "%s", m);
+                    snprintf(alert_node, sizeof alert_node, "%s", nm);
                 } } }
     }
     int was = sel; char wasn[32] = ""; if (was < nrw) snprintf(wasn, sizeof wasn, "%s", RW[was].name);
@@ -245,89 +290,252 @@ static void set_info(row_t *r, const char *mi)
 /* ---------- Draw ---------- */
 static int online(const row_t *r) { return r->self || r->link || (r->rec && r->age < 150 && strstr(r->status, ":up")); }
 
+/* Detail columns follow the same stops when Tab reveals the extra rows. */
+static int expanded;
+typedef struct { const char *label, *value; } field_t;
+
+static void detail_field(field_t f, int width, int label)
+{
+    if (!f.label) { cell("", width); return; }
+    out("\x1b[2m"); cell(f.label, label - 1); out("\x1b[0m ");
+    cell(f.value && *f.value ? f.value : "—", width - label - 1); out(" ");
+}
+
+static void details(row_t *r, const char *state, const char *conn, const char *cap,
+                    int wide, int lines)
+{
+    char age[80] = "", key[24] = "", addr[256] = "", tab[64], tcp[80], udp[80];
+    if (!r->self && r->rec) snprintf(age, sizeof age, T("%lds ago"), r->age);
+    if (r->key[0]) snprintf(key, sizeof key, "%.12s…", r->key);
+    if (r->relay && addr_fam(r->addr) == 4) snprintf(addr, sizeof addr, "%s", r->addr);
+    const char *v6 = r->self && my6[0] ? Tx(my6) : r->addr6;
+    if (*v6) {
+        size_t n = strlen(addr);
+        snprintf(addr+n, sizeof addr-n, "%s%s", n ? "  " : "", v6);
+    }
+    snprintf(tab, sizeof tab, "Tab %s", expanded ? T("Collapse") : T("Details"));
+    snprintf(tcp, sizeof tcp, "%s TCP", T("Punch"));
+    snprintf(udp, sizeof udp, "%s UDP", T("Punch"));
+    field_t fields[][4] = {
+        {{T("System"), r->os}, {T("Model"), r->model}, {T("Platform"), r->plat}, {T("Version"), r->ver}},
+        {{T("Fwd IPv4"), r->fv4}, {T("Fwd IPv6"), r->fv6}, {T("Capability"), cap}, {NULL, NULL}},
+        {{T("Join code"), r->code}, {T("Public key"), key}, {T("Role"), r->relay ? T("reachable") : T("node")}, {NULL, NULL}},
+        {{tcp, r->self ? mytp : r->tp}, {udp, r->self ? myup : r->up}, {NULL,NULL}, {NULL,NULL}}
+    };
+    /* The four-column draft uses 27/35/22/16 percent. On small screens
+       fold the right half under the left, sharing the same label stops. */
+    int n = wide ? 4 : 2, width[4], label[4] = {0};
+    int inner = cols - 1;
+    width[0] = inner * (wide ? 27 : 45) / 100;
+    width[2] = wide ? inner * 22 / 100 : 0;
+    width[3] = wide ? inner * 16 / 100 : 0;
+    width[1] = inner - width[0] - width[2] - width[3];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) {
+        const char *k = fields[i][j].label;
+        if (k && disp_w(k)+2 > label[j%n]) label[j%n] = disp_w(k)+2;
+    }
+    int hint = label_w(2, T("Collapse"), T("Details")) + 5; /* "Tab " and gutter */
+    if (hint > cols / 3) hint = cols / 3;
+    if (wide) {
+        int status_width = label_w(3, T("Online"), T("Offline"), T("self")) + 4;
+        if (label[2] < status_width) label[2] = status_width;
+        /* Longer translations borrow space from the model column. */
+        int extra = label[3] + hint - width[3];
+        if (extra > 0) { width[1] -= extra; width[3] += extra; }
+        label[3] = width[3] - hint;
+    }
+    for (int j = 0; j < n && j < 3; j++)
+        if (label[j] > width[j]/2) label[j] = width[j]/2;
+    int idw = label[0];
+    out(" \x1b[1;96m"); cell(r->name, idw-1); out("\x1b[0m \x1b[1m");
+    cell(r->alias, width[0]-idw-1); out("\x1b[0m ");
+    cell(r->host, width[1]-1-(wide ? 0 : hint)); out(" ");
+    if (wide) {
+        out("\x1b[%dm", r->self ? 96 : online(r) ? 32 : 90);
+        cell(state, label[2]-1); out("\x1b[0m ");
+        cell(conn, width[2]-label[2]-1); out(" \x1b[2m");
+        cell(age, label[3]-1); out("\x1b[0m ");
+    }
+    out("\x1b[36m"); cell(tab, hint); out("\x1b[0m\r\n");
+    lines--;
+    if (!wide && lines > 0) {
+        out(" "); detail_field((field_t){T("State"),state}, width[0], label[0]);
+        detail_field((field_t){T("Connection"),conn}, width[1], label[1]);
+        out("\r\n"); lines--;
+    }
+    int first = expanded && lines < (wide ? 5 : 8) ? 2 : 0;
+    for (int i = first; i < (expanded ? 4 : 2) && lines > 0; i++) {
+        if (i == 2 && !first) { rule(); lines--; }
+        for (int start = 0; start < 4 && lines > 0; start += n) {
+            if (!fields[i][start].label) continue;
+            if (!wide && i == 2 && start == 2 && lines == 1) continue; /* keep the endpoints visible */
+            out(" ");
+            for (int j = 0; j < n; j++) {
+                if (i == 1 && start+j == 3 && r->fused) cell(T(" (has forwards, press f)"), width[j]);
+                else if (i == 3 && j == 2 && *addr) {
+                    detail_field((field_t){T("Public addr"),addr}, width[2]+width[3], label[2]); break;
+                } else detail_field(fields[i][start+j], width[j], label[j]);
+            }
+            out("\r\n"); lines--;
+        }
+    }
+    if (!wide && expanded && lines > 0 && *addr) {
+        out(" "); detail_field((field_t){T("Public addr"),addr}, inner, label[0]); out("\r\n");
+    }
+}
+
 static void draw(void)
 {
     p_tty_size(&rows, &cols);
-    if (rows < 8) rows = 8;
-    if (cols < 40) cols = 40;
     S.len = 0;
     out("\x1b[H\x1b[2J");
-    char head[300];
+    char head[300], counts[3][128];
     snprintf(head, sizeof head, T(" custhub %s · this node %s · master key: %s%s"), CH_VERSION, me, unlocked ? T("unlocked") : T("locked"),
              watching ? T(" · waiting for a new machine...") : "");
-    out("\x1b[7m"); cell(head, cols); out("\x1b[0m\r\n");
-    int wn = 16; for (int i = 0; i < nrw; i++) if (RW[i].alias[0]) wn = 26;   /* If aliases exist, widen the name column slightly and append aliases to names */
-    int wst = 1 + label_w(3, T("State"), T("online"), T("offline")), wve = 1 + label_w(3, T("Version"), CH_VERSION, "0.0.00");
-    int who = cols >= 120 ? 18 : 14, wca = cols >= 120 ? 24 : 14;
-    int wc = cols - wn - wst - who - wve - wca;          /* Split the remaining width among OS / Model / Connection */
-    if (wc < 12) wc = 12;
-    int wos = wc * 30 / 100, wmo = wc * 30 / 100, wcn = wc - wos - wmo;
-    out("\x1b[1m"); col(wn > 16 ? T("  Name / alias") : T("  Name"), wn); col(T("State"), wst); col(T("Host"), who); col(T("System"), wos); col(T("Model"), wmo); col(T("Version"), wve); col(T("Capability"), wca); cell(T("Connection"), wcn); out("\x1b[0m\r\n");
-    int nitems = nrw + (unlocked ? npd : 0);
+    int up = 0, aliases = 0;
+    for (int i = 0; i < nrw; i++) { up += online(&RW[i]); aliases |= !!RW[i].alias[0]; }
+    snprintf(counts[0], sizeof counts[0], "  %s %d ", T("Online"), up);
+    snprintf(counts[1], sizeof counts[1], "  %s %d ", T("Offline"), nrw-up);
+    snprintf(counts[2], sizeof counts[2], "  %s %u ", T("Session alerts"), alerts);
+    int sw = 0, count = 0;
+    for (; count < 3; count++) {
+        int w = disp_w(counts[count]);
+        if (disp_w(head) + sw + w > cols) break;
+        sw += w;
+    }
+    out("\x1b[1;36m"); cell(head, cols-sw); out("\x1b[0m");
+    if (count > 0) out("\x1b[32m%s\x1b[0m", counts[0]);
+    if (count > 1) out("\x1b[2m%s\x1b[0m", counts[1]);
+    if (count > 2) out("\x1b[%dm%s\x1b[0m", alerts ? 33 : 2, counts[2]);
+    if (rows < 3 || cols < 12) { flush_out(); return; }
+    out("\r\n");
+    /* Fit the identity, state and route first. Reserve optional columns only
+       when the heading and a representative value both fit. */
+    int st = label_w(4, T("State"), T("self"), T("Online"), T("Offline")) + 4;
+    int name = aliases ? 22 : 12;    /* marker, five-character ID, twelve cells for aliases, gutter */
+    int route = label_w(2, T("Connection"), "direct TCP+UDP") + 2;
+    int os = label_w(2, T("System"), "Windows 11") + 2;
+    int model = label_w(2, T("Model"), "MacBook Air") + 2;
+    int capw = label_w(2, T("Capability"), T("dual-stack")) + 2;
+    int ver = label_w(2, T("Version"), CH_VERSION) + 2;
+    int left = cols - name - st - route;
+    int *optional[] = { &os, &capw, &ver, &model };
+    for (size_t j = 0; j < sizeof optional / sizeof *optional; j++) {
+        if (left >= *optional[j]) left -= *optional[j]; else *optional[j] = 0;
+    }
+    if (left < 0) {
+        name = cols / 3; if (st > cols / 3) st = cols / 3;
+        route = cols - name - st;
+    } else {
+        int share = left / (2 + !!os + !!model + !!capw);
+        if (aliases) { name += share; left -= share; }
+        if (os) { os += share; left -= share; }
+        if (model) { model += share; left -= share; }
+        if (capw) { capw += share; left -= share; }
+        route += left;
+    }
+    int nitems = nrw + npd;
     if (sel >= nitems) sel = nitems ? nitems - 1 : 0;
-    int area = rows - 8 - (unlocked && npd ? 1 : 0);
+    /* Header + labels + one selectable row take precedence in short windows. */
+    int wide = cols >= 112; /* room for two addresses, capability and the Tab hint */
+    int detail_rows = sel >= nrw ? 1 : wide ? (expanded ? 6 : 3) : (expanded ? 11 : 6);
+    int footer = rows - 3;
+    if (footer > detail_rows + 5) footer = detail_rows + 5;
+    char selected_state[128] = "", selected_conn[200] = "", selected_cap[128] = "";
+    int area = rows - 2 - footer;
+    int pending_title = npd && area > 1;
+    if (pending_title) area--;
     if (sel < top) top = sel;
     if (sel >= top + area) top = sel - area + 1;
+    if (top > nitems - area) top = nitems > area ? nitems - area : 0;
+    out("\x1b[2m");
+    if (aliases && name >= 10 + disp_w(T("Alias"))) {
+        col(T("  Name"), 8); col(T("Alias"), name - 8);
+    } else col(T("  Name"), name);
+    col(T("State"), st);
+    col(T("Connection"), route); col(T("System"), os); col(T("Model"), model);
+    col(T("Capability"), capw); col(T("Version"), ver); out("\x1b[0m\r\n");
     int shown = 0;
     for (int i = top; i < nitems && shown < area; i++, shown++) {
-        if (i == nrw) { out("\x1b[1m"); cell(T("  Waiting for approval (press a)"), cols); out("\x1b[0m\r\n"); if (++shown >= area) break; }
-        char line[400], conn[200];
+        if (pending_title && (i == nrw || (i == top && i > nrw))) {
+            out("\x1b[1;33m"); cell(T("  Waiting for approval (press a)"), cols); out("\x1b[0m\r\n");
+        }
+        char line[512], conn[200];
         if (i < nrw) {
             row_t *r = &RW[i]; int on = online(r);
-            if (r->self) snprintf(conn, sizeof conn, T("self%s"), !my6[0] || strstr(my6, "no IPv6 address") ? "" : strstr(my6, ", reachable") ? T(" (IPv6 reachable)") : strstr(my6, "open") ? T(" (IPv6 under observation)") : T(" (has IPv6, closed from outside)"));
+            if (r->self) snprintf(conn, sizeof conn, "—");
             else if (r->link) {                          /* Specify protocols: show whether TCP (IPv4 / IPv6) and UDP are each available */
                 const char *tcp = r->link4 && r->link6 ? "TCP(IPv4+IPv6)" : r->link6 ? "TCP(IPv6)" : r->link4 ? "TCP" : "";
-                snprintf(conn, sizeof conn, T("direct %s%s%s%s%s"), tcp, tcp[0] && r->linku ? "+" : "", r->linku ? "UDP" : "", r->relay ? " " : "", r->relay ? r->addr : "");
+                snprintf(conn, sizeof conn, T("direct %s%s"), tcp, r->linku ? (tcp[0] ? "+UDP" : "UDP") : "");
             }
             else if (r->rec && strcmp(r->via, "-")) snprintf(conn, sizeof conn, T("via %s"), r->via);
-            else snprintf(conn, sizeof conn, "%s", r->relay ? r->addr : "-");
-            out(i == sel ? "\x1b[7m" : "");
-            snprintf(line, sizeof line, "%s %-5s %s", i == sel ? ">" : " ", r->name, r->alias); col(line, wn);
-            out(i == sel ? "" : on ? "\x1b[32m" : "\x1b[2m"); col(r->self ? T("self") : on ? T("online") : T("offline"), wst); out(i == sel ? "" : "\x1b[0m");
-            char osb[100]; snprintf(osb, sizeof osb, "%s", r->os[0] ? r->os : r->plat[0] ? r->plat : "-");
-            col(r->host[0] ? r->host : "-", who); col(osb, wos); col(r->model[0] ? r->model : "-", wmo);
-            col(r->ver[0] ? r->ver : "-", wve);
+            else snprintf(conn, sizeof conn, "—");
+            int focus = i == sel, warn = !strcmp(alert_node, r->name);
+            if (focus) out("\x1b[48;2;25;55;63;97m");
+            out(focus ? "\x1b[1;96m" : on ? "\x1b[1m" : "\x1b[2m");
+            snprintf(line, sizeof line, "%s %-5s %s", focus ? ">" : " ", r->name, r->alias);
+            col(line, name);
+            out("\x1b[22;%dm", r->self ? 96 : on ? 32 : 90);
+            snprintf(line, sizeof line, "%s %s", r->self ? "◆" : on ? "●" : "○", r->self ? T("self") : on ? T("Online") : T("Offline"));
+            if (focus) snprintf(selected_state, sizeof selected_state, "%s", line);
+            col(line, st);
+            out("\x1b[%dm", warn ? 33 : focus ? 97 : 39);
+            snprintf(line, sizeof line, "%s%s", warn ? "! " : "", on ? conn : "—");
+            col(line, route);
+            if (!focus) out("\x1b[2;39m"); else out("\x1b[97m");
+            col(r->os[0] ? r->os : r->plat[0] ? r->plat : "-", os);
+            if (focus) out("\x1b[97m");
+            col(r->model[0] ? r->model : "-", model);
             /* Capabilities: use each machine's own report (same for all viewers): dual stack > public IPv4 > IPv6 > P2P (punching available) > relay (relay only) */
             int v4 = r->relay && addr_fam(r->addr) == 4, v6 = r->addr6[0] == '[';
             const char *cap = r->self ? (mycap[0] ? Tx(mycap) : "-") : !r->rec ? "-" : cap_name(v4 ? (r->mapped ? 2 : 1) : 0, v6, r->punch, 0);
             int nat = r->self ? mynat : r->nat; char capn[48];   /* Append the NAT type for machines without public IPv4, as in inventory */
             if (strcmp(cap, "-") && !(r->self ? !strncmp(mycap, "public", 6) || !strncmp(mycap, "dual", 4) : v4) && nat >= 2) { snprintf(capn, sizeof capn, "%s(%s)", cap, nat_short(nat)); cap = capn; }
-            col(cap, wca);
-            cell(conn, wcn);
+            if (focus) out("\x1b[97m");
+            if (focus) {
+                snprintf(selected_conn, sizeof selected_conn, "%s", on ? conn : "—");
+                snprintf(selected_cap, sizeof selected_cap, "%s", cap);
+            }
+            col(cap, capw);
+            if (focus) out("\x1b[97m");
+            col(r->ver[0] ? r->ver : "-", ver);
             out("\x1b[0m\r\n");
         } else {
             pend_t *p = &PD[i - nrw];
-            out(i == sel ? "\x1b[7m" : "\x1b[33m");
+            out(i == sel ? "\x1b[48;2;25;55;63;1;96m" : "\x1b[33m");
             snprintf(line, sizeof line, T("%s %s  %s  %s  %s  from %s"), i == sel ? ">" : " ", p->code, p->host, p->plat, p->ver, p->from);
             cell(line, cols); out("\x1b[0m\r\n");
         }
     }
-    for (; shown < area; shown++) out("\r\n");
-    /* Details */
-    char det[900] = "";
-    if (sel < nrw && nrw) {
-        row_t *r = &RW[sel];
-        snprintf(det, sizeof det, T(" %s  join code %s  %s%s%s%s  %s  key %.12s…%s"), r->name, r->code, r->relay ? T("reachable ") : T("node"), r->relay && addr_fam(r->addr) == 4 ? r->addr : "",
-                 r->addr6[0] ? (r->relay && addr_fam(r->addr) == 4 ? "  IPv6 " : "IPv6 ") : "", r->addr6, r->plat[0] ? r->plat : "", r->key, r->rec && !r->self ? "  " : "");
-        if (r->rec && !r->self) { size_t l = strlen(det); snprintf(det + l, sizeof det - l, T("seen %lds ago"), r->age); }
-        if (r->self && my6[0]) { size_t l = strlen(det); snprintf(det + l, sizeof det - l, "  IPv6: %s", Tx(my6)); }
-        const char *tpa = r->self ? mytp : r->tp, *upa = r->self ? myup : r->up;   /* Punching endpoints: TCP / UDP */
-        if (tpa[0] || upa[0]) { size_t l = strlen(det); snprintf(det + l, sizeof det - l, T("  punch TCP %s  UDP %s"), tpa[0] ? tpa : "-", upa[0] ? upa : "-"); }
-        /* Second line: alias + forwarding address (enter it in the streaming software. Mark it if this machine has forwarding enabled) */
-        char d2[400] = ""; size_t l2 = 0;
-        if (r->alias[0]) l2 += (size_t)snprintf(d2 + l2, sizeof d2 - l2, T(" alias %s"), r->alias);
-        if (r->fv4[0]) l2 += (size_t)snprintf(d2 + l2, sizeof d2 - l2, T("  address %s  %s%s"), r->fv4, r->fv6, r->fused ? T(" (has forwards, press f)") : "");
-        else if (!r->self) l2 += (size_t)snprintf(d2 + l2, sizeof d2 - l2, T("  address -"));
-        size_t l = strlen(det); snprintf(det + l, sizeof det - l, "\n%s", d2);
-    } else if (sel >= nrw && sel - nrw < npd) {
-        pend_t *p = &PD[sel - nrw]; snprintf(det, sizeof det, T(" waiting %s  host %s  key %.12s…"), p->code, p->host, p->key);
+
+    /* Keep the complete footer against the bottom, regardless of list length. */
+    if (footer) out("\x1b[%d;1H", rows - footer + 1);
+    int bottom_rule = footer >= 8;
+    int lines = footer - 4 - bottom_rule; /* top rule, feedback, two shortcut rows */
+    if (lines > 0) {
+        rule();
+        if (sel < nrw) details(&RW[sel], selected_state, selected_conn, selected_cap, wide, lines);
+        else if (sel < nitems) {
+            pend_t *p = &PD[sel-nrw]; char text[256];
+            snprintf(text, sizeof text, T(" waiting %s  host %s  key %.12s…"), p->code, p->host, p->key);
+            cell(text, cols); out("\r\n");
+        }
     }
-    out("\x1b[2m"); cell("─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────", cols); out("\x1b[0m\r\n");
-    { char *nl = strchr(det, '\n'); if (nl) *nl = 0; cell(det, cols); out("\r\n"); cell(nl ? nl + 1 : "", cols); out("\r\n"); }
-    out(msg_err ? "\x1b[31m" : "\x1b[36m"); cell(msg[0] ? msg : "", cols); out("\x1b[0m\r\n");
-    out("\x1b[2m");
-    cell(T(" ↑↓ select  Enter shell  e alias  f forwards  v passes  i install pass  r refresh  q quit"), cols); out("\r\n");
-    cell(T(" a approve  s sign pass  n new machine  d remove  l lock"), cols);
+    if (footer >= 1 && msg[0]) {
+        out("\x1b[%d;1H", rows - (footer >= 2) - (footer >= 3) - bottom_rule);
+        out(alert_node[0] ? "\x1b[33m" : msg_err ? "\x1b[31m" : "\x1b[36m");
+        cell(msg, cols); out("\x1b[0m");
+    }
+    if (footer >= 2) {
+        out("\x1b[%d;1H", rows - (footer >= 3) - bottom_rule);
+        if (bottom_rule) rule();
+        hints(T(" ↑↓ select  Enter shell  e alias  f forwards  v passes  i install pass  r refresh  q quit"), cols);
+    }
+    if (footer >= 3) {
+        int w = disp_w(T("Language"));
+        out("\r\n \x1b[1mg\x1b[0m "); cell(T("Language"), w < cols - 5 ? w : cols - 5); out("  ");
+        hints(T(" a approve  s sign pass  n new machine  d remove  l lock"), cols - 5 - w);
+    }
     out("\x1b[0m");
     flush_out();
 }
@@ -365,7 +573,7 @@ static void draw_locked(void)
     out("\x1b[H\x1b[2J");
     char head[300];
     snprintf(head, sizeof head, T(" custhub %s · this node %s · master key: locked"), CH_VERSION, me);
-    out("\x1b[7m"); cell(head, cols); out("\x1b[0m\r\n\r\n");
+    out("\x1b[1;36m"); cell(head, cols); out("\x1b[0m\r\n\r\n");
     row_t *r = NULL; for (int i = 0; i < nrw; i++) if (RW[i].self) r = &RW[i];
     row_t fb; if (!r) { memset(&fb, 0, sizeof fb); snprintf(fb.name, sizeof fb.name, "%s", me); set_info(&fb, my_info()); r = &fb; }
     char b[200];
@@ -381,7 +589,7 @@ static void draw_locked(void)
     out(T("\r\n   \x1b[2mUnlock the master key to see other machines, approve and sign passes\x1b[0m\r\n"));
     out("\x1b[%d;1H", rows - 1);
     out(msg_err ? "\x1b[31m" : "\x1b[36m"); cell(msg[0] ? msg : "", cols); out("\x1b[0m\r\n");
-    out("\x1b[2m"); cell(T(" ←→ / Tab select  Enter confirm  u unlock master key  q quit"), cols); out("\x1b[0m");
+    out("\x1b[2m"); out(" g %s  ", T("Language")); cell(T(" ←→ / Tab select  Enter confirm  u unlock master key  q quit"), cols - 5 - disp_w(T("Language"))); out("\x1b[0m");
     flush_out();
 }
 
@@ -693,6 +901,32 @@ static void act_new_client(void)
     set_msg(0, T("Waiting for a new machine... (it appears under \"Waiting for approval\" once the command has run)"));
 }
 
+static void act_language(void)
+{
+    int i = lang_choice(), n = lang_count();
+    for (;;) {
+        S.len = 0;
+        out("\x1b[H\x1b[2J\x1b[1m %s\x1b[0m\r\n", T("Language"));
+        int first = i >= rows - 2 ? i - (rows - 3) : 0;
+        for (int j = first; j < n && j - first < rows - 2; j++)
+            out(" %s %s\r\n", j == i ? ">" : " ", lang_name(j));
+        cell(T(" ↑↓ select  Enter save  Esc cancel"), cols);
+        flush_out();
+        char b[64]; long r = read_key(b, sizeof b, 60000);
+        if (r <= 0 || b[0] == 3 || b[0] == 'q' || (r == 1 && b[0] == 27)) return;
+        if (!strcmp(b, "\x1b[A") || !strcmp(b, "\x1bOA") || b[0] == 'k') i = (i+n-1)%n;
+        if (!strcmp(b, "\x1b[B") || !strcmp(b, "\x1bOB") || b[0] == 'j') i = (i+1)%n;
+        if (b[0] == '\r' || b[0] == '\n') {
+            if (lang_save(i)) set_msg(1, "%s", T("Cannot save language"));
+            else {
+                p_setenv("CUSTHUB_LANG", lang_get());
+                set_msg(0, "%s: %s", T("Language"), lang_name(i));
+            }
+            return;
+        }
+    }
+}
+
 /* ---------- Main loop ---------- */
 int cmd_tui(const char *dir)
 {
@@ -706,13 +940,16 @@ int cmd_tui(const char *dir)
     G.quiet = 1;
     if (!p_tty_raw(1)) { p_tty_raw(0); fprintf(stderr, T("not a terminal: see custhub help for commands\n")); return 2; }
     if (!p_tty_ansi()) { p_tty_raw(0); fprintf(stderr, T("this terminal has no ANSI support (Win7 console), no interface: use the command line (custhub help)\n")); return 2; }
+    const char *term = getenv("TERM"), *color = getenv("COLORTERM");
+    fade_edges = (term && strstr(term, "256color")) ||
+                 (color && (!strcmp(color, "truecolor") || !strcmp(color, "24bit")));
     in_fd = p_stdin_fd();
     screen(1);
     load_ls(); load_status(); load_pending();
-    if (!msg[0]) set_msg(0, unlocked ? T("Master key unlocked: admin functions available") : T("Locked: showing this machine only; unlock to see the network and manage it"));
+    if (!msg[0] && !unlocked) set_msg(0, T("Locked: showing this machine only; unlock to see the network and manage it"));
     for (;;) {
         int was = unlocked;
-        if (unlocked) draw(); else draw_locked();
+        if (unlocked) draw(); else { expanded = 0; draw_locked(); }
         char b[64]; long r = read_key(b, sizeof b, 2000);
         if (r < 0) break;
         int64_t now = now_ms();
@@ -721,6 +958,7 @@ int cmd_tui(const char *dir)
         if (unlocked && now - t_pend > (watching ? 5000 : 20000)) load_pending();
         if (was && !unlocked) { npd = 0; watching = 0; lsel = 0; set_msg(1, T("Master key expired or locked: showing this machine only")); }
         if (r == 0) continue;
+        if (b[0] == 'g') { act_language(); continue; }
         if (!was) {                                      /* Locked screen: buttons only */
             if (!strcmp(b, "\x1b[D") || !strcmp(b, "\x1bOD") || !strcmp(b, "\x1b[A") || !strcmp(b, "\x1bOA") || !strcmp(b, "\x1b[Z") || !strcmp(b, "h") || !strcmp(b, "k")) { lsel = (lsel + LB_N - 1) % LB_N; continue; }
             if (!strcmp(b, "\x1b[C") || !strcmp(b, "\x1bOC") || !strcmp(b, "\x1b[B") || !strcmp(b, "\x1bOB") || !strcmp(b, "\t") || !strcmp(b, "l") || !strcmp(b, "j")) { lsel = (lsel + 1) % LB_N; continue; }
@@ -739,6 +977,7 @@ int cmd_tui(const char *dir)
         if (b[0] == 'q' || b[0] == 3) break;
         if (b[0] == '\r' || b[0] == '\n') { if (sel < nrw) act_shell(); else if (unlocked) act_approve(); continue; }
         switch (b[0]) {
+        case '\t': if (sel < nrw) expanded = !expanded; break;
         case 'r': load_ls(); load_status(); load_pending(); set_msg(0, T("Refreshed")); break;
         case 'v': act_pass_list(); break;
         case 'e': act_alias(); break;

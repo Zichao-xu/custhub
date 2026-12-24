@@ -67,7 +67,7 @@ def marked():
     """All catalog keys, in source order."""
     keys = {}
     for p in sources():
-        if p.endswith(('l10n.c', 'mesh.h')): continue
+        if p.endswith('mesh.h'): continue
         for _, s, calls in tokens(open(p, encoding='utf-8').read()):
             fn = calls[0] if calls else ''
             if fn in ('T', 'N_') and re.search('[A-Za-z]{2}', SPEC.sub('', s.replace('\\n', ' '))): keys[s] = 1

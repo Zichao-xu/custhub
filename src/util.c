@@ -94,7 +94,8 @@ long m_read(const char *path, char *buf, size_t cap)
 
 int m_write(const char *path, const char *data, size_t len)
 {
-    char tmp[600];
+    char tmp[1200 + sizeof ".tmp"];
+    if (strlen(path) + sizeof ".tmp" > sizeof tmp) return -1;
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
     if (!f) return -1;
