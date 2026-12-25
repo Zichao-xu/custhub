@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end release: dist/ship.sh "<public repo commit message>"
+#   Staged rollout: CANARY="A-1 A-10" dist/ship.sh "..." upgrades only these machines
+#   Then release to everyone under the next version number: machines up to v43 without GitHub access do not notice a manifest signed again for the same version
 set -euo pipefail
 cd "$(dirname "$0")/.."
 MSG=${1:?Usage: dist/ship.sh "<public repo commit message>"}

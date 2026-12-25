@@ -719,8 +719,8 @@ int mesh_run(const char *dir)
     }
     targets_sync();
     rel_start();
-    static pfd_t p[MAXC + MAXS + MAXQ + 2 * 16 + 8 + 8 + 8 + 8 + 8 + 16];
-    static int map[MAXC + MAXS + MAXQ + 2 * 16 + 8 + 8 + 8 + 8 + 8 + 16];
+    static pfd_t p[MAXC + MAXS + MAXQ + 2 * 16 + 8 + 8 + 8 + 8 + 8 + 8 + 16];
+    static int map[MAXC + MAXS + MAXQ + 2 * 16 + 8 + 8 + 8 + 8 + 8 + 8 + 16];
     for (;;) {
         int n = 0;
         if (G.lfd >= 0) { p[n].fd = G.lfd; p[n].ev = P_IN; map[n++] = -1; }

@@ -41,7 +41,9 @@ say "  version $V, downloading binary…"
 fetch "$BASE/download/v$V/custhub3-$V-$PLAT$EXT" "$T/custhub" || die "cannot download binary"
 fetch "$BASE/latest/download/custhub3.seed" "$T/seed" || die "cannot download seed"
 WANT=$(echo "$L" | cut -d' ' -f4); GOT=$(sha512 "$T/custhub" || true)
-if [ -z "$GOT" ]; then say "  (no sha512 tool on this machine, skipping verification)"
+if [ -z "$GOT" ]; then
+  [ "$(wc -c <"$T/custhub" | tr -d ' ')" = "$(echo "$L" | cut -d' ' -f3)" ] || die "download incomplete, aborting installation"
+  say "  (no sha512 tool on this machine, only the size was checked)"
 elif [ "$GOT" != "$WANT" ]; then die "binary sha512 does not match the release manifest, aborting installation"
 fi
 chmod +x "$T/custhub"

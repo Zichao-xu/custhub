@@ -56,6 +56,7 @@ int  p_local_ip6(char *out, size_t cap);                        /* IPv6 source a
 int64_t now_ms(void);                       /* Monotonic clock in milliseconds */
 int64_t wall_ms(void);                      /* Milliseconds since 1970 */
 void rnd(uint8_t *out, size_t n);           /* Terminate the program if unavailable */
+int64_t p_disk_free(const char *dir);       /* Bytes this program can still write on the disk holding dir; -1 if unknown */
 int  p_replace(const char *from, const char *to);  /* Atomic rename with replacement; 0 on success */
 /* Files (all paths are UTF-8; converted to wide characters on Windows, so Chinese paths work too) */
 void *p_fopen(const char *path, const char *mode);   /* Equivalent to fopen, returns FILE * */
@@ -99,6 +100,7 @@ int  p_stdout_write(const void *b, size_t n);   /* Write until complete; 0 on su
 /* ---------- Self-update (rel.c) ---------- */
 int  p_self_path(char *out, size_t cap);    /* Full path to this program; 0 on success */
 int  p_run(const char *const *argv, char *out, size_t cap, int timeout_s);   /* Run a program and capture stdout; return its exit code, -2 on timeout */
+void p_drop_aside(const char *exe);                     /* Delete old programs moved aside as <exe>.old.<digits> while something still ran them (only Windows needs to move them); one still running stays until the next call */
 void p_make_exec(const char *path);
 void p_exec_self(const char *exe, const char *const *argv);   /* Replace this program with exe and continue running (POSIX: same process; Windows: start a new process, then exit); returning means failure */
 /* Download url to out in the background (https via system tools: curl / wget / uclient-fetch; Windows uses WinHTTP) without blocking the event loop */

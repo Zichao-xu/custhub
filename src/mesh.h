@@ -35,6 +35,7 @@ typedef struct { uint8_t *p; size_t len, cap; } buf_t;
 int    buf_add(buf_t *b, const void *d, size_t n);
 void   buf_eat(buf_t *b, size_t n);
 void   buf_free(buf_t *b);
+long   log_max(void);                         /* Size at which mesh.log moves to mesh.log.1 */
 void   logf_(const char *fmt, ...);
 long   b64_decode(const char *in, size_t inlen, uint8_t *out, size_t cap);
 void   b64_encode(const uint8_t *in, size_t n, char *out);   /* out must hold at least 4*ceil(n/3)+1 */

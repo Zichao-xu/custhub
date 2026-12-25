@@ -7,6 +7,10 @@
 #   4 Staged rollout: for a release with only a, a upgrades and b does not
 #   5 Bad sha512 in the manifest: nobody upgrades
 #   6 Rollback: cannot connect to the network during the trial after installation → restore the old version
+#   8 Small disk (tmpfs, Linux root only): no room for other platforms → own upgrade still works; already full → frees the cache by itself and upgrades
+#   9 Source hangs while caching for others (t3, listed but served nowhere): a new version still gets installed at once
+#   10 No second copy of the own package; a machine without the packages (e) serves them over HTTP from other members, nothing on disk; altered content is not passed on
+#   11 Staged rollout widened: same version, manifest signed again without the list
 #   7 Switch to a single version number (starting at 37): old three-part versions still upgrade, old packages are deleted
 set -u                                                  # no pipefail: "x | grep -q" would fail at random when grep leaves first
 cd "$(dirname "$0")/.."
@@ -36,7 +40,7 @@ publish(){  # publish version [only line] [bad sha]: write manifest + assets to 
   local v=$1 only=${2:-} badsha=${3:-}
   { echo "custhub-rel v1"; echo "version $v"; echo "signed $(date +%s)"; [ -n "$only" ] && echo "only $only"
     printf 'BASE=${CUSTHUB_BASE:-https://github.com/o/r/releases}\n' >"$T/m-$v-join.sh"
-    for p in t1 t2 join.sh; do f=$T/m-$v-$p; [ -f "$f" ] || continue; cp "$f" "$T/gh/custhub3-$v-$p"
+    for p in t1 t2 t3 join.sh; do f=$T/m-$v-$p; [ -f "$f" ] || continue; [ $p = t3 ] || cp "$f" "$T/gh/custhub3-$v-$p"
       s=$(shasum -a 512 "$f" | cut -d' ' -f1); [ -n "$badsha" ] && [ $p = t1 ] && s=$(printf '%0128d' 0)
       echo "file $p $(wc -c <"$f" | tr -d ' ') $s"; done
     echo "--end--"; } >"$T/rel"
@@ -108,6 +112,94 @@ wait_for 40 sh -c "[ \"\$($T/bin-r/mesh version | awk '{print \$2}')\" = 9 ] && 
 wait_for 20 test -f "$T/r/rel-custhub3-9-t2"
 [ -f "$T/r/rel-custhub3-9-t2" ] && ! ls "$T"/r/rel-custhub3-0.0.* >/dev/null 2>&1 && ok "cache switched to 9, old three-part version packages removed" || ng "r cache: $(ls "$T"/r/rel-* | tr '\n' ' ')"
 curl -fsS "http://127.0.0.1:$PR/releases/download/v9/custhub3-9-t2" -o "$T/h9" && cmp -s "$T/h9" "$T/m-9-t2" && ok "read-only HTTP: v9 package" || ng "HTTP v9"
+
+echo "== 8 small disk"
+if [ "$(uname)" = Linux ] && mkdir -p "$T/s" && S=$(wc -c <"$T/m-9-t1") && mount -t tmpfs -o size=$((S * 7 / 2)) none "$T/s" 2>/dev/null; then
+  trap 'kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; umount "$T/s"; [ -n "${KEEP:-}" ] && echo "Test directory: $T" || rm -rf "$T"' EXIT
+  # s has its own program and node directory on a disk of 3.5 program sizes: program + .old + the next version leave no room for t2
+  export CUSTHUB_TEST_LOGMAX=100000
+  for v in 10 11 12; do for p in t1 t2; do OUT=$T/m-$v-$p VER=$v PLAT=$p ./build.sh >/dev/null || exit 1; done; done
+  mkdir "$T/s/n"; cp "$T/m-9-t1" "$T/s/mesh"; $M keygen "$T/s/n" >"$T/s.pub"
+  { echo "custhub-mesh-trust 2"; echo "relay r $(cat "$T/r.pub") 127.0.0.1:$PR"; echo "node a $(cat "$T/a.pub")"; echo "node b $(cat "$T/b.pub")"; echo "node s $(cat "$T/s.pub")"; echo "--end--"; } >"$T/data"
+  rm -f "$T/data.sig"; ssh-keygen -q -Y sign -f "$T/master" -n custhub-mesh-trust "$T/data" 2>/dev/null; cat "$T/data" "$T/data.sig" >"$T/s/n/trust"
+  $M ctl "$T/r" "TRUSTPUT $(base64 <"$T/s/n/trust" | tr -d '\n')" >/dev/null
+  printf 'master %s\nctl 127.0.0.1:%s\nlog %s\nupnp off\nname s\nrelay off\n' "$(cat "$T/master.pub")" $((base+14)) "$T/s.log" >"$T/s/n/conf"
+  sver(){ "$T/s/mesh" version | awk '{print $2}'; }
+  CUSTHUB_REL_URL=http://127.0.0.1:$GH/ "$T/s/mesh" run "$T/s/n" 2>/dev/null &
+  wait_for 20 grep -q "not caching all packages" "$T/s.log"
+  publish 10
+  wait_for 40 grep -q "10 confirmed" "$T/s.log"; sleep 3
+  [ "$(sver)" = 10 ] && [ ! -e "$T/s/n/rel-custhub3-10-t2" ] && [ ! -e "$T/s/n/rel-custhub3-10-t2.part" ] && ok "upgraded to 10 and did not cache the package that does not fit" || ng "s=$(sver) $(ls -l "$T/s" "$T/s/n") $(tail -5 "$T/s.log")"
+  # Fill the disk completely, partly with a package cached for another platform (what versions up to 43 did)
+  head -c "$S" /dev/zero >"$T/s/n/rel-custhub3-10-t2"; cat /dev/zero >"$T/s/n/filler" 2>/dev/null
+  wait_for 15 grep -q "disk nearly full: deleted" "$T/s.log"
+  [ ! -e "$T/s/n/rel-custhub3-10-t2" ] && [ -e "$T/s/n/rel-custhub3-10-join.sh" ] && ok "full disk: gave up the package for another platform, kept the join script" || ng "$(df "$T/s" | tail -1) $(ls -l "$T/s/n")"
+  left(){ echo $(($(df -k "$T/s" | awk 'END{print $4}') * 1024)); }
+  rm -f "$T/s/n/filler"; head -c $(($(left) - S - 200000)) /dev/zero >"$T/s/n/filler"; cat /dev/zero >"$T/s/n/rel-custhub3-10-t2" 2>/dev/null
+  publish 11
+  wait_for 40 grep -q "11 confirmed" "$T/s.log"
+  [ "$(sver)" = 11 ] && ok "disk full of cached packages: freed them and upgraded to 11" || ng "s=$(sver) $(df "$T/s" | tail -1) $(tail -5 "$T/s.log")"
+  head -c $(($(left) - S / 2)) /dev/zero >"$T/s/n/filler2"   # nothing left to give up but .old
+  publish 12
+  wait_for 40 grep -q "12 confirmed" "$T/s.log"
+  [ "$(sver)" = 12 ] && grep -q "deleted the version before the running one" "$T/s.log" && [ "$("$T/s/mesh.old" version | awk '{print $2}')" = 11 ] && ok "room for half a program: gave up the old .old, upgraded to 12, can still go back to 11" || ng "s=$(sver) $(df "$T/s" | tail -1) $(tail -5 "$T/s.log")"
+else echo "  - skipped: needs Linux and permission to mount a tmpfs"; fi
+
+echo "== 9 caching for others never holds up an upgrade"
+for v in 13 14; do OUT=$T/m-$v-t1 VER=$v PLAT=t1 ./build.sh >/dev/null || exit 1; done
+head -c 1000 /dev/zero >"$T/m-13-t3"
+cat >"$T/slow.py" <<'E'
+import http.server, os, sys, time
+os.chdir(sys.argv[2])
+class H(http.server.SimpleHTTPRequestHandler):
+    def do_GET(s):
+        if s.path.endswith("-t3"): time.sleep(300)
+        super().do_GET()
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+E
+python3 "$T/slow.py" $((base+2)) "$T/gh" >/dev/null 2>&1 &
+publish 13
+wait_for 40 grep -q "13 confirmed" "$T/r.log"; wait_for 20 grep -q "13 confirmed" "$T/a.log"
+mkdir -p "$T/c" "$T/bin-c"; cp "$T/m-13-t1" "$T/bin-c/mesh"; $M keygen "$T/c" >"$T/c.pub"
+{ echo "custhub-mesh-trust 3"; echo "relay r $(cat "$T/r.pub") 127.0.0.1:$PR"; echo "node a $(cat "$T/a.pub")"; echo "node b $(cat "$T/b.pub")"; echo "node c $(cat "$T/c.pub")"; echo "--end--"; } >"$T/data"
+rm -f "$T/data.sig"; ssh-keygen -q -Y sign -f "$T/master" -n custhub-mesh-trust "$T/data" 2>/dev/null; cat "$T/data" "$T/data.sig" >"$T/c/trust"
+$M ctl "$T/r" "TRUSTPUT $(base64 <"$T/c/trust" | tr -d '\n')" >/dev/null
+printf 'master %s\nctl 127.0.0.1:%s\nlog %s\nupnp off\nname c\nrelay off\n' "$(cat "$T/master.pub")" $((base+15)) "$T/c.log" >"$T/c/conf"
+CUSTHUB_REL_URL=http://127.0.0.1:$((base+2))/ "$T/bin-c/mesh" run "$T/c" 2>/dev/null &
+wait_for 30 grep -q "fetch custhub3-13-t3: http" "$T/c.log" && ok "c is stuck fetching a version 13 package for another platform" || ng "c log: $(tail -5 "$T/c.log")"
+publish 14
+wait_for 40 grep -q "14 confirmed" "$T/c.log" && ok "c dropped it and upgraded to 14" || ng "c=$(ver c) $(tail -5 "$T/c.log")"
+
+echo "== 10 own program as seed, passing on over HTTP"
+wait_for 20 grep -q "14 confirmed" "$T/r.log"; wait_for 20 grep -q "14 confirmed" "$T/a.log"; wait_for 20 grep -q "14 confirmed" "$T/b.log"
+[ "$(ver b)" = 14 ] && ! ls "$T"/[rabc]/rel-custhub3-14-t1 >/dev/null 2>&1 && ok "b got 14 from members that keep no second copy of it" || ng "b=$(ver b) $(ls "$T"/[rabc]/rel-*)"
+for p in t2 t3; do OUT=$T/m-15-$p VER=15 PLAT=$p ./build.sh >/dev/null || exit 1; done; OUT=$T/m-15-t1 VER=15 PLAT=t1 ./build.sh >/dev/null || exit 1
+publish 15
+for n in r a b c; do wait_for 40 grep -q "15 confirmed" "$T/$n.log"; done
+for n in r a b c; do head -c "$(wc -c <"$T/m-15-t3")" /dev/zero >"$T/$n/rel-custhub3-15-t3"; done   # altered: right size, wrong content
+mkdir -p "$T/e" "$T/bin-e"; cp "$T/m-15-t1" "$T/bin-e/mesh"; $M keygen "$T/e" >"$T/e.pub"; PE=$((base+3))
+{ echo "custhub-mesh-trust 4"; echo "relay r $(cat "$T/r.pub") 127.0.0.1:$PR"; for n in a b c; do echo "node $n $(cat "$T/$n.pub")"; done; echo "relay e $(cat "$T/e.pub") 127.0.0.1:$PE"; echo "--end--"; } >"$T/data"
+rm -f "$T/data.sig"; ssh-keygen -q -Y sign -f "$T/master" -n custhub-mesh-trust "$T/data" 2>/dev/null; cat "$T/data" "$T/data.sig" >"$T/e/trust"
+$M ctl "$T/r" "TRUSTPUT $(base64 <"$T/e/trust" | tr -d '\n')" >/dev/null
+printf 'master %s\nctl 127.0.0.1:%s\nlog %s\nupnp off\nname e\ngithub o/r\n' "$(cat "$T/master.pub")" $((base+16)) "$T/e.log" >"$T/e/conf"
+CUSTHUB_TEST_LOGMAX=1000000000000000 CUSTHUB_REL_URL=http://127.0.0.1:1/ "$T/bin-e/mesh" run "$T/e" 2>/dev/null &   # wants an absurd amount of free space: caches nothing for others
+H=http://127.0.0.1:$PE/releases/download/v15
+wait_for 30 test -s "$T/e/rel-custhub3-15-join.sh"
+curl -fsS -m 20 "$H/custhub3-15-t2" -o "$T/h15" && cmp -s "$T/h15" "$T/m-15-t2" && grep -q "HTTP passing on" "$T/e.log" && ok "e passed on a package it does not have" || ng "e: $(ls "$T/e") $(tail -5 "$T/e.log")"
+[ -z "$(ls "$T/e" | grep -E 'rel-.*-t[123]')" ] && ok "nothing was written to its disk" || ng "$(ls "$T/e")"
+curl -fsS -m 20 "$H/custhub3-15-t1" -o "$T/h15" && cmp -s "$T/h15" "$T/m-15-t1" && ok "its own platform is served from the running program" || ng "own: $(tail -5 "$T/e.log")"
+curl -fsS -m 40 "$H/custhub3-15-t3" -o "$T/h15" 2>/dev/null; rc=$?
+[ $rc != 0 ] && grep -q "does not match the manifest, not passed on" "$T/e.log" && ok "altered package: the download ends short and fails (curl $rc)" || ng "altered: curl $rc $(tail -5 "$T/e.log")"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$H/custhub3-15-nope")" = 404 ] && ok "not in the manifest: 404 as before" || ng "404"
+
+echo "== 11 staged rollout widened to everyone with the same version"
+OUT=$T/m-16-t1 VER=16 PLAT=t1 ./build.sh >/dev/null || exit 1
+publish 16 "a"
+wait_for 40 grep -q "16 confirmed" "$T/a.log"; wait_for 10 grep -q "16 is a canary release" "$T/r.log"; sleep 2
+[ "$(ver a)" = 16 ] && [ "$(ver r)" = 15 ] && [ "$(ver c)" = 15 ] && ok "only a runs 16" || ng "a=$(ver a) r=$(ver r) c=$(ver c)"
+publish 16
+for n in r b c; do wait_for 40 grep -q "16 confirmed" "$T/$n.log"; done
+[ "$(ver r)" = 16 ] && [ "$(ver b)" = 16 ] && [ "$(ver c)" = 16 ] && ok "manifest signed again without the list: the others follow (b without GitHub too)" || ng "r=$(ver r) b=$(ver b) c=$(ver c) $(tail -4 "$T/b.log")"
 
 echo "== result: passed $pass, failed $fail"
 [ $fail = 0 ]

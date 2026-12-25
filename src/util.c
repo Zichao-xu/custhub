@@ -30,7 +30,7 @@ void buf_free(buf_t *b) { free(b->p); b->p = NULL; b->len = b->cap = 0; }
 
 /* Logging: write to a file if log is set in conf, otherwise to stderr
  *   Rotate to .1 above 1MB (keep only one old copy): check once at startup and on writes based on bytes written (the daemon runs for years without restarting, and logs cannot grow indefinitely on machines with limited flash storage) */
-static long logmax(void) { const char *e = getenv("CUSTHUB_TEST_LOGMAX"); return e && atol(e) > 0 ? atol(e) : 1024L * 1024; }   /* Test switch: use a smaller value */
+long log_max(void) { const char *e = getenv("CUSTHUB_TEST_LOGMAX"); return e && atol(e) > 0 ? atol(e) : 1024L * 1024; }   /* Test switch: use a smaller value */
 static FILE *logfp; static char logp[600]; static long logsz;
 const char *log_path(void) { return logp; }
 static void log_rotate(void)
@@ -47,7 +47,7 @@ void log_open(const char *path)
     FILE *f = fopen(path, "rb");
     logsz = 0;
     if (f) { fseek(f, 0, SEEK_END); logsz = ftell(f); fclose(f); }
-    if (logsz > logmax()) log_rotate();
+    if (logsz > log_max()) log_rotate();
     else logfp = fopen(path, "ab");
 }
 
@@ -63,7 +63,7 @@ void logf_(const char *fmt, ...)
     va_list ap; va_start(ap, fmt); vfprintf(o, fmt, ap); va_end(ap);
     fputc('\n', o);
     fflush(o);
-    if (o == logfp) { long at = ftell(o); if (at > 0) logsz = at; if (logsz > logmax()) log_rotate(); }
+    if (o == logfp) { long at = ftell(o); if (at > 0) logsz = at; if (logsz > log_max()) log_rotate(); }
 }
 
 

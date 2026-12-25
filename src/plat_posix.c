@@ -26,6 +26,7 @@
 #include <sys/prctl.h>
 #endif
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <dirent.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -254,6 +255,7 @@ void rnd(uint8_t *out, size_t n)
     if (got != n) { fprintf(stderr, T("cannot get random bytes\n")); abort(); }
 }
 
+int64_t p_disk_free(const char *dir) { struct statvfs s; return statvfs(dir, &s) ? -1 : (int64_t)s.f_bavail * (int64_t)s.f_frsize; }
 int p_replace(const char *from, const char *to) { return rename(from, to) ? -1 : 0; }
 void *p_fopen(const char *path, const char *mode) { return fopen(path, mode); }
 int p_fseek64(void *f, int64_t off) { return fseeko((FILE *)f, (off_t)off, SEEK_SET) ? -1 : 0; }
@@ -820,6 +822,7 @@ int p_run(const char *const *argv, char *out, size_t cap, int timeout_s)
 }
 
 void p_make_exec(const char *path) { chmod(path, 0755); }
+void p_drop_aside(const char *exe) { (void)exe; }
 
 void p_exec_self(const char *exe, const char *const *argv) { execv(exe, (char *const *)argv); }
 

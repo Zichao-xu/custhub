@@ -195,6 +195,13 @@ void rnd(uint8_t *out, size_t n)
 }
 
 static WCHAR *wide(const char *s);
+int64_t p_disk_free(const char *dir)
+{
+    WCHAR *w = wide(dir); ULARGE_INTEGER f;
+    int ok = w && GetDiskFreeSpaceExW(w, &f, NULL, NULL);
+    free(w);
+    return ok ? (int64_t)f.QuadPart : -1;
+}
 int p_replace(const char *from, const char *to)      /* UTF-8 path (Chinese supported) */
 {
     WCHAR *a = wide(from), *b = wide(to);
@@ -969,6 +976,22 @@ int p_run(const char *const *argv, char *out, size_t cap, int timeout_s)
 }
 
 void p_make_exec(const char *path) { (void)path; }
+
+void p_drop_aside(const char *exe)
+{
+    char q[MAX_PATH * 2]; WIN32_FIND_DATAA fd;
+    const char *b = strrchr(exe, '\\'); size_t dir = b ? (size_t)(b + 1 - exe) : 0, base = strlen(exe + dir) + 5;   /* 5: ".old." */
+    snprintf(q, sizeof q, "%s.old.*", exe);
+    HANDLE h = FindFirstFileA(q, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const char *n = fd.cFileName;
+        if (strlen(n) <= base || n[base + strspn(n + base, "0123456789")]) continue;   /* Also drops short-name matches of the wildcard */
+        snprintf(q, sizeof q, "%.*s%s", (int)dir, exe, n);
+        DeleteFileA(q);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
 
 void p_exec_self(const char *exe, const char *const *argv)   /* Start a new process to take over, then exit; a nonzero exit code lets the service manager's "restart on failure" provide an extra fallback */
 {

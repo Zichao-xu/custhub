@@ -17,7 +17,8 @@ git archive --prefix="custhub-$V/" --format=tar.gz HEAD >"$O/custhub3-$V-src.tar
 ;;
 sign)
   ./build.sh >/dev/null
-  ./mesh key release "$V" "$O"/custhub3-"$V"-* --out "$O/custhub3.release" --master "$MASTER"
+  # CANARY="A-1 A-10": only these machines upgrade. See ship.sh
+  ./mesh key release "$V" "$O"/custhub3-"$V"-* ${CANARY:+--only "$CANARY"} --out "$O/custhub3.release" --master "$MASTER"
   if [ -n "${CUSTHUB_SEED_FILE:-}" ]; then
     cp "$CUSTHUB_SEED_FILE" "$O/custhub3.seed"
   else
