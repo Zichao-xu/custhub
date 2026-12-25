@@ -244,7 +244,7 @@ custhub line                                         # 新机器的一行接入�
 | Linux（x86_64 / arm64 / armv5 / mips / mipsel，静态 musl） | systemd | 伪终端 |
 | OpenWrt | procd | 伪终端 |
 | macOS（arm64 / x86_64） | launchd | 伪终端 |
-| Windows 10 1809 及以上（x64 / x86） | 计划任务（SYSTEM） | 交互用 ConPTY，跑命令用管道 |
+| Windows 10 1809 及以上（x64 / x86；ARM64 上 Windows 11 用 x64 版，Windows 10 用 x86 版） | 计划任务（SYSTEM） | 交互用 ConPTY，跑命令用管道 |
 | Windows 7 / 8 / 8.1（x64 / x86，补丁模块 `plat_win7.c`，链 msvcrt） | 计划任务（SYSTEM） | 管道 + 守护这边做行编辑回显（没有 ConPTY）；没有终端界面 |
 
 ## 开发

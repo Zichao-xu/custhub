@@ -244,7 +244,7 @@ Machines connect directly whenever possible and use another machine as a relay o
 | Linux (x86_64 / arm64 / armv5 / mips / mipsel, statically linked with musl) | systemd | Pseudoterminal |
 | OpenWrt | procd | Pseudoterminal |
 | macOS (arm64 / x86_64) | launchd | Pseudoterminal |
-| Windows 10 1809 and later (x64 / x86) | Scheduled task (SYSTEM) | ConPTY for interactive sessions, pipes for command execution |
+| Windows 10 1809 and later (x64 / x86; on ARM64, Windows 11 uses the x64 build and Windows 10 the x86 build) | Scheduled task (SYSTEM) | ConPTY for interactive sessions, pipes for command execution |
 | Windows 7 / 8 / 8.1 (x64 / x86, compatibility module `plat_win7.c`, linked with msvcrt) | Scheduled task (SYSTEM) | Pipes with line editing and echo handled by the daemon (no ConPTY); no terminal UI |
 
 ## Development

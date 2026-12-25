@@ -27,7 +27,7 @@ P=$(uname -m | sed "s/^x86_64$/linux-amd64/; s/^aarch64$/linux-arm64/")   # actu
 CC=gcc OUT=$T/custhub VER=0.3.0 PLAT=$P ./build.sh >/dev/null
 ssh-keygen -q -t ed25519 -N '' -C master -f "$T/mk"
 eval "$(sed -n '/^mk_site(){/,/^}/p' tests/dist-test.sh)"
-shasum(){ sha512sum "$2"; }
+shasum(){ sha512sum "$3"; }                            # called as: shasum -a 512 FILE
 mk_site "$T/site" $P "$T/custhub" "$T/mk"
 (cd "$T" && exec python3 -m http.server 18080 --bind 127.0.0.1) >/dev/null 2>&1 & sleep 1
 pass=0; fail=0; ok(){ echo "  ✔ $*"; pass=$((pass+1)); }; ng(){ echo "  ✘ $*"; fail=$((fail+1)); }

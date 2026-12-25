@@ -1206,6 +1206,56 @@ const char *p_service_kind(void) { const char *k = getenv("CUSTHUB_SVC_KIND"); r
 static int wdry(void) { return getenv("CUSTHUB_SVC_DRY") != NULL; }
 static int run_w(const char *const *av) { if (wdry()) return 0; char o[512]; return p_run(av, o, sizeof o, 60); }
 
+/* System tools print in the console code page: convert to UTF-8 on one line, so the reason can be shown */
+static void tool_text(char *s, size_t cap)
+{
+    WCHAR w[1024];
+    int n = MultiByteToWideChar(CP_OEMCP, 0, s, -1, w, 1024);
+    if (n <= 0 || !WideCharToMultiByte(CP_UTF8, 0, w, -1, s, (int)cap, NULL, NULL)) { s[0] = 0; return; }
+    size_t k = 0;
+    for (char *p = s; *p; p++) { char c = *p == '\r' || *p == '\n' || *p == '\t' ? ' ' : *p; if (c != ' ' || (k && s[k - 1] != ' ')) s[k++] = c; }
+    while (k && s[k - 1] == ' ') k--;
+    s[k] = 0;
+}
+
+/* Run schtasks; on failure why = what it was doing, the exit code and its own words */
+static int task_w(const char *const *av, char *why, size_t wcap)
+{
+    if (wdry()) return 0;
+    char o[1024]; o[0] = 0;
+    int c = p_run(av, o, 340, 60);
+    if (!c) return 0;
+    if (c == -2) { snprintf(why, wcap, N_("schtasks %s did not finish within 60 seconds"), av[1]); return -1; }
+    tool_text(o, sizeof o);
+    snprintf(why, wcap, N_("schtasks %s failed (exit code %d): %s"), av[1], c, o);
+    return -1;
+}
+
+/* Task Scheduler must stay running: with it stopped, schtasks hangs instead of failing. Slimmed-down Windows often disables
+ * TimeBrokerSvc, and Task Scheduler then exits by itself a moment after starting, so a start only counts once it has lasted 5 seconds */
+int p_service_ready(char *why, size_t wcap)
+{
+    if (wdry()) return 0;
+    SERVICE_STATUS st; memset(&st, 0, sizeof st);
+    DWORD e = 0; int up = 0;
+    SC_HANDLE m = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT), s = m ? OpenServiceA(m, "Schedule", SERVICE_QUERY_STATUS | SERVICE_START) : NULL;
+    if (!s || !QueryServiceStatus(s, &st)) e = GetLastError();
+    else if (st.dwCurrentState == SERVICE_RUNNING) up = 1;
+    else if (!StartServiceA(s, 0, NULL) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) e = GetLastError();
+    else for (int i = 0, held = 0; i < 60 && !up; i++) {
+        Sleep(500);
+        if (!QueryServiceStatus(s, &st)) { e = GetLastError(); break; }
+        if (st.dwCurrentState == SERVICE_STOPPED) { e = st.dwWin32ExitCode; break; }
+        held = st.dwCurrentState == SERVICE_RUNNING ? held + 1 : 0;
+        up = held >= 10;
+    }
+    if (s) CloseServiceHandle(s);
+    if (m) CloseServiceHandle(m);
+    if (up) return 0;
+    snprintf(why, wcap, N_("the Windows Task Scheduler service does not stay running (error %lu), and custhub needs it to run in the background. On a slimmed-down Windows, make sure the services Schedule and TimeBrokerSvc are not disabled, restart, then join again"), (unsigned long)e);
+    return -1;
+}
+
 int p_service_install(const char *exe, const char *dir, char *why, size_t wcap)
 {
     if (user_mode) { snprintf(why, wcap, N_("user mode (--user) is not supported on Windows: install as a system service from an administrator PowerShell")); return -1; }
@@ -1240,8 +1290,8 @@ int p_service_install(const char *exe, const char *dir, char *why, size_t wcap)
     fclose(f);
     const char *c[] = { "schtasks", "/create", "/tn", "custhub", "/xml", xp, "/f", NULL };
     const char *r[] = { "schtasks", "/run", "/tn", "custhub", NULL };
-    if (run_w(c)) { snprintf(why, wcap, N_("schtasks /create failed")); return -1; }
-    if (!wdry()) { DeleteFileA(xp); if (run_w(r)) { snprintf(why, wcap, N_("schtasks /run failed")); return -1; } return 0; }
+    if (task_w(c, why, wcap)) { DeleteFileA(xp); return -1; }
+    if (!wdry()) { DeleteFileA(xp); return task_w(r, why, wcap); }
     const char *av[] = { exe, "run", dir, NULL };         /* Dry run: leave the system untouched and start directly in the background */
     char cl[8192];
     if (cmdline_of(av, cl, sizeof cl)) return -1;
@@ -1477,7 +1527,15 @@ int p_rmtree(const char *path)
     if (!(a & FILE_ATTRIBUTE_DIRECTORY)) {
         SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL);
         if (DeleteFileA(path)) return 0;
-        return MoveFileExA(path, NULL, MOVEFILE_DELAY_UNTIL_REBOOT) ? 0 : -1;   /* Running executable: delete after reboot */
+        /* A running program cannot be deleted, only renamed: move it to the temp directory and delete it there after a reboot.
+         * Scheduling its own path instead would delete a copy installed again before that reboot */
+        char tmp[MAX_PATH], aside[MAX_PATH * 2]; DWORD n = GetTempPathA(sizeof tmp, tmp);
+        if (n && n < sizeof tmp) {
+            snprintf(aside, sizeof aside, "%scusthub-%lu-%llu.old", tmp, (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+            if (MoveFileExA(path, aside, 0)) { MoveFileExA(aside, NULL, MOVEFILE_DELAY_UNTIL_REBOOT); return 0; }
+        }
+        MoveFileExA(path, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+        return -1;
     }
     char q[MAX_PATH * 2], p[MAX_PATH * 2]; WIN32_FIND_DATAA fd; int bad = 0;
     snprintf(q, sizeof q, "%s\\*", path);

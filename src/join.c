@@ -110,6 +110,7 @@ static int ask_state(const char *node, char *first, size_t fc, char *port, size_
     b[n] = 0;
     char *nl = strchr(b, '\n'); if (!nl) return -1;
     *nl = 0; snprintf(first, fc, "%s", b);
+    if (strncmp(first, "This node ", 10)) return -1;    /* ERR bad token: the daemon has just restarted and the token on disk is not its own yet, ask again */
     char *p = strstr(nl + 1, "Port: ");
     port[0] = 0;
     if (p) { size_t l = strcspn(p, "\n"); if (l >= pc) l = pc - 1; memcpy(port, p, l); port[l] = 0; }
@@ -139,6 +140,8 @@ int cmd_join3(int argc, char **argv)
         if (strstr(node_default(), p_user_dir()) == node_default()) p_set_user_mode(1);
     }
     if (!p_user_mode() && !p_is_admin() && !getenv("CUSTHUB_HOME")) { fprintf(stderr, T("administrator / root rights needed (Linux / Mac: prefix with sudo; Windows: run as administrator)\n")); return 1; }
+    char why[400];
+    if (p_service_ready(why, sizeof why)) { fprintf(stderr, T("cannot join, nothing was changed: %s\n"), Tx(why)); return 1; }
     const char *dir = p_install_dir();
     char node[1200], exe[1200], self[1200], p[1300];
     sep_join(node, sizeof node, dir, "node"); sep_join(exe, sizeof exe, dir, exe_name());
@@ -236,7 +239,6 @@ int cmd_join3(int argc, char **argv)
         }
     }
 
-    char why[160];
     printf(T("  Registering the system service (%s)\n"), p_service_kind()); fflush(stdout);
     p_service_remove(node, why, sizeof why);           /* Rerun: stop the old instance first */
     if (p_service_install(exe, node, why, sizeof why)) { fprintf(stderr, T("cannot register the service: %s\n"), Tx(why)); return 1; }

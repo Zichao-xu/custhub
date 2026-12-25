@@ -1133,6 +1133,8 @@ int p_sys_proxy(char *out, size_t cap)
 }
    /* Phones default to outbound connections only, with no listening or router changes */
 
+int p_service_ready(char *why, size_t wcap) { (void)why; (void)wcap; return 0; }
+
 int p_service_install(const char *exe, const char *dir, char *why, size_t wcap)
 {
     const char *k = p_service_kind();

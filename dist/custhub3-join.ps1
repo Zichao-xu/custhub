@@ -2,7 +2,7 @@
 #   Win10 / 11:  irm https://github.com/__REPO__/releases/latest/download/custhub3-join.ps1 | iex
 #   Win7 / 8:    iex (New-Object Net.WebClient).DownloadString('http://<IP:port of any reachable machine>/releases/latest/download/custhub3-join.ps1')  (Win7 cannot reach GitHub over HTTPS, fetch from a machine on the network)
 # Fetch the release manifest, platform binary and seed (GitHub direct → ghfast → gh-proxy) → verify the binary against the manifest sha512 → custhub join --seed
-#   Platforms: Win10 1809 and later use win-x64 / win-x86; older versions (Win7 / 8 / 8.1, Win10 without ConPTY) use win7-x64 / win7-x86 (patched module build)
+#   Platforms: Win10 1809 and later use win-x64 / win-x86 (ARM64: win-x64 on Windows 11, win-x86 on Windows 10); older versions (Win7 / 8 / 8.1, Win10 without ConPTY) use win7-x64 / win7-x86 (patched module build)
 # Use only PowerShell 2.0 syntax (bundled with Win7): no Invoke-WebRequest / Get-FileHash / ::new
 # Environment variables: CUSTHUB_BASE download URL (default https://github.com/__REPO__/releases), CUSTHUB_JOIN_ARGS extra arguments for join
 $ErrorActionPreference = 'Stop'
@@ -20,7 +20,8 @@ $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw (M '6KaB566h55CG5ZGY5p2D6ZmQOiDlj7PplK4gUG93ZXJTaGVsbCDihpIg5Lul566h55CG5ZGY6Lqr5Lu96L+Q6KGMLCDlho3miafooYzkuIDmrKE=') }
 $v = [Environment]::OSVersion.Version
 $arch = 'x86'
-if ($env:PROCESSOR_ARCHITECTURE -eq 'AMD64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'AMD64') { $arch = 'x64' }
+$cpu = "$env:PROCESSOR_ARCHITECTURE $env:PROCESSOR_ARCHITEW6432"      # The second is set when a 32-bit PowerShell runs on a 64-bit system
+if ($cpu -match 'AMD64' -or ($cpu -match 'ARM64' -and $v.Build -ge 22000)) { $arch = 'x64' }   # ARM: Windows 11 runs x64 programs, Windows 10 only x86
 $plat = "win-$arch"
 if ($v.Major -lt 10 -or $v.Build -lt 17763) { $plat = "win7-$arch" }   # No ConPTY: patched module build
 $t = Join-Path $env:TEMP ("custhub-" + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory $t | Out-Null

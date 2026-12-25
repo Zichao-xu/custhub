@@ -125,6 +125,7 @@ void p_sleep_ms(int ms);
 void p_run_prepare(const char *dir);        /* Before daemon startup: on Android, drop privileges to adb and add the boot script if missing; do nothing on other systems */
 const char *p_conf_default(void);           /* Default lines added to conf on a new join (Android: relay off, upnp off) */
 int  p_sys_proxy(char *out, size_t cap);    /* On join, detect the installer's HTTP proxy -> "host:port" (-1 if none): check HTTPS_PROXY / HTTP_PROXY environment variables (upper and lower case); on Windows also check the current user's system proxy */
+int  p_service_ready(char *why, size_t wcap);   /* Before a join writes anything: can this system register a background service at all? 0 = yes (Windows: Task Scheduler must be running) */
 int  p_service_install(const char *exe, const char *dir, char *why, size_t wcap);
 int  p_service_remove(const char *dir, char *why, size_t wcap);
 const char *p_service_kind(void);
