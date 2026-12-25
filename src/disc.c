@@ -94,13 +94,15 @@ static void recompute_role(void) { }                  /* The member list no long
 /* Features this machine advertises to others: FEATURES; use CUSTHUB_TEST_NOFEAT=feature in tests to pretend it is unsupported (simulate an older peer) */
 const char *my_feats(void)
 {
-    static char b[200]; static int done;
-    if (done) return b;
+    static char b[200], out[210]; static int done;
+    if (done) goto end;
     done = 1; snprintf(b, sizeof b, "%s", FEATURES);
     const char *e = getenv("CUSTHUB_TEST_NOFEAT"); size_t n = e ? strlen(e) : 0;
     char *p = n ? strstr(b, e) : NULL;
     if (p && (p == b || p[-1] == ',') && (p[n] == ',' || !p[n])) { if (p[n]) memmove(p, p + n + 1, strlen(p + n + 1) + 1); else if (p > b) p[-1] = 0; else *p = 0; }
-    return b;
+end:
+    snprintf(out, sizeof out, "%s%s", b, rel_keeps() ? ",keep" : "");   /* The only one that comes and goes: free disk space */
+    return out;
 }
 
 int has_feat(const uint8_t ed[32], const char *f)

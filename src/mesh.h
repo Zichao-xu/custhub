@@ -290,6 +290,7 @@ const char *hint_addr6(const uint8_t ed[32]);
 void hint_note6(const uint8_t ed[32], const char *addr6);   /* Same as above for IPv6 */
 size_t hints_text(char *o, size_t cap, const char *only);   /* only: include only these names (space- or comma-separated), NULL = all */
 int  hint_import(const char *line);                       /* Add "<public key> <v4|-> [<v6>]" to the address book; return the number added / changed */                  /* "hint <public key> <address>" lines in the seed (member list entries only) */
+int  rel_keeps(void);                                    /* Room to keep packages for other machines */
 const char *my_feats(void);                              /* Features advertised by this machine (FEATURES, one may be omitted for testing) */
 int  has_feat(const uint8_t ed[32], const char *f);      /* The peer (or this machine) advertised support for this feature */
 int  ed_relay(const uint8_t ed[32]);                      /* Reachable node: declared itself reachable in its record or has an address in the member list (seed hint) */

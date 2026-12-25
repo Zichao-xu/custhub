@@ -11,7 +11,8 @@
  *   custhub3-<version>-<platform>[.exe]   Per-platform binaries
  * Sources: members reporting newer versions in position records (reachable nodes first, full packages via the pkg service with resumable downloads) -> direct GitHub -> ghfast -> gh-proxy
  *   The signature + sha512 verify packages and manifests regardless of source. Package downloads (pkg) require no pass and are open only to members on the member list.
- *   Every machine also caches packages for all platforms in the manifest to serve as seeds, as far as its disk allows: the room for its own next upgrade is never used for others.
+ *   Every package is kept KEEP times in the network. Machines running it count; the rest is spread by a formula every machine computes alike (see keepers), so nobody assigns anything.
+ *   Only machines with room to spare take part (feature word "keep"): the room for their own next upgrade is never used for others.
  *   The running program is byte for byte the package for its platform: it is served from there, with no second copy.
  * Files in the node directory: rel.release (latest verified manifest on hand)  rel-<asset name> (cached package for others to fetch)  rel-<asset name>.part (download in progress)
  *   Beside the binary: .new (the next version, downloaded right there: on Windows the node directory is closed to ordinary users and a renamed file would stay so) / .old / .bad; in the directory: upgrade.pending ("old version new version start count") and upgrade.bad ("version rollback count") */
@@ -40,13 +41,15 @@ typedef struct {
     char asset[96], dst[400];               /* dst: final destination (rel-<asset name> or rel.release) */
     relf_t want;                            /* Package: expected size + sha512 */
     int nsrc, si;
-    struct { int peer; uint8_t ed[32]; char url[300]; } src[MAXSRC];
+    struct { int peer; uint8_t ed[32];                  /* peer: 1 = only what it has itself, 2 = please get it for me */
+             char url[300]; } src[MAXSRC];
     int fh;                                 /* Active http download handle, -1 if none */
     int sock, got_ok;                       /* Active in-network stream (local end), -1 if none */
     FILE *part; long have;
-    int64_t started;
+    int64_t started, last;                  /* last: when the member last sent something */
 } job_t;
 
+static char wanted[96];                                  /* Package another machine asked for that no member has: fetched once, in case this machine reaches GitHub */
 static int man_fail;                                     /* Consecutive release manifest fetch failures (log only the first) */
 
 static rel_t R;                             /* Latest verified manifest on hand */
@@ -202,9 +205,84 @@ static int peer_list(uint8_t (*out)[32], int max, const char *need_ver)
     return n;
 }
 
-static void add_peer_sources(job_t *j, const char *need_ver)
+/* ---------- Who keeps which package ---------- */
+#define STALL_MS 10000           /* A member sending nothing for this long: ask the next one */
+#define KEEP     3               /* Copies of every package in the network, running programs included */
+#define SETTLE_S 120             /* Look around this long before keeping anything for others: while a release spreads, the other machines are just restarting and few have announced themselves yet */
+#define GONE_S   600             /* A machine silent for this long no longer counts: the next in line takes over */
+
+static int64_t keep_since;
+static int keeping;                                      /* This machine has room to keep packages for others (advertised as "keep") */
+int rel_keeps(void) { return keeping; }
+
+static int counts(const rec_t *r) { return member_by_ed(r->ed) && memcmp(r->ed, G.id.ed, 32) && (conn_by_peer(r->ed) >= 0 || now_ms() - r->rx_ms < env_s("CUSTHUB_REL_GONE_S", GONE_S)); }
+
+static int runs(const rec_t *r, const relf_t *f)         /* Does it run exactly this package? (Android reports android-*, but runs linux-*) */
 {
-    uint8_t ed[MAXPEER][32]; int n = peer_list(ed, MAXPEER, need_ver);
+    const char *p = r->info; size_t n = strlen(f->plat);
+    if (ver_cmp(r->ver, R.ver)) return 0;
+    if (!strncmp(p, "android-", 8) && !strncmp(f->plat, "linux-", 6)) { p += 8; n -= 6; return !strncmp(p, f->plat + 6, n) && (!p[n] || p[n] == '|'); }
+    return !strncmp(p, f->plat, n) && (!p[n] || p[n] == '|');
+}
+
+static void rank_of(const uint8_t ed[32], const relf_t *f, uint8_t out[16])
+{
+    uint8_t t[96]; memcpy(t, ed, 32); memcpy(t + 32, f->sha, 64);
+    crypto_blake2b(out, 16, t, sizeof t);
+}
+
+/* Machines that should keep this package besides those running it: the lowest hashes of public key + sha512 among all that are around and have room. Everyone gets the same answer from the same records. Lists others only; *mine = this machine's place (0 = first), -1 if not in line */
+static int keepers(const relf_t *f, uint8_t (*out)[32], int max, int *mine)
+{
+    uint8_t me[16], h[16], best[KEEP][16]; int n = 0; *mine = keeping ? 0 : -1;
+    if (max > KEEP) max = KEEP;
+    rank_of(G.id.ed, f, me);
+    for (int i = 0; i < G.nr; i++) {
+        rec_t *r = &G.r[i];
+        if (!counts(r) || !has_feat(r->ed, "keep") || runs(r, f)) continue;
+        rank_of(r->ed, f, h);
+        if (keeping && memcmp(h, me, 16) < 0) ++*mine;
+        int k = n; while (k > 0 && memcmp(h, best[k - 1], 16) < 0) k--;
+        if (k >= max) continue;
+        if (n < max) n++;
+        for (int m = n - 1; m > k; m--) { memcpy(best[m], best[m - 1], 16); memcpy(out[m], out[m - 1], 32); }
+        memcpy(best[k], h, 16); memcpy(out[k], r->ed, 32);
+    }
+    return n;
+}
+
+static int should_keep(const relf_t *f)
+{
+    uint8_t ed[KEEP][32]; int mine, seeds = 0;
+    for (int i = 0; i < G.nr; i++) seeds += counts(&G.r[i]) && runs(&G.r[i], f);
+    keepers(f, ed, KEEP, &mine);
+    return mine >= 0 && mine < KEEP - seeds && now_ms() - keep_since >= env_s("CUSTHUB_REL_SETTLE_S", SETTLE_S);
+}
+
+static int add_ed(uint8_t (*out)[32], int n, int max, const uint8_t ed[32])
+{
+    for (int i = 0; i < n; i++) if (!memcmp(out[i], ed, 32)) return n;
+    if (n < max) memcpy(out[n++], ed, 32);
+    return n;
+}
+
+/* Whom to ask for a package: machines running it (reachable ones first), then those that should keep it, then anyone else on this version (up to 44 every machine keeps everything) */
+static int pkg_list(const relf_t *f, uint8_t (*out)[32])
+{
+    uint8_t ed[MAXPEER][32]; int n = 0, mine, k;
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < G.nr; i++)
+            if (counts(&G.r[i]) && runs(&G.r[i], f) && (pass == 0) == (ed_relay(G.r[i].ed) != 0)) n = add_ed(out, n, MAXPEER - KEEP, G.r[i].ed);
+    k = keepers(f, ed, KEEP, &mine);
+    for (int i = 0; i < k; i++) n = add_ed(out, n, MAXPEER, ed[i]);
+    k = peer_list(ed, MAXPEER, R.ver);
+    for (int i = 0; i < k; i++) n = add_ed(out, n, MAXPEER, ed[i]);
+    return n;
+}
+
+static void add_peer_sources(job_t *j, const relf_t *f, const char *need_ver)
+{
+    uint8_t ed[MAXPEER][32]; int n = f ? pkg_list(f, ed) : peer_list(ed, MAXPEER, need_ver);
     for (int i = 0; i < n; i++) { j->src[j->nsrc].peer = 1; memcpy(j->src[j->nsrc].ed, ed[i], 32); j->nsrc++; }
 }
 
@@ -239,8 +317,12 @@ static void job_begin(int is_manifest, const char *asset, const char *dst, const
     snprintf(J.asset, sizeof J.asset, "%s", asset);
     snprintf(J.dst, sizeof J.dst, "%s", dst);
     if (want) J.want = *want;
-    add_peer_sources(&J, ver);
+    add_peer_sources(&J, want, ver);
+    int np = J.nsrc;
     add_web_sources(&J, ver);
+    /* No member has it and GitHub is out of reach: ask one member, another one each time, to get it (see wanted) */
+    static unsigned turn;
+    if (want && np && strcmp(asset, wanted) && J.nsrc < MAXSRC) { J.src[J.nsrc] = J.src[turn++ % (unsigned)np]; J.src[J.nsrc++].peer = 2; }
     job_try();
 }
 
@@ -258,9 +340,9 @@ static void job_try(void)
             fseek(f, 0, SEEK_END); J.have = ftell(f);
             if (J.is_manifest) { fclose(f); remove(part); f = fopen(part, "wb"); J.have = 0; if (!f) { J.si++; continue; } }
             if (p_pair(fd)) { fclose(f); J.si++; continue; }
-            char req[160]; snprintf(req, sizeof req, "pkg:%s:%ld", J.asset, J.have);
+            char req[160]; snprintf(req, sizeof req, "pkg:%s:%ld%s", J.asset, J.have, J.src[J.si].peer == 1 ? "d" : "");   /* d: only if you have it yourself (older versions ignore the letter) */
             if (hop_open_local(fd[0], J.src[J.si].ed, req)) { p_close(fd[0]); p_close(fd[1]); fclose(f); J.si++; continue; }
-            J.part = f; J.sock = fd[1]; J.got_ok = 0;
+            J.part = f; J.sock = fd[1]; J.got_ok = 0; J.last = now_ms();
             if (!J.is_manifest) logf_("fetch %s: asking %s (from byte %ld)", J.asset, name_of(J.src[J.si].ed), J.have);   /* Poll the manifest every 30 seconds without logging */
             return;
         }
@@ -312,7 +394,12 @@ void rel_io(int code, short rev)
     static uint8_t b[65536];
     long r = p_recv(J.sock, b, sizeof b);
     if (r == P_AGAIN) return;
-    if (r <= 0) { src_finished(J.got_ok); return; }
+    if (r <= 0) {                                        /* Ended early (connection lost, or it could not get the package either): keep what came, the next one continues from there */
+        int whole = J.got_ok && (J.is_manifest || J.have >= J.want.size);
+        if (J.got_ok && !whole) logf_("fetch %s: %s sent %ld of %ld bytes", J.asset, name_of(J.src[J.si].ed), J.have, J.want.size);
+        src_finished(whole); return;
+    }
+    J.last = now_ms();
     size_t off = 0;
     if (!J.got_ok) {                                     /* The connectivity layer first replies with one OK / ERR line */
         if (r < 3 || memcmp(b, "OK\n", 3)) { logf_("fetch %s: %s refused (%.*s)", J.asset, name_of(J.src[J.si].ed), (int)(r > 80 ? 80 : r), (char *)b); src_finished(0); return; }
@@ -437,14 +524,22 @@ static void make_room(void)
     if (gone) logf_("disk nearly full: deleted %d packages cached for other platforms", gone);
 }
 
-/* Cache a package for others only if the next upgrade and both log files still fit afterwards */
-static int room_for(const relf_t *f)
+/* Join scripts fit as long as the next upgrade still does */
+static int room_small(const relf_t *f) { int64_t left = p_disk_free(G.dir); return left < 0 || left - f->size >= own_room(); }
+
+/* Room for whatever the formula may ask of this machine (at worst, in a tiny network, everything) on top of its own next upgrade and both log files. Packages already kept count as room, so keeping them changes nothing */
+static void keeping_check(void)
 {
-    static int told; int64_t left = p_disk_free(G.dir);
-    if (f->size < SMALL) return left < 0 || left - f->size >= own_room();
-    int ok = left < 0 || left - f->size >= own_room() + 2 * (int64_t)log_max();
-    if (!ok && !told) { told = 1; logf_("only %lld KB free: not caching all packages for other platforms", (long long)left / 1024); }
-    return ok;
+    int64_t left = p_disk_free(G.dir), all = 0, have = 0; int was = keeping;
+    for (int i = 0; i < R.nf; i++) {
+        char asset[96], n[120], p[400];
+        if (R.f[i].size < SMALL || own_is(&R.f[i])) continue;
+        asset_of(R.ver, R.f[i].plat, asset, sizeof asset); snprintf(n, sizeof n, "rel-%s", asset); path_in(p, sizeof p, n);
+        int64_t k = p_fsize(p); all += R.f[i].size; if (k > 0) have += k;
+    }
+    keeping = R.nf && (left < 0 || left + have >= own_room() + 2 * (int64_t)log_max() + all);
+    if (keeping && !was) keep_since = now_ms();
+    static int told; if (R.nf && !keeping && (was || !told)) { told = 1; logf_("only %lld KB free: not keeping packages for other machines", (long long)left / 1024); }
 }
 
 static int job_is_mine(void) { relf_t *m = my_file(&R); return m && !memcmp(m->sha, J.want.sha, 64); }   /* Package for this machine's own platform */
@@ -476,19 +571,25 @@ static void next_own(const relf_t *f)
     job_begin(0, asset, nw, f, R.ver);
 }
 
-static void next_pkg(void)                               /* This machine's own upgrade first, then cache what is missing from the manifest: other platforms, source code and join scripts (for others to fetch and for HTTP serving) */
+static int turns; static unsigned at;                    /* Files left to look at in this check; where to go on */
+
+static void next_pkg(void)                               /* This machine's own upgrade first, then the join scripts and the packages this machine should keep for others */
 {
     char asset[96], dst[400], p[400];
     relf_t *mine = my_file(&R);
     if (mine && ver_cmp(R.ver, CH_VERSION) > 0 && bad_count(R.ver) < 2 && (!R.gray || R.me)) { next_own(mine); return; }
-    for (int i = 0; i < R.nf; i++) {                     /* Machines skipping the upgrade (e.g., excluded from the staged rollout) also cache the new package for their platform */
-        relf_t *f = &R.f[i];
+    keeping_check();
+    for (; turns > 0; turns--) {                         /* Each file once per check, starting where the last check ended: one that cannot be fetched does not hold up the others */
+        relf_t *f = &R.f[at++ % R.nf];
         if (own_is(f)) continue;
         asset_of(R.ver, f->plat, asset, sizeof asset);
         snprintf(p, sizeof p, "rel-%s", asset); path_in(dst, sizeof dst, p);
-        if (p_fsize(dst) >= 0) continue;
-        if (f != mine && (newer_in_net(R.ver) || !room_for(f))) continue;   /* The network has moved on: nobody needs these any more, get the new manifest instead */
+        if (p_fsize(dst) >= 0 || newer_in_net(R.ver)) continue;   /* The network has moved on: nobody needs these any more, get the new manifest instead */
+        int asked = !strcmp(asset, wanted) && keeping;
+        if (f->size < SMALL ? !room_small(f) : !should_keep(f) && !asked) continue;
+        turns--;
         job_begin(0, asset, dst, f, R.ver);
+        if (asked) wanted[0] = 0;
         return;
     }
 }
@@ -498,7 +599,8 @@ static void job_done(int ok)
     int was_manifest = J.is_manifest;
     char asset[96]; snprintf(asset, sizeof asset, "%s", J.asset);
     J.active = 0;
-    if (!ok) { if (was_manifest && R.ver[0]) next_pkg(); return; }   /* No newer manifest: recheck the one on hand (reachable nodes fill gaps in the cache) */
+    if (was_manifest) turns = R.nf;                      /* after_manifest sets it again for a new one */
+    if (!ok) { if (was_manifest ? R.ver[0] : !job_is_mine() && now_ms() < next_check) next_pkg(); return; }   /* No newer manifest: recheck the one on hand (reachable nodes fill gaps in the cache) */
     if (was_manifest) { after_manifest(); return; }
     logf_("fetched %s, checksum ok", asset);
     if (job_is_mine() || now_ms() < next_check) next_pkg();   /* Caching for others never delays the manifest check: when one is due, rel_tick runs it and caching goes on afterwards */
@@ -529,6 +631,7 @@ static void after_manifest(void)
         if (R.gray && !R.me && ver_cmp(R.ver, CH_VERSION) > 0) logf_("%s is a canary release that does not include this machine, not upgrading", R.ver);
         if (!my_file(&R) && ver_cmp(R.ver, CH_VERSION) > 0) logf_("%s has no package for this platform (%s)", R.ver, CH_PLAT);
     }
+    turns = R.nf;
     next_pkg();
 }
 
@@ -602,6 +705,7 @@ void rel_tick(void)
         int r = p_fetch_poll(J.fh);
         if (r != 0) { J.fh = -1; src_finished(r > 0); }
     } else if (J.active && J.sock < 0 && now - J.started > 600000) { logf_("fetch %s timed out", J.asset); job_stop_src(); J.active = 0; }
+    else if (J.sock >= 0 && now - J.last > STALL_MS) { logf_("fetch %s: %s went silent", J.asset, name_of(J.src[J.si].ed)); src_finished(0); }
     http_tick();
     if (!J.active && now >= next_check) {
         next_check = now + env_s("CUSTHUB_REL_CHECK_S", 30);   /* Each machine polls the release manifest (about 2KB) every 30 seconds and fetches it within 3 seconds of seeing a newer version on the network (rel_saw). */
@@ -612,6 +716,7 @@ void rel_tick(void)
 /* ---------- pkg service (for others to fetch packages): request "pkg:<asset name>:<starting byte offset>" ---------- */
 #define MAXPS 8
 static void slot_free(int k);
+static void via_begin(int k, const char *asset, const relf_t *want);
 static void http_reply(int fd, const char *status);
 static int http_head(uint8_t *b, size_t cap, int text, long size)   /* Specify UTF-8 for scripts: otherwise Win7 WebClient decodes them as GBK, causing Chinese text to swallow line breaks */
 {
@@ -619,8 +724,8 @@ static int http_head(uint8_t *b, size_t cap, int text, long size)   /* Specify U
 }
 static struct {
     int used, s; FILE *f; char *mem; size_t mlen, mo; uint8_t b[16384]; size_t n, o; int64_t born;
-    /* Passing on a package this machine does not have (HTTP only): read from a member, write to the caller, nothing on disk */
-    int via, in, ok, nsrc, si; uint8_t src[MAXPEER][32]; relf_t want; long got; crypto_sha512_ctx sha; int64_t last; char asset[96];
+    /* Passing on a package this machine does not have: read from a member, write to the caller, nothing on disk. raw: to a member that checks it by itself, otherwise over HTTP */
+    int via, raw, in, ok, nsrc, si; uint8_t src[MAXPEER][32]; relf_t want; long got; crypto_sha512_ctx sha; int64_t last; char asset[96];
 } PS[MAXPS];
 
 int pkg_accept(const char *req, char *why, size_t wcap)
@@ -636,12 +741,14 @@ int pkg_accept(const char *req, char *why, size_t wcap)
     char p[400]; path_in(p, sizeof p, "rel.release");
     for (int k = 0; k < MAXPS; k++) if (!PS[k].used) {
         FILE *f = strcmp(asset, "custhub3.release") ? open_pkg(asset) : fopen(p, "rb");
-        if (!f) { snprintf(why, wcap, N_("this machine does not have the package")); return -1; }
-        if (off < 0 || fseek(f, off, SEEK_SET)) { fclose(f); snprintf(why, wcap, N_("bad position")); return -1; }
+        relf_t *want = f || strchr(c, 'd') ? NULL : file_of(asset);   /* Up to 44 a machine asks a few members at random and expects any of them to have everything: pass it on */
+        if (!f && !want) { snprintf(why, wcap, N_("this machine does not have the package")); return -1; }
+        if (off < 0 || (want && off > want->size) || (f && fseek(f, off, SEEK_SET))) { if (f) fclose(f); snprintf(why, wcap, N_("bad position")); return -1; }
         int fd[2];
-        if (p_pair(fd)) { fclose(f); snprintf(why, wcap, N_("cannot open a channel")); return -1; }
+        if (p_pair(fd)) { if (f) fclose(f); snprintf(why, wcap, N_("cannot open a channel")); return -1; }
         memset(&PS[k], 0, sizeof PS[k]);
-        PS[k].used = 1; PS[k].s = fd[1]; PS[k].f = f; PS[k].born = now_ms();
+        PS[k].used = 1; PS[k].s = fd[1]; PS[k].f = f; PS[k].born = now_ms(); PS[k].in = -1;
+        if (want) { via_begin(k, asset, want); PS[k].raw = 1; PS[k].got = off; }
         return fd[0];
     }
     snprintf(why, wcap, N_("too many downloads at once"));
@@ -657,7 +764,14 @@ void pkg_poll_add(pfd_t *p, int *np, int *map)
     }
 }
 
-/* Ask the next member, continuing where the last one stopped; no member left: 404 if nothing was sent yet, otherwise cut the connection (the caller sees a short file) */
+static void via_begin(int k, const char *asset, const relf_t *want)   /* http_tick asks the first member */
+{
+    PS[k].via = 1; PS[k].want = *want; snprintf(PS[k].asset, sizeof PS[k].asset, "%s", asset);
+    crypto_sha512_init(&PS[k].sha); PS[k].nsrc = pkg_list(want, PS[k].src);
+    logf_("passing on %s", asset);
+}
+
+/* Ask the next member, continuing where the last one stopped; no member left: point an HTTP caller to GitHub (right after a release the packages are still spreading) if nothing was sent yet, otherwise cut the connection (the caller sees a short file) */
 static void via_next(int k)
 {
     if (PS[k].in >= 0) p_close(PS[k].in);
@@ -665,13 +779,19 @@ static void via_next(int k)
     while (PS[k].si < PS[k].nsrc) {
         int fd[2]; char req[160]; const uint8_t *ed = PS[k].src[PS[k].si++];
         if (p_pair(fd)) continue;
-        snprintf(req, sizeof req, "pkg:%s:%ld", PS[k].asset, PS[k].got);
+        snprintf(req, sizeof req, "pkg:%s:%ldd", PS[k].asset, PS[k].got);
         if (hop_open_local(fd[0], ed, req)) { p_close(fd[0]); p_close(fd[1]); continue; }
         PS[k].in = fd[1]; PS[k].last = now_ms();
         return;
     }
-    logf_("HTTP: no member could provide %s", PS[k].asset);
-    if (!PS[k].got) { http_reply(PS[k].s, "404 Not Found"); PS[k].s = -1; }
+    logf_("no member could provide %s", PS[k].asset);
+    snprintf(wanted, sizeof wanted, "%s", PS[k].asset);
+    if (!PS[k].got && !PS[k].raw) {
+        static job_t w; char st[400] = "404 Not Found";
+        memset(&w, 0, sizeof w); snprintf(w.asset, sizeof w.asset, "%s", PS[k].asset); add_web_sources(&w, R.ver);
+        if (w.nsrc) snprintf(st, sizeof st, "302 Found\r\nLocation: %s", w.src[0].url);
+        http_reply(PS[k].s, st); PS[k].s = -1;
+    }
     slot_free(k);
 }
 
@@ -688,13 +808,13 @@ static void via_io(int k)
         if (r == off) return;
     }
     r -= off;
-    if (r > PS[k].want.size - PS[k].got) { logf_("HTTP: %s from %s is too long, not passed on", PS[k].asset, name_of(PS[k].src[PS[k].si - 1])); slot_free(k); return; }
-    if (!PS[k].got) PS[k].n = (size_t)http_head(PS[k].b, sizeof PS[k].b, 0, PS[k].want.size);
+    if (r > PS[k].want.size - PS[k].got) { logf_("%s from %s is too long, not passed on", PS[k].asset, name_of(PS[k].src[PS[k].si - 1])); slot_free(k); return; }
+    if (!PS[k].got && !PS[k].raw) PS[k].n = (size_t)http_head(PS[k].b, sizeof PS[k].b, 0, PS[k].want.size);
     crypto_sha512_update(&PS[k].sha, t + off, (size_t)r);
     PS[k].got += r;
     if (PS[k].got == PS[k].want.size) {                  /* Hold back the last piece until the whole checks out: many routers have no sha512 tool, but a short file fails everywhere */
         uint8_t h[64]; crypto_sha512_final(&PS[k].sha, h);
-        if (crypto_verify64(h, PS[k].want.sha)) { logf_("HTTP: %s from %s does not match the manifest, not passed on", PS[k].asset, name_of(PS[k].src[PS[k].si - 1])); slot_free(k); return; }
+        if (!PS[k].raw && crypto_verify64(h, PS[k].want.sha)) { logf_("%s from %s does not match the manifest, not passed on", PS[k].asset, name_of(PS[k].src[PS[k].si - 1])); slot_free(k); return; }
         p_close(PS[k].in); PS[k].in = -1;
     }
     memcpy(PS[k].b + PS[k].n, t + off, (size_t)r); PS[k].n += (size_t)r;
@@ -783,7 +903,7 @@ static int name_ok_http(const char *s)
 
 static void http_reply(int fd, const char *status)
 {
-    char h[200]; int n = snprintf(h, sizeof h, "HTTP/1.0 %s\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n%s\n", status, status);
+    char h[1000]; int n = snprintf(h, sizeof h, "HTTP/1.0 %s\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n%s\n", status, status);
     p_send(fd, h, (size_t)n); p_shut_wr(fd); p_close(fd);
 }
 
@@ -829,10 +949,7 @@ void http_take(int fd, const char *req, size_t n, const char *peer)
         memset(&PS[k], 0, sizeof PS[k]);
         PS[k].used = 1; PS[k].s = fd; PS[k].f = f; PS[k].mem = mem; PS[k].mlen = mlen; PS[k].born = now_ms(); PS[k].in = -1;
         if (!mem && !f) {
-            PS[k].via = 1; PS[k].want = *want; snprintf(PS[k].asset, sizeof PS[k].asset, "%s", asset);
-            crypto_sha512_init(&PS[k].sha); PS[k].nsrc = peer_list(PS[k].src, MAXPEER, R.ver);
-            logf_("HTTP passing on %s to %s", path, host[0] ? host : "?");
-            via_next(k); return;
+            via_begin(k, asset, want); return;
         }
         PS[k].n = (size_t)http_head(PS[k].b, sizeof PS[k].b, mem != NULL, size);
         logf_("HTTP sent %s to %s", path, host[0] ? host : "?");
@@ -848,6 +965,7 @@ void http_tick(void)                                     /* Close stalled downlo
     int64_t now = now_ms();
     for (int k = 0; k < MAXPS; k++) if (PS[k].used) {
         if (now - PS[k].born > 600000) slot_free(k);
-        else if (PS[k].via && PS[k].in >= 0 && PS[k].o == PS[k].n && now - PS[k].last > 10000) via_next(k);   /* This member went silent */
+        else if (PS[k].via && !PS[k].si) via_next(k);
+        else if (PS[k].via && PS[k].in >= 0 && PS[k].o == PS[k].n && now - PS[k].last > STALL_MS) via_next(k);   /* This member went silent */
     }
 }

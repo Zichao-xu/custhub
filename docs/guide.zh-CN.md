@@ -127,7 +127,7 @@ irm https://github.com/<owner>/<repo>/releases/latest/download/custhub3-join.ps1
 powershell -c "start powershell -verb runas -args '-NoExit -c iex(New-Object Net.WebClient).DownloadString(''http://IP:8444/ps1'')'"; curl -fsSL http://IP:8444/sh|sh
 ```
 
-Windows 在 Win+R / cmd / PowerShell 里粘贴（弹 UAC），Mac / Linux 在终端里粘贴。每台机器都缓存最新版的全部发布物（各平台程序、接入脚本、源码，清单由主钥匙签名；手上没有的，就边从网里取边转给对方），在监听端口上用只读 HTTP 照 GitHub Release 的路径发出去，所以连不了 GitHub HTTPS 的机器也能装。注意普通 HTTP 不防半路调包：接入脚本会按清单核对程序的 sha512，但脚本本身没有校验。
+Windows 在 Win+R / cmd / PowerShell 里粘贴（弹 UAC），Mac / Linux 在终端里粘贴。每台机器都能提供最新版的全部发布物（各平台程序、接入脚本、源码，清单由主钥匙签名；手上没有的，就边从网里取边转给对方，网里也没有就指到 GitHub），在监听端口上用只读 HTTP 照 GitHub Release 的路径发出去，所以连不了 GitHub HTTPS 的机器也能装。注意普通 HTTP 不防半路调包：接入脚本会按清单核对程序的 sha512，但脚本本身没有校验。
 
 **装了什么**：接入脚本下载本平台程序（GitHub 连不上时走镜像），按发布清单核对 sha512，装进系统目录、注册成系统服务，向网里报到。`custhub` 命令加进 PATH（Linux / macOS `/usr/local/bin`，OpenWrt `/usr/bin`，用户模式 `~/.local/bin`，Windows 把安装目录加进系统 PATH）。
 
@@ -225,7 +225,7 @@ custhub line                                         # 新机器的一行接入�
 
 ### 升级与兼容
 
-- **自升级**：每台机器自己从 GitHub Release 拉签名的发布清单；网里已有新版的机器就先从网里取，取不到再去 GitHub。每台缓存最新发布物（空间小的机器先留够自己升级要用的，放不下的其他平台程序就不缓存；网里一有新版就停下手上的旧包，先升级自己），并留一份本机上次运行的程序。换上后试用，连不上网络就自动回滚。
+- **自升级**：每台机器自己从 GitHub Release 拉签名的发布清单；网里已有新版的机器就先从网里取，取不到再去 GitHub。每个包全网留 3 份：正在运行它的机器就算一份，不够的由各台按同一个公式（公钥 + 包的 sha512）算出该谁存，没有谁来分配；离线超过 10 分钟由后面的顺位补上，空间不够的机器不参加（先留够自己升级要用的）。网里一有新版就停下手上的旧包，先升级自己。另外留一份本机上次运行的程序。换上后试用，连不上网络就自动回滚。
 - **版本号**：从 37 起是一个数（`v37`、`v38`……，每次发版 +1）；之前是三段式（0.3.70）。旧版按三段比，把 37 当 37.0.0，所以照样认得它新、会升上来。
 - **功能协商**：每台在位置记录里报自己支持哪些功能（`|f=`，`inventory --json` 的 `features`）。用某个功能前先看对方有没有，没有就当场说「对方还不支持」，不按版本号猜，新旧版本混跑也不会误判。
 
@@ -311,6 +311,7 @@ dist/ship.sh "说明"                                  # Actions 测试和构建
 | `alerts-test.sh` | 告警：on 写好自启动并马上起来、status、off 去掉并停掉 |
 | `sh-test.sh` | shell：命令、退出码、大输出、交互、窗口大小、Ctrl-C、收尾 |
 | `upnp-test.sh` | UPnP 自动映射（假路由器） |
+| `spread-test.sh` | 发布物分散存：每包 3 份、任何一台都能供全部包、掉线补份、旧版混跑（要设 `OLD`） |
 | `rel-test.sh` | 发布物：GitHub、网内取包、缓存、只读 HTTP、只留最新版、灰度、坏 sha512、回滚、小磁盘 |
 | `join-test.sh` | 接入（演练模式，不碰系统）、用户模式、权限、控制口令牌、卸载 |
 | `admin-test.sh` | 管理端：解锁（和参考实现对照）、批准、移除、种子、发布清单、第一次建网 |

@@ -3,7 +3,7 @@
 #   No suite names = all; mount only this directory (runs anywhere); run suites in parallel (JOBS=parallelism), run those changing global network settings separately
 #   SYS_ADMIN: nat-test needs network namespaces (to simulate routers)
 set -e
-ALL="purity pass-test core-test proxy-test role-test v6-test lan-test punch-test nat-test map-test fwd-test alias-test dht-test dns-test udp-test net-test decentral-test file-test exec-test alerts-test sh-test upnp-test rel-test hp-test join-test admin-test group-test tui-test android-test"
+ALL="purity pass-test core-test proxy-test role-test v6-test lan-test punch-test nat-test map-test fwd-test alias-test dht-test dns-test udp-test net-test decentral-test file-test exec-test alerts-test sh-test upnp-test rel-test hp-test join-test admin-test group-test tui-test android-test spread-test"
 if [ "${1:-}" != inside ]; then
   cd "$(dirname "$0")/.."
   [ $# -gt 0 ] || set -- $ALL

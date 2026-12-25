@@ -3,7 +3,7 @@
 #   Each node runs its own program copy (independent upgrades); both versions are real builds (VER / PLAT)
 #   1 r and a with GitHub access fetch the new version themselves, install it and get confirmed
 #   2 b without GitHub access fetches from the network (resumable pkg service) and installs it
-#   3 Every machine caches all latest release artifacts (other platforms, join script); read-only HTTP serves the manifest, binaries, join script and seed
+#   3 With three machines each of them keeps all latest release artifacts (other platforms, join script; more machines: spread-test); read-only HTTP serves the manifest, binaries, join script and seed
 #   4 Staged rollout: for a release with only a, a upgrades and b does not
 #   5 Bad sha512 in the manifest: nobody upgrades
 #   6 Rollback: cannot connect to the network during the trial after installation → restore the old version
@@ -46,7 +46,7 @@ publish(){  # publish version [only line] [bad sha]: write manifest + assets to 
     echo "--end--"; } >"$T/rel"
   rm -f "$T/rel.sig"; ssh-keygen -q -Y sign -f "$T/master" -n custhub-rel "$T/rel" 2>/dev/null; cat "$T/rel" "$T/rel.sig" >"$T/gh/custhub3.release.tmp"; mv "$T/gh/custhub3.release.tmp" "$T/gh/custhub3.release"
 }
-export CUSTHUB_REL_FIRST_S=1 CUSTHUB_REL_CHECK_S=2 CUSTHUB_REL_TRIAL_S=8
+export CUSTHUB_REL_SETTLE_S=1 CUSTHUB_REL_FIRST_S=1 CUSTHUB_REL_CHECK_S=2 CUSTHUB_REL_TRIAL_S=8
 start(){ local u=http://127.0.0.1:$GH/; [ $1 = b ] && u=http://127.0.0.1:1/; CUSTHUB_REL_URL=$u "$T/bin-$1/mesh" run "$T/$1" 2>/dev/null & eval "PID_$1=$!"; }
 ver(){ "$T/bin-$1/mesh" version | awk '{print $2}'; }
 for n in r a b; do start $n; done
@@ -67,7 +67,7 @@ wait_for 30 sh -c "[ \"\$($T/bin-b/mesh version | awk '{print \$2}')\" = 0.0.2 ]
 grep -q "fetch custhub3-0.0.2-t1: asking [ra]" "$T/b.log" && ! grep -q "fetch custhub3-0.0.2-t1: http" "$T/b.log" && ok "b fetched the package from a network member" || ng "b package fetch: $(grep 'fetch custhub3-0.0.2-t1' "$T/b.log" | head -3)"
 grep -q "opened pkg:custhub3-0.0.2-t1" "$T/r.log" "$T/a.log" 2>/dev/null || grep -q "opened pkg" "$T"/*.log; ok "Fetching packages needs no pass (b has no pass)"
 
-echo "== 3 Every machine caches all latest release artifacts; read-only HTTP"
+echo "== 3 Three machines: each keeps all latest release artifacts; read-only HTTP"
 wait_for 15 test -f "$T/r/rel-custhub3-0.0.2-t2"; wait_for 15 test -f "$T/a/rel-custhub3-0.0.2-join.sh"; wait_for 20 test -f "$T/b/rel-custhub3-0.0.2-join.sh"
 [ -f "$T/r/rel-custhub3-0.0.2-t2" ] && [ -f "$T/a/rel-custhub3-0.0.2-t2" ] && [ -f "$T/b/rel-custhub3-0.0.2-join.sh" ] && ok "r, a and b cached other platforms and the join script" || ng "Cache: $(ls "$T"/?/rel-* | tr '\n' ' ')"
 H=http://127.0.0.1:$PR
@@ -126,7 +126,7 @@ if [ "$(uname)" = Linux ] && mkdir -p "$T/s" && S=$(wc -c <"$T/m-9-t1") && mount
   printf 'master %s\nctl 127.0.0.1:%s\nlog %s\nupnp off\nname s\nrelay off\n' "$(cat "$T/master.pub")" $((base+14)) "$T/s.log" >"$T/s/n/conf"
   sver(){ "$T/s/mesh" version | awk '{print $2}'; }
   CUSTHUB_REL_URL=http://127.0.0.1:$GH/ "$T/s/mesh" run "$T/s/n" 2>/dev/null &
-  wait_for 20 grep -q "not caching all packages" "$T/s.log"
+  wait_for 20 grep -q "not keeping packages" "$T/s.log"
   publish 10
   wait_for 40 grep -q "10 confirmed" "$T/s.log"; sleep 3
   [ "$(sver)" = 10 ] && [ ! -e "$T/s/n/rel-custhub3-10-t2" ] && [ ! -e "$T/s/n/rel-custhub3-10-t2.part" ] && ok "upgraded to 10 and did not cache the package that does not fit" || ng "s=$(sver) $(ls -l "$T/s" "$T/s/n") $(tail -5 "$T/s.log")"
@@ -185,7 +185,8 @@ printf 'master %s\nctl 127.0.0.1:%s\nlog %s\nupnp off\nname e\ngithub o/r\n' "$(
 CUSTHUB_TEST_LOGMAX=1000000000000000 CUSTHUB_REL_URL=http://127.0.0.1:1/ "$T/bin-e/mesh" run "$T/e" 2>/dev/null &   # wants an absurd amount of free space: caches nothing for others
 H=http://127.0.0.1:$PE/releases/download/v15
 wait_for 30 test -s "$T/e/rel-custhub3-15-join.sh"
-curl -fsS -m 20 "$H/custhub3-15-t2" -o "$T/h15" && cmp -s "$T/h15" "$T/m-15-t2" && grep -q "HTTP passing on" "$T/e.log" && ok "e passed on a package it does not have" || ng "e: $(ls "$T/e") $(tail -5 "$T/e.log")"
+wait_for 30 sh -c "ls $T/[rabc]/rel-custhub3-15-t2"      # until then e would point to GitHub
+curl -fsS -m 20 "$H/custhub3-15-t2" -o "$T/h15" && cmp -s "$T/h15" "$T/m-15-t2" && grep -q "passing on custhub3-15-t2" "$T/e.log" && ok "e passed on a package it does not have" || ng "e: $(ls "$T/e") $(tail -5 "$T/e.log")"
 [ -z "$(ls "$T/e" | grep -E 'rel-.*-t[123]')" ] && ok "nothing was written to its disk" || ng "$(ls "$T/e")"
 curl -fsS -m 20 "$H/custhub3-15-t1" -o "$T/h15" && cmp -s "$T/h15" "$T/m-15-t1" && ok "its own platform is served from the running program" || ng "own: $(tail -5 "$T/e.log")"
 curl -fsS -m 40 "$H/custhub3-15-t3" -o "$T/h15" 2>/dev/null; rc=$?
