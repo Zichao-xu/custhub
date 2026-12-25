@@ -45,6 +45,7 @@ bad=0; for p in $COLD; do [ "$(copies 2 $p)" = 3 ] || bad=1; done
 [ "$(copies 2 t1)" = 0 ] && [ "$(copies 2 join.sh)" = 6 ] && ok "the package they run: no second copy; join script: everywhere" || ng "$(table 2)"
 echo "    per machine: $(for n in $N; do ls "$T/$n/n" | grep -c 'rel-.*-[ps][1-6r]' | tr '\n' ' '; done)"
 
+[ $fail = 0 ] || { ls -l "$T/gh" "$T/1/n"; tail -n 8 "$T/1/log"; curl -sS -m 5 -o /dev/null -w "gh %{http_code}\n" "http://127.0.0.1:$GH/custhub3.release"; ps ax | grep -E "http.server|mesh run" | head -20; exit 1; }
 echo "== 2 any machine serves everything"
 bad=; for n in $N; do for p in t1 $COLD; do curl -fsS -m 20 "http://127.0.0.1:$((base+n))/releases/download/v2/custhub3-2-$p" -o "$T/h" 2>/dev/null && cmp -s "$T/h" "$T/gh/custhub3-2-$p" || bad="$bad n$n:$p"; done; done
 [ -z "$bad" ] && ok "6 machines x 8 packages over HTTP, all identical" || ng "$bad"
