@@ -1,16 +1,26 @@
-# <img src="./custhub.svg" width="48" height="48" alt="" align="absmiddle"> custhub
+<p align="center">
+  <img src="custhub.svg" width="112" height="112" alt="custhub">
+</p>
 
-English · [简体中文](README.zh-CN.md) <!-- l10n-ok -->
+<h1 align="center">custhub</h1>
 
-Manage computers and servers by name. The same command opens a shell on your office computer even after its IP address changes.
+<p align="center" dir="ltr"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p> <!-- l10n-ok -->
+
+Manage computers and servers by name, even when their IP addresses change.
+
+[**Downloads and release notes**](https://github.com/Zichao-xu/custhub/releases/latest)
+
+Available as a single executable for Windows 7 and later, macOS, Linux, OpenWrt and Android.
+
+## Quick start
+
+Open a shell on a computer named `office` in your network.
 
 ```sh
 custhub sh office
 ```
 
 custhub connects machines directly when it can. When two networks block a direct connection, another member can relay the traffic. The network needs no central coordinator.
-
-Available as a single executable for Windows 7 and later, macOS, Linux, OpenWrt and Android.
 
 ## Add a machine
 
@@ -38,6 +48,8 @@ Once `office` is online, run `custhub sh office` to connect.
 | Run a command across Linux machines | `custhub exec @linux -- uptime` |
 | Copy a file to a Linux machine | `custhub send ./report.pdf office /tmp/` |
 | Read recent logs | `custhub log office --lines 20` |
+
+## Documentation
 
 [Port forwarding](docs/guide.md#port-forwarding) · [Administration](docs/guide.md#administrators) · [Build and test](docs/guide.md#development) · [Full reference](docs/guide.md) · [AI agents](skills/custhub/SKILL.md)
 

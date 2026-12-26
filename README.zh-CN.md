@@ -1,16 +1,26 @@
-# <img src="./custhub.svg" width="48" height="48" alt="" align="absmiddle"> custhub
+<p align="center">
+  <img src="custhub.svg" width="112" height="112" alt="custhub">
+</p>
 
-[English](README.md) · 简体中文
+<h1 align="center">custhub</h1>
 
-custhub 让你用机器名远程管理电脑和服务器。比如在家打开办公电脑的终端，即使它换了 IP，命令也一样。
+<p align="center" dir="ltr"><a href="README.md">English</a> · <strong>简体中文</strong></p>
+
+用机器名远程管理电脑和服务器。即使办公电脑换了 IP，连接命令也不变。
+
+[**下载与更新说明**](https://github.com/Zichao-xu/custhub/releases/latest)
+
+单文件部署，支持 Windows 7 及以上、macOS、Linux、OpenWrt 和 Android。
+
+## 快速开始
+
+连接已加入网络的办公电脑。
 
 ```sh
 custhub sh office
 ```
 
 两台机器优先直连。遇到网络限制，其他成员可以帮忙中转。整个网络无需中央协调服务器。
-
-单文件部署，支持 Windows 7 及以上、macOS、Linux、OpenWrt 和 Android。
 
 ## 接入一台机器
 
@@ -38,6 +48,8 @@ custhub inventory
 | 批量查看Linux 机器的运行时间 | `custhub exec @linux -- uptime` |
 | 把文件发到 Linux 机器的临时目录 | `custhub send ./report.pdf office /tmp/` |
 | 查看最近 20 行日志 | `custhub log office --lines 20` |
+
+## 文档
 
 [端口转发](docs/guide.zh-CN.md#port-forwarding) · [权限管理](docs/guide.zh-CN.md#管理员) · [编译与测试](docs/guide.zh-CN.md#开发) · [完整手册](docs/guide.zh-CN.md) · [AI 助手指南](skills/custhub/SKILL.md)
 
