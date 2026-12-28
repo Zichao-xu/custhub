@@ -3,6 +3,8 @@
 #   r: IPv4 127.0.0.1 + IPv6 [::1] (announce6 points to a forwarder, killing the forwarder = IPv6 outage)
 #   a: regular node (relay off), has outbound IPv6 (tests IPv6 for r), connects to r and uses its echo service
 set -u                                                  # no pipefail: "x | grep -q" would fail at random when grep leaves first
+unset SSH_AUTH_SOCK CUSTHUB_REL_URL
+export CUSTHUB_DHT_OFF=1 CUSTHUB_LANG=en
 cd "$(dirname "$0")/.."
 ./build.sh >/dev/null || exit 1
 M=$PWD/mesh
@@ -14,13 +16,22 @@ base=${PORT_BASE:-$((20000 + RANDOM % 20000))}; PR=$base PR6=$((base+1)) PX=$((b
 export CUSTHUB_IP6=::1 CUSTHUB_MESH_OBS_S=3 CUSTHUB_MESH_PROBE_S=600 CUSTHUB_MESH_PROBE_RETRY_S=3
 
 ssh-keygen -q -t ed25519 -N '' -C master -f "$T/master"
-for n in r a z; do mkdir -p "$T/$n"; $M keygen "$T/$n" >"$T/$n.pub"; done
-{ echo "custhub-mesh-trust 1"; echo "node r $(cat "$T/r.pub") 127.0.0.1:$PR"; echo "node a $(cat "$T/a.pub")"; echo "node z $(cat "$T/z.pub")"; echo "--end--"; } >"$T/d"
-ssh-keygen -q -Y sign -f "$T/master" -n custhub-mesh-trust "$T/d"; cat "$T/d" "$T/d.sig" >"$T/t1"
-i=0; for n in r a z; do i=$((i+1))
-  printf 'master %s\nctl 127.0.0.1:%s\nallow %s\nlog %s\nupnp off\n' "$(cat "$T/master.pub")" $((base+10+i)) "$ECHO" "$T/$n.log" >"$T/$n/conf"
-  cp "$T/t1" "$T/$n/trust"
-done
+i=0
+nodes(){
+  local n d="$T/$1.trust"
+  echo "custhub-mesh-trust 1" >"$d"
+  for n in "$@"; do
+    i=$((i+1))
+    mkdir -p "$T/$n"; $M keygen "$T/$n" >"$T/$n.pub"
+    printf 'master %s\nctl 127.0.0.1:%s\nallow %s\nlog %s\nupnp off\ngithub -\n' "$(cat "$T/master.pub")" $((base+10+i)) "$ECHO" "$T/$n.log" >"$T/$n/conf"
+    if [ "$n" = r ]; then echo "node r $(cat "$T/r.pub") 127.0.0.1:$PR"; else echo "node $n $(cat "$T/$n.pub")"; fi >>"$d"
+  done
+  echo "--end--" >>"$d"
+  ssh-keygen -q -Y sign -f "$T/master" -n custhub-mesh-trust "$d"
+  for n in "$@"; do cat "$d" "$d.sig" >"$T/$n/trust"; done
+}
+nodes r a
+nodes z
 printf 'listen 127.0.0.1:%s\nlisten6 [::1]:%s\nannounce6 [::1]:%s\n' $PR $PR6 $PX >>"$T/r/conf"
 echo "relay off" >>"$T/a/conf"
 echo "listen 0.0.0.0:$PZ" >>"$T/z/conf"
@@ -102,6 +113,32 @@ CUSTHUB_IP6= $M run "$T/z" &
 wait_for 10 grep -q "listening on \[::\]:$PZ" "$T/z.log"
 ok "z (no IPv6 egress) also listens on [::] when listening on 0.0.0.0" 'grep -q "listening on \[::\]:$PZ" "$T/z.log"'
 ok "can connect to z's listening port over IPv6" 'python3 -c "import socket,sys; socket.create_connection((\"::1\", int(sys.argv[1])), 3)" $PZ'
+
+echo "== 7 IPv6-only neighbors qualify without an IPv4 helper or listener"
+nodes x y w
+P4=$((base+5)) P6=$((base+6))
+printf 'listen 127.0.0.1:%s\nlisten6 [::1]:%s\n' "$P4" "$P4" >>"$T/x/conf"
+# The echo server already owns this IPv4 port. Only the IPv6 listener can start on y.
+printf 'listen 127.0.0.1:%s\nlisten6 [::1]:%s\n' "$ECHO" "$P6" >>"$T/y/conf"
+echo "$(cat "$T/x.pub") - [::1]:$P4" >"$T/y/peers"
+# x restarts with IPv6 previously qualified and only one second of IPv4 observation.
+echo "$(cat "$T/x.pub") - [::1]:$P4" >"$T/x/peers"
+echo 1000 >"$T/x/obs"
+export CUSTHUB_NO_TCP_PUNCH=1 CUSTHUB_NO_UDP=1 CUSTHUB_NATF_OFF=1
+$M run "$T/x" &
+$M run "$T/y" &
+v6_only(){ $M ls "$T/$1" | grep -qE "^  $2 +reachable addr=\[::1\]:$3 .*IPv6=\[::1\]:$3"; }
+ok "x advertises IPv6 to y with no IPv4 peer" 'wait_for 10 v6_only y x "$P4"'
+ok "y advertises IPv6 to x despite its unavailable IPv4 listener" 'wait_for 10 v6_only x y "$P6" && $M ls "$T/y" | grep -q "^Port: not listening"'
+
+echo "== 8 IPv4 qualifies independently after IPv6"
+echo "relay off" >>"$T/w/conf"
+echo "$(cat "$T/x.pub") 127.0.0.1:$P4" >"$T/w/peers"
+CUSTHUB_IP6= $M run "$T/w" &
+dual_record(){ $M ls "$T/y" | grep -qE "^  x +reachable addr=127\.0\.0\.1:$P4 .*IPv6=\[::1\]:$P4"; }
+ok "IPv4 passes its own observation period and y receives both addresses" 'wait_for 10 dual_record && grep -qF "reachable: public address 127.0.0.1:$P4 (observation period passed)" "$T/x.log"'
+ok "IPv4 resumes saved observation after IPv6 qualifies and clears it on success" 'grep -qF "observation period continues: 1 s so far" "$T/x.log" && grep -qF "port: open: 127.0.0.1:$P4 accepts outside connections, under observation" "$T/x.log" && [ ! -e "$T/x/obs" ]'
+ok "x shows a reachable IPv4 port and dual-stack capability" '$M ls "$T/x" | grep -qF "Port: open: 127.0.0.1:$P4 accepts outside connections, reachable" && $M ls "$T/x" | grep -q "^Capability: dual-stack$"'
 
 echo "== result: passed $pass, failed $fail"
 [ $fail -eq 0 ] || { KEEP=1; tail -n 25 "$T"/*.log; }

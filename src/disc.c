@@ -89,8 +89,6 @@ int mtrust_parse(const char *text, size_t len, trust_t *t, const uint8_t master[
     return 0;
 }
 
-static void recompute_role(void) { }                  /* The member list no longer determines which nodes are reachable (self-test in qual.c) */
-
 /* Features this machine advertises to others: service_features(); use CUSTHUB_TEST_NOFEAT=feature in tests to pretend it is unsupported (simulate an older peer) */
 const char *my_feats(void)
 {
@@ -144,7 +142,6 @@ int mtrust_apply(const char *text, size_t len, const char *from)
     char p[300]; snprintf(p, sizeof p, "%s/trust", G.dir);
     m_write(p, G.trust.text, G.trust.tlen);
     logf_("member list v%ld -> v%ld (from %s)", old, G.trust.ver, from);
-    recompute_role();
     relay_sync();
     if (!was_member && member_by_ed(G.id.ed)) {         /* Just approved: the reachable node still treats the registration link as such; disconnect and immediately rejoin as a member */
         member_t *me = member_by_ed(G.id.ed);
@@ -241,7 +238,7 @@ static int hint_set(const uint8_t ed[32], const char *addr, int six)
     char *f = h ? (six ? h->addr6 : h->addr) : NULL; size_t fc = six ? sizeof G.h[0].addr6 : sizeof G.h[0].addr;
     if (!addr) {
         if (!h || !f[0]) return 0;
-        f[0] = 0;
+        f[0] = 0; h->dht_until[six] = 0;
         if (!h->addr[0] && !h->addr6[0]) *h = G.h[--G.nh];
         hints_save(); return 1;
     }
@@ -276,9 +273,18 @@ static int64_t recovery_wait(void)
     return (int64_t)(e ? atoi(e) : 60) * 1000;
 }
 
+#define POSITION_MS 20000
+
+static int64_t silence_due(const rec_t *r, int64_t wait)
+{
+    /* Forwarded positions need room for a regular publication and a missed update. */
+    if (r->observed != DIRECT_PEER && wait < 2 * POSITION_MS) wait = 2 * POSITION_MS;
+    return r->rx_ms + wait;
+}
+
 static int silent(const rec_t *r, int64_t now, int64_t wait)
 {
-    return now - r->rx_ms >= wait && conn_by_peer(r->ed) < 0;
+    return now >= silence_due(r, wait) && conn_by_peer(r->ed) < 0;
 }
 
 /* Recheck at reply time. A link or fresh signed position may have
@@ -293,11 +299,15 @@ int hint_import(const char *line, int64_t seq)
     if (seq && r && seq < (int64_t)(r->seq / 1000)) return 0;
     /* Let a verified DHT answer win over late static hints in this lookup
      * round, without locking out another source on the next attempt. */
-    hint_t *old = hint_find(h.ed);
-    if (!seq && old && now < old->dht_until) return 0;
-    int got = h.addr[0] && hint_set(h.ed, h.addr, 0);
-    got += h.addr6[0] && hint_set(h.ed, h.addr6, 1);
-    if (seq && (old = hint_find(h.ed))) old->dht_until = now + DHT_FIND_MS;
+    int got = 0;
+    for (int six = 0; six <= 1; six++) {
+        const char *addr = six ? h.addr6 : h.addr;
+        if (!*addr) continue;
+        hint_t *old = hint_find(h.ed);
+        if (!seq && old && now < old->dht_until[six]) continue;
+        got += hint_set(h.ed, addr, six);
+        if (seq && (old = hint_find(h.ed))) old->dht_until[six] = now + DHT_FIND_MS;
+    }
     return got;
 }
 
@@ -309,15 +319,21 @@ void targets_sync(void)
     /* Candidates = members advertising reachability in position records + address book entries (+ legacy member list entries with addresses); connect once directly before attaching, the handshake confirms reachability */
     for (int i = 0; i < G.trust.n; i++) {
         member_t *m = &G.trust.m[i];
+        if (!memcmp(m->ed, G.id.ed, 32)) continue;
+        target_t *prev = NULL;
+        for (int k = 0; k < no; k++) if (!memcmp(old[k].ed, m->ed, 32)) { prev = &old[k]; break; }
         const char *ha = hint_addr(m->ed), *h6 = hint_addr6(m->ed);
+        /* A peer may restart within its observation period. Retry a proven
+         * dial locally, without putting it back in the exported book. */
+        if (!ha && prev && prev->verified4) ha = prev->addr;
+        if (!h6 && prev && prev->verified6) h6 = prev->addr6;
         rec_t *r = rec_by_ed(m->ed);
         const char *a6 = h6 ? h6 : r && r->addr6[0] == '[' ? r->addr6 : "";
         int has_ep = r && r->eps[0];                     /* Also connect to members advertising LAN endpoints (multiple endpoints: try all and keep those that work) */
-        if ((!ed_relay(m->ed) && !ha && !a6[0] && !has_ep) || !memcmp(m->ed, G.id.ed, 32)) continue;
+        if (!ed_relay(m->ed) && !ha && !a6[0] && !has_ep) continue;
         target_t *t = &G.t[G.nt++];
-        int found = 0;
-        for (int k = 0; k < no; k++) if (!memcmp(old[k].ed, m->ed, 32)) { *t = old[k]; found = 1; break; }
-        if (!found) { memset(t, 0, sizeof *t); memcpy(t->ed, m->ed, 32); t->conn = t->conn6 = -1; t->backoff = t->back6 = 1000; snprintf(t->why, sizeof t->why, N_("not connected")); snprintf(t->why6, sizeof t->why6, T("not connected")); }
+        if (prev) *t = *prev;
+        else { memset(t, 0, sizeof *t); memcpy(t->ed, m->ed, 32); t->conn = t->conn6 = -1; t->backoff = t->back6 = 1000; snprintf(t->why, sizeof t->why, N_("not connected")); snprintf(t->why6, sizeof t->why6, T("not connected")); }
         snprintf(t->name, sizeof t->name, "%s", m->name);
         t->direct = !ed_relay(m->ed) && !ha && !a6[0];
         int nep = 0, ep_changed = 0; char eb[200]; snprintf(eb, sizeof eb, "%s", has_ep ? r->eps : "");
@@ -329,7 +345,8 @@ void targets_sync(void)
         if (nep != t->nep) ep_changed = 1;
         t->nep = nep;
         if (strcmp(t->addr6, a6)) {
-            if (found && a6[0]) logf_("%s IPv6 address %s", m->name, a6);
+            t->verified6 = 0;
+            if (prev && a6[0]) logf_("%s IPv6 address %s", m->name, a6);
             snprintf(t->addr6, sizeof t->addr6, "%s", a6);
             t->next6 = 0; t->back6 = 1000;
         }
@@ -339,7 +356,10 @@ void targets_sync(void)
         const char *addr = ha ? ha : *reported ? reported : m->addr;
         const char *alt = *reported && strcmp(addr, reported) ? reported : strcmp(addr, m->addr) ? m->addr : "";
         if (ep_changed || strcmp(t->addr, addr) || strcmp(t->alt, alt)) {
-            if (found && strcmp(t->addr, addr)) logf_("%s address %s -> %s", m->name, t->addr, addr);
+            if (strcmp(t->addr, addr)) {
+                if (prev) logf_("%s address %s -> %s", m->name, t->addr, addr);
+                t->verified4 = 0;
+            }
             snprintf(t->addr, sizeof t->addr, "%s", addr);
             snprintf(t->alt, sizeof t->alt, "%s", alt);
             t->attempt = 0; t->next_try = 0; t->backoff = 1000;
@@ -440,7 +460,9 @@ void disc_rec_in(int from, const char *line, size_t n)
     if (!cur) { if (G.nr >= MAXM) return; cur = &G.r[G.nr++]; }
     int changed = fresh ? (r.relay || r.addr6[0] == '[' || r.eps[0]) : (r.relay != cur->relay || (r.relay && strcmp(cur->addr, r.addr)) || strcmp(cur->addr6, r.addr6) || strcmp(cur->eps, r.eps) || strcmp(cur->upunch, r.upunch));   /* Reachability advertisement / endpoints changed */
     r.rx_ms = now_ms();
-    r.observed = !fresh || conn_by_peer(r.ed) >= 0;
+    r.observed = conn_by_peer(r.ed) >= 0 ? DIRECT_PEER : fresh ? FORWARDED_ONCE : REPEATED;
+    /* A single cached announcement cannot by itself establish history. */
+    r.was_entry = m->relay || hint_find(r.ed) || (!fresh && (cur->relay || cur->was_entry));
     *cur = r;
     /* A newer position can also undo a fallback hint without changing its own text. */
     changed |= hint_set(r.ed, r.relay && addr_fam(r.addr) == 4 ? r.addr : NULL, 0);
@@ -455,6 +477,9 @@ void disc_rec_in(int from, const char *line, size_t n)
 
 void disc_on_up(int i)
 {
+    /* A forwarded copy can arrive just before our own handshake. */
+    rec_t *r = rec_by_ed(G.c[i].peer);
+    if (r) r->observed = DIRECT_PEER;
     conn_send(i, F_TRUST, 0, G.trust.text, G.trust.tlen);
     for (int k = 0; k < G.nr; k++) conn_send(i, F_REC, 0, G.r[k].line, strlen(G.r[k].line));
     G.mypub_ms = 0;                                    /* Resend this machine's record immediately on the next round */
@@ -483,83 +508,105 @@ static void seed_import(const char *path)
     if (got) targets_sync();
 }
 
-/* A position has limited room for neighbors. Either endpoint's signed
- * record can confirm the link, but both must have gone quiet together. */
-static int lost_group(const rec_t *const missing[], int i, int64_t wait)
+/* Delayed forwarding can refresh just one endpoint. Check that both are
+ * quiet and that either signed neighbor list names the other. */
+static int lost_group(const rec_t *const missing[], int i)
 {
     for (int j = 0; j < G.trust.n; j++) {
-        if (i == j || !missing[j] || llabs(missing[i]->rx_ms - missing[j]->rx_ms) > wait) continue;
+        if (i == j || !missing[j]) continue;
         if (list_has(missing[i]->relays, G.trust.m[j].name) ||
             list_has(missing[j]->relays, G.trust.m[i].name)) return 1;
     }
     return 0;
 }
 
-/* Peers with the same view take turns in signed membership order. This
- * only spreads lookup work. Different views never block a connection. */
-static const member_t *partition_probe(int64_t now, int64_t wait, int64_t *check, int64_t *served)
+typedef struct {
+    int64_t check, due, gap, newest;
+    unsigned first, tried, count;
+} recovery_t;
+
+static const member_t *partition_probe(recovery_t *p, int64_t now, int64_t wait)
 {
-    if (mesh_host || now < *check) return NULL;
-    *check = now + (wait > 0 && wait < DHT_FIND_MS ? wait : DHT_FIND_MS);
+    if (mesh_host || now < p->check) return NULL;
+    int64_t scan = wait > 0 && wait < DHT_FIND_MS ? wait : DHT_FIND_MS;
+    p->check = now + scan;
     const rec_t *missing[MAXM] = {0};
     const member_t *entry[MAXM];
-    unsigned count = 0, active = 0, mine = MAXM;
+    unsigned count = 0, active = 0, mine = MAXM, unseen = 0;
     int64_t newest = 0;
     for (int i = 0; i < G.trust.n; i++) {
         member_t *m = &G.trust.m[i];
         if (!memcmp(m->ed, G.id.ed, 32)) { mine = active++; continue; }
         rec_t *r = rec_by_ed(m->ed);
-        if (!r || list_has(r->feats, "leaf")) continue;
-        if (!silent(r, now, wait)) {
-            active++;
-            /* Wake at the actual silence threshold instead of waiting another turn. */
-            int64_t due = r->rx_ms + wait;
-            if (due > now && due < *check && conn_by_peer(r->ed) < 0) *check = due;
-            continue;
+        if (r && list_has(r->feats, "leaf")) continue;
+        if (conn_by_peer(m->ed) >= 0) { active++; continue; }
+        int64_t due = r ? silence_due(r, wait) : G.started_ms + wait;
+        if (due > now) {
+            if (r) active++;
+            if (due < p->check) p->check = due;
+        } else if (!r) {
+            unseen++;
+            if (m->relay || hint_find(m->ed)) entry[count++] = m;
+        } else {
+            missing[i] = r;
+            if (r->observed == FORWARDED_ONCE) unseen++;
         }
-        if (r->observed) missing[i] = r;
     }
+    if (unseen < 2) count = 0;                       /* One sleeping peer is not a split */
     for (int i = 0; i < G.trust.n; i++) {
         const rec_t *r = missing[i];
-        if (!r || !r->relay || !lost_group(missing, i, wait)) continue;
-        entry[count++] = &G.trust.m[i];
+        if (!r) continue;
+        /* A cached record can corroborate its neighbor even if only one
+         * endpoint later updates. On its own it cannot establish an entry. */
+        int replay = r->observed == FORWARDED_ONCE;
+        if (!r->was_entry && (replay || !r->relay)) continue;
+        if (!(replay && unseen >= 2) && !lost_group(missing, i)) continue;
         if (r->rx_ms > newest) newest = r->rx_ms;
+        entry[count++] = &G.trust.m[i];
     }
-    if (!count || mine >= active) return NULL;
-    /* Derive the turn from the last position, so a busy publisher or
-     * a local cooldown cannot shift every subsequent turn. */
-    int64_t start = newest + wait, gap = DHT_FIND_MS;
-    unsigned turn = 0;
-    /* Try every missing entry before slowing down for a long outage. */
-    while (now - start >= gap * count && gap < DHT_REFRESH_MS) {
-        start += gap * count;
-        turn += count;
-        gap = gap * 2 < DHT_REFRESH_MS ? gap * 2 : DHT_REFRESH_MS;
+    if (!count || mine >= active) { p->count = 0; return NULL; }
+    /* Signed order spreads first attempts; no peer can reserve another's
+     * turn. Different views and disabled sources don't block the group. */
+    if (p->count != count || newest > p->newest) {
+        int64_t spread = count > 1 ? DHT_FIND_MS : scan;
+        int64_t due = now + (active > 1 ? spread * mine / (active - 1) : 0);
+        p->due = due;
+        p->count = count;
+        p->first = mine;
+        p->newest = newest;
+        p->tried = 0;
+        p->gap = DHT_FIND_MS;
     }
-    int64_t elapsed = (now - start) / gap;
-    turn += (unsigned)elapsed;
-    start += elapsed * gap;
-    if (start + gap < *check) *check = start + gap;
-    unsigned pick = turn % count, owner = (pick + turn / count) % active;
-    if (mine != owner || *served == start) return NULL;
-    *served = start;
-    return entry[pick];
+    if (now >= p->due) return entry[(p->first + p->tried) % count];
+    if (p->due < p->check) p->check = p->due;
+    return NULL;
 }
 
-static void seed_tick(int discover, int64_t now, int64_t wait)
+static void probe_sent(recovery_t *p, int64_t now, int64_t retry)
 {
-    static int h = -1, k = 0; static int64_t next;
+    if (retry > 0) p->due = retry;
+    else {
+        if (++p->tried == p->count) {
+            p->tried = 0;
+            p->gap *= 2;
+            if (p->gap > DHT_REFRESH_MS) p->gap = DHT_REFRESH_MS;
+        }
+        p->due = now + p->gap;
+    }
+    if (p->due < p->check) p->check = p->due;
+}
+
+static int seed_tick(int discover, int64_t now, int64_t wait)
+{
+    static int h = -1; static unsigned k; static int64_t next;
     char path[300]; snprintf(path, sizeof path, "%s/seed.tmp", G.dir);
-    if (h >= 0) { int r = p_fetch_poll(h); if (r) { h = -1; if (r == 1) seed_import(path); remove(path); } return; }
-    if (!discover || now < next) return;
-    char url[400]; const char *base = getenv("CUSTHUB_REL_URL");
-    if (!base && G.relbase[0]) base = G.relbase;
-    static const char *pre[] = { "", "https://ghfast.top/", "https://gh-proxy.com/" };
-    if (base) snprintf(url, sizeof url, "%scusthub3.seed", base);
-    else if (G.github[0]) snprintf(url, sizeof url, "%shttps://github.com/%s/releases/latest/download/custhub3.seed", pre[k++ % 3], G.github);
-    else return;
+    if (h >= 0) { int r = p_fetch_poll(h); if (r) { h = -1; if (r == 1) seed_import(path); remove(path); } return 0; }
+    if (!discover || now < next) return 0;
+    char url[400];
+    if (!rel_url(url, sizeof url, NULL, NULL, "custhub3.seed", k++)) return 0;
     next = now + wait * 2;
     h = p_fetch_start(url, path);
+    return 1;
 }
 
 void disc_tick(void)
@@ -584,15 +631,13 @@ void disc_tick(void)
     if (any_up) G.last_up_ms = now;
     int64_t wait = recovery_wait();
     int lonely = !any_up && now - G.last_up_ms >= wait;
-    static int64_t check, served;
-    const member_t *target = any_up ? partition_probe(now, wait, &check, &served) : NULL;
+    static recovery_t recovery;
+    if (!any_up) recovery.count = 0;
+    const member_t *target = any_up ? partition_probe(&recovery, now, wait) : NULL;
     int64_t retry = dht_tick(lonely, target);
-    if (target && retry) {
-        served = 0;
-        if (retry < check) check = retry;
-    }
-    dns_tick(lonely || target);
-    seed_tick(lonely || target, now, wait);
+    int queried = dns_tick(lonely || target);
+    queried |= seed_tick(lonely || target, now, wait);
+    if (target && (retry >= 0 || queried)) probe_sent(&recovery, now, retry);
     b64_encode(G.id.ed, 32, b64);
     /* Address: advertise IPv4 if reachable over IPv4, IPv6 if reachable only over IPv6; also append IPv6 to machine info (|6=address, IPv6 outbound access but no inbound connectivity = -) */
     static char v6[64]; static int has6, v6_gen; static int64_t v6_at;
@@ -634,7 +679,7 @@ void disc_tick(void)
         if (bn >= 0 && bn <= RECBODY) break;
         static int told; if (pass == 2 && !told++) logf_("position record too long (%d bytes), later fields may be cut", bn);
     }
-    if (strcmp(body, G.mybody) || now - G.mypub_ms > 20000) {
+    if (strcmp(body, G.mybody) || now - G.mypub_ms > POSITION_MS) {
         uint64_t wall = (uint64_t)wall_ms();
         G.myseq = wall > G.myseq ? wall : G.myseq + 1;
         char full[800], sigb[100]; uint8_t sig[64];
@@ -746,10 +791,9 @@ int mesh_conf_load(const char *dir)
     if (n <= 0 || mtrust_parse(tt, (size_t)n, &G.trust, G.master)) { logf_("%s is missing, malformed or fails verification", p); return -1; }
     member_t *me = member_by_ed(G.id.ed);
     if (me && !G.name[0]) snprintf(G.name, sizeof G.name, "%s", me->name);
-    recompute_role();
     hints_load();
     alias_load();
-    G.last_up_ms = now_ms();
+    G.started_ms = G.last_up_ms = now_ms();
     logf_("start: member list v%ld, %s%s", G.trust.ver, G.me_relay ? "reachable (accepts connections from outside)" : "node", me ? "" : " (not in the member list, waiting for approval)");
     return 0;
 }

@@ -2,6 +2,7 @@
 # DNS TXT fallback(dnsseed.c): x knows only one wrong address for r, looks up TXT for the conf dnsseed domain when isolated, gets the real address of r and connects
 #   Python mock DNS(UDP): seed.test returns several TXT records(valid, unknown public key, garbage, this machine itself), other domains return NXDOMAIN
 #   Later r and x keep their link while a and b move. DNS reports only a's new address, plus a stale address for active x.
+#   The only TXT client ranks third. It must find a under observation and reconnect after a restarts.
 set -u                                                  # no pipefail: "x | grep -q" would fail at random when grep leaves first
 cd "$(dirname "$0")/.."
 ./build.sh >/dev/null || exit 1
@@ -104,8 +105,10 @@ for i in 1 2 3 4; do
   node_conf "$n" $((base+30+i))
 done
 peer=$(printf 'b%030d' 1)
+# Only r has DNS configured. Two connected members precede it in signed order.
+neighbors=("${near[@]:0:2}" r "${near[@]:2}")
 { echo "custhub-mesh-trust 2"
-  for n in r a "${near[@]}"; do echo "node $n $(cat "$T/$n.pub")"; done
+  for n in "${neighbors[@]}" a; do echo "node $n $(cat "$T/$n.pub")"; done
   echo "node $peer $B"; echo "--end--"
 } >"$T/list"
 ssh-keygen -q -Y sign -f "$T/master" -n custhub-mesh-trust "$T/list"
@@ -129,17 +132,32 @@ done
 two=$!
 one_way(){
   $M ls "$T/r" >"$T/positions"
-  grep -q "^  a .*reachable addr=127.0.0.1:$PA via=r,$(IFS=,; echo "${near[*]}") " "$T/positions" &&
+  grep -q "^  a .*reachable addr=127.0.0.1:$PA via=$(IFS=,; echo "${neighbors[*]}") " "$T/positions" &&
     grep -q "^  $peer .*node addr=- via=r,a " "$T/positions" && direct r "$peer"
 }
 read_peer(){ $M netcheck "$T/r" "$peer" --json | grep -q "^{\"name\":\"$peer\","; }
 ok "Only b advertises the link to a, and r can read b directly" 'wait_for 12 one_way && read_peer && [ ! -s "$T/oneway.log" ]'
 kill -KILL "$one" "$two"; wait "$one" "$two" 2>/dev/null
 : >"$T/a/peers"; echo "$A 127.0.0.1:$NEWA" >"$T/b/peers"
-start_entry "$NEWA"
+# Like r, keep a under observation until the next restart.
+CUSTHUB_MESH_OBS_S=3600 start_entry "$NEWA"
 $M run "$T/b" &
-ok "Both groups remain connected without a path between them" 'wait_for 5 direct b a && direct r "${near[0]}" && ! direct r a && ! direct r "$peer"'
-ok "One TXT lookup restores access to b through a" 'wait_for 15 direct r a && known "$A" "$NEWA" && ! direct r "$peer" && wait_for 5 read_peer && [ "$(cat "$T/oneway.log")" = "seed.test 16" ]'
+local_links(){ direct r "${near[0]}" && direct r "${near[1]}" && ! grep -q 'link down local' "$T/r.log"; }
+ok "Both groups remain connected without a path between them" 'wait_for 5 direct b a && local_links && ! direct r a && ! direct r "$peer"'
+ok "Third-ranked r queries TXT before the first 20 s backoff ends" 'wait_for 15 grep -qx "seed.test 16" "$T/oneway.log" && local_links'
+ok "One TXT lookup restores access to b through a" 'wait_for 15 direct r a && ! direct r "$peer" && wait_for 5 read_peer && [ "$(cat "$T/oneway.log")" = "seed.test 16" ]'
+
+echo "== 5 Restart a on the same port while its address is still unpublished"
+unpublished(){
+  "$M" ls "$T/r" >"$T/positions"
+  grep -Eq "^  a +outbound 127.0.0.1:$NEWA$" "$T/positions" &&
+    grep -q "^  a .*node addr=- via=" "$T/positions" && ! grep -Fq "$A " "$T/r/peers" 2>/dev/null
+}
+ok "r dialed a but did not keep its unpublished address in the shared book" 'wait_for 5 unpublished'
+kill -KILL "$one"; wait "$one" 2>/dev/null
+start_entry "$NEWA"
+ok "r reads b again without another TXT lookup or losing either local link" 'wait_for 10 direct r a && wait_for 5 direct b a && ! direct r "$peer" && wait_for 5 read_peer && local_links && [ "$(cat "$T/oneway.log")" = "seed.test 16" ]'
+ok "r saves the new address once a advertises it" 'wait_for 5 known "$A" "$NEWA" && "$M" ls "$T/r" | grep -q "^  a .*reachable addr=127.0.0.1:$NEWA "'
 
 echo "== result: passed $pass, failed $fail"
 [ "$fail" = 0 ]

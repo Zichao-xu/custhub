@@ -23,14 +23,14 @@ static int64_t env_s(const char *k, long def)
 }
 
 /* Skip observation if previously reachable (this machine is in the address book; remove it on the first failed test) or using the legacy member list format with addresses. */
-static int seeded(void)
+static int seeded(int six)
 {
     member_t *me = member_by_ed(G.id.ed);
-    return me && (hint_addr(G.id.ed) || (me->relay && me->addr[0]));
+    int fam = six ? 6 : 4;
+    return me && (addr_fam(six ? hint_addr6(G.id.ed) : hint_addr(G.id.ed)) == fam || (me->relay && addr_fam(me->addr) == fam));
 }
-static int seeded6(void) { return member_by_ed(G.id.ed) && hint_addr6(G.id.ed); }
 
-int me_seed(void) { return seeded() || seeded6(); }
+int me_seed(void) { return seeded(0) || seeded(1); }
 
 /* Save observation progress in <directory>/obs (milliseconds observed). Resume after a restart during the observation period (e.g., an upgrade) without starting over. Delete on the first failed test or once deemed reachable. */
 static int64_t obs_wrote;
@@ -71,7 +71,8 @@ static void set_fam(int six, int on, const char *why)
     G.me_relay = G.r4 || G.r6 || G.r4m;
     G.mypub_ms = 0;                                    /* Resend the position record immediately. */
 }
-static void set_relay(int on, const char *why) { set_fam(0, on, why); }
+
+static void port4_state(const char *error);
 
 static void port6_state(const char *t)
 {
@@ -212,78 +213,99 @@ static void hp_tick(int64_t now)
     }
 }
 
+/* IPv4 prefers reachable peers. IPv6 prefers an IPv6 link and can also
+ * use a peer advertising outbound IPv6 over an existing IPv4 link. */
+static int probe_peer(int six)
+{
+    int best = -1;
+    for (int i = 0; i < MAXC; i++) {
+        conn_t *c = &G.c[i];
+        if (c->state != C_UP || c->closing || c->probe_for || c->probe_in || c->guest) continue;
+        if (six) {
+            if (c->fam == 6) return i;
+            rec_t *r = rec_by_ed(c->peer);
+            if (best < 0 && r && r->addr6[0]) best = i;
+        } else {
+            if (c->udp || (c->fam == 6 && !G.announce[0]) || skipped(c->peer)) continue;
+            unsigned a = 0, b = 0;   /* A LAN address observed by the peer cannot establish public reachability. */
+            if (!G.announce[0] && sscanf(c->addr, "%u.%u", &a, &b) == 2 && (a == 10 || (a == 172 && b >= 16 && b < 32) || (a == 192 && b == 168) || (a == 100 && b >= 64 && b < 128))) continue;
+            if (c->peer_relay) return i;
+            if (best < 0) best = i;
+        }
+    }
+    return best;
+}
+
 void qual_tick(void)
 {
     int64_t now = now_ms();
-    if (G.relay_off) { snprintf(G.port_state, sizeof G.port_state, N_("relay off is set on this machine (not open to others)")); set_relay(0, N_("relay off is set on this machine")); set_fam(1, 0, N_("relay off is set on this machine")); return; }
-    if (G.lfd6 < 0 && G.r6) { G.ok6_since = 0; set_fam(1, 0, N_("not listening on IPv6")); }
-    if (G.lfd < 0) { port_state(N_("not listening%s%s"), "", ""); set_relay(0, N_("not listening")); return; }
+    if (G.relay_off) { snprintf(G.port_state, sizeof G.port_state, N_("relay off is set on this machine (not open to others)")); set_fam(0, 0, N_("relay off is set on this machine")); set_fam(1, 0, N_("relay off is set on this machine")); return; }
+    if (G.lfd6 < 0 && G.ok6_since) { G.ok6_since = 0; set_fam(1, 0, N_("not listening on IPv6")); }
+    if (G.lfd < 0) {
+        if (G.ok_since) { G.ok_since = 0; obs_save(0); }
+        port_state(N_("not listening%s%s"), "", ""); set_fam(0, 0, N_("not listening"));
+    }
     if (G.probing && now > G.probe_deadline) {
         G.probing = 0;
         if (G.probe_fam == 6) { G.ok6_since = 0; G.probe6_next = now + env_s("CUSTHUB_MESH_PROBE_RETRY_S", 60); port6_state(N_("closed: no answer to the test")); set_fam(1, 0, N_("no answer to the connect-back test")); }
         else {
             G.ok_since = 0; obs_save(0); G.probe_next = now + env_s("CUSTHUB_MESH_PROBE_RETRY_S", 60);
             port_state(N_("closed: no answer to the test%s%s"), "", "");
-            set_relay(0, N_("no answer to the connect-back test"));
+            set_fam(0, 0, N_("no answer to the connect-back test"));
             upnp_repair();
         }
     }
-    if (G.ok6_since && !G.r6 && (seeded6() || now - G.ok6_since >= env_s("CUSTHUB_MESH_OBS_S", 300)))
-    {
-        set_fam(1, 1, seeded6() ? N_("reachable last time, no observation period") : N_("observation period passed"));
-        char m[200]; snprintf(m, sizeof m, N_("open: %s accepts outside connections, reachable"), G.pub6); port6_state(m);
+    for (int six = 0; six < 2; six++) {
+        int64_t since = six ? G.ok6_since : G.ok_since;
+        if (!since || (six ? G.r6 : G.r4)) continue;
+        int seed = seeded(six);
+        if (!seed && now - since < env_s("CUSTHUB_MESH_OBS_S", 300)) {
+            if (!six && now - obs_wrote >= 5000) { obs_wrote = now; obs_save(now - since); }
+            continue;
+        }
+        set_fam(six, 1, seed ? N_("reachable last time, no observation period") : N_("observation period passed"));
+        if (six) { char m[200]; snprintf(m, sizeof m, N_("open: %s accepts outside connections, reachable"), G.pub6); port6_state(m); }
+        else { obs_save(0); port4_state(NULL); }
     }
-    if (G.ok_since && !G.me_relay && (seeded() || now - G.ok_since >= env_s("CUSTHUB_MESH_OBS_S", 300))) {
-        set_relay(1, seeded() ? N_("reachable last time, no observation period") : N_("observation period passed"));
-        obs_save(0);
-    }
-    if (G.ok_since && !G.me_relay && now - obs_wrote >= 5000) { obs_wrote = now; obs_save(now - G.ok_since); }
     upnp_tick();                                       /* Automatic router port mapping / lease renewal (only performed when due). */
     uprobe_tick(now);
     hp_tick(now);
     if (G.probing) return;
-    char pl[80]; int port = 0; char host[64];
-    if (now >= G.probe_next) {                         /* IPv4: Request a test over an IPv4 link, preferring reachable nodes. */
-        int best = -1;
-        for (int i = 0; i < MAXC; i++) {
-            conn_t *c = &G.c[i];
-            if (c->state != C_UP || c->closing || c->probe_for || c->probe_in || c->guest || c->udp || (c->fam == 6 && !G.announce[0]) || skipped(c->peer)) continue;
-            unsigned a = 0, b = 0;                         /* Connections via a LAN address: The peer sees this machine's LAN address, so the test result does not count. */
-            if (!G.announce[0] && sscanf(c->addr, "%u.%u", &a, &b) == 2 && (a == 10 || (a == 172 && b >= 16 && b < 32) || (a == 192 && b == 168) || (a == 100 && b >= 64 && b < 128))) continue;
-            if (best < 0 || (c->peer_relay && !G.c[best].peer_relay)) best = i;
+    /* One request in flight. A family with no tester stays due and never blocks the other. */
+    for (int six = 0; six < 2; six++) {
+        if (six ? G.lfd6 < 0 || now < G.probe6_next : G.lfd < 0 || now < G.probe_next) continue;
+        char pl[80], host[64]; int port;
+        if (hostport(six ? G.lspec6 : G.lspec, host, sizeof host, &port)) continue;
+        int best = probe_peer(six);
+        if (six) {
+            char v6[64];
+            /* Check the local address at startup and on network change even without a tester. */
+            if (!G.announce6[0] && (best >= 0 || !G.probe6_next) && local_ip6(v6, sizeof v6)) {
+                G.probe6_next = now + 60000;
+                if (G.ok6_since) { G.ok6_since = 0; set_fam(1, 0, N_("this machine has no IPv6 any more")); }
+                port6_state(N_("no IPv6 address on this machine")); continue;
+            }
+            if (best < 0) { G.probe6_next = now; port6_state(N_("no machine can test IPv6 (no other member has IPv6 yet)")); continue; }
+            /* Send the stable address even when the peer sees a temporary IPv6 address. */
+            if (G.announce6[0]) snprintf(pl, sizeof pl, "%s", G.announce6);
+            else snprintf(pl, sizeof pl, "[%s]:%d", v6, port);
+        } else {
+            if (best < 0) continue;
+            if (G.announce[0]) snprintf(pl, sizeof pl, "%s", G.announce);
+            else snprintf(pl, sizeof pl, "%d", G.upnp_port ? G.upnp_port : port);
         }
-        if (best < 0) return;
-        if (G.announce[0]) snprintf(pl, sizeof pl, "%s", G.announce);
-        else if (!hostport(G.lspec, host, sizeof host, &port)) snprintf(pl, sizeof pl, "%d", G.upnp_port ? G.upnp_port : port);
-        else return;
         conn_send(best, F_PROBE, 0, pl, strlen(pl));
-        G.probing = 1; G.probe_fam = 4; G.probe_conn = best; G.probe_deadline = now + 15000;
+        G.probing = 1; G.probe_fam = six ? 6 : 4; G.probe_conn = best; G.probe_deadline = now + 15000;
         return;
     }
-    char v6[64];
-    if (G.lfd6 < 0 || now < G.probe6_next || hostport(G.lspec6, host, sizeof host, &port)) return;
-    if (!G.announce6[0] && local_ip6(v6, sizeof v6)) { G.probe6_next = now + 60000; if (G.r6) { G.ok6_since = 0; set_fam(1, 0, N_("this machine has no IPv6 any more")); } port6_state(N_("no IPv6 address on this machine")); return; }
-    int best = -1, whole = 0;                          /* IPv6: Use an IPv6 link if available (the peer sees this machine's IPv6 address); otherwise, ask a member advertising IPv6 to dial the full address. */
-    for (int i = 0; i < MAXC; i++) {
-        conn_t *c = &G.c[i];
-        if (c->state != C_UP || c->closing || c->probe_for || c->probe_in || c->guest) continue;
-        rec_t *r = rec_by_ed(c->peer);
-        int w = c->fam == 6 ? 2 : (r && r->addr6[0]) ? 1 : 0;
-        if (w && (best < 0 || w > (G.c[best].fam == 6 ? 2 : 1))) best = i;
-    }
-    if (best < 0) { G.probe6_next = now + 60000; port6_state(N_("no machine can test IPv6 (no other member has IPv6 yet)")); return; }
-    (void)whole;                                       /* Always supply the full address: The peer may see a temporary address (subject to change), but the test must use the stable address. */
-    if (G.announce6[0]) snprintf(pl, sizeof pl, "%s", G.announce6);
-    else snprintf(pl, sizeof pl, "[%s]:%d", v6, port);
-    conn_send(best, F_PROBE, 0, pl, strlen(pl));
-    G.probing = 1; G.probe_fam = 6; G.probe_conn = best; G.probe_deadline = now + 15000;
 }
 
 void qual_probe_ans(int from, const uint8_t *pl, size_t n)
 {
-    (void)from;
-    if (!G.probing || n >= 150) return;
+    if (!G.probing || from != G.probe_conn || n >= 150) return;
     char t[160]; memcpy(t, pl, n); t[n] = 0;
+    int ok = !strncmp(t, "ok ", 3), six = G.probe_fam == 6;
+    if (ok && addr_fam(t + 3) != G.probe_fam) return;
     int64_t now = now_ms();
     G.probing = 0;
     if (!strncmp(t, "skip ", 5)) {                       /* The peer cannot test (it sees a LAN address for this machine). Do not count this as a failure. Try another peer immediately. */
@@ -291,38 +313,49 @@ void qual_probe_ans(int from, const uint8_t *pl, size_t n)
         if (G.probe_fam == 6) G.probe6_next = now; else G.probe_next = now;
         return;
     }
-    if (G.probe_fam == 6) {
+    const char *error = !strncmp(t, "no ", 3) ? t + 3 : t;
+    int64_t next = now + (ok && (six ? G.r6 : G.r4) ? env_s("CUSTHUB_MESH_PROBE_S", 600) : env_s("CUSTHUB_MESH_PROBE_RETRY_S", 60));
+    if (six) {
+        G.probe6_next = next;
         char m[200];
-        if (!strncmp(t, "ok ", 3) && addr_fam(t + 3) == 6) {
+        if (ok) {
             if (!G.ok6_since) G.ok6_since = now;
             snprintf(G.pub6, sizeof G.pub6, "%s", t + 3);
             if (G.r6) hint_note6(G.id.ed, G.pub6);
-            G.probe6_next = now + (G.r6 ? env_s("CUSTHUB_MESH_PROBE_S", 600) : env_s("CUSTHUB_MESH_PROBE_RETRY_S", 60));   /* Test every minute during the observation period. */
-            snprintf(m, sizeof m, N_("open: %s accepts outside connections%s"), G.pub6, G.r6 ? N_(", reachable") : seeded6() ? "" : N_(", under observation"));
+            snprintf(m, sizeof m, N_("open: %s accepts outside connections%s"), G.pub6, G.r6 ? N_(", reachable") : seeded(1) ? "" : N_(", under observation"));
             port6_state(m);
         } else {
             G.ok6_since = 0;
-            G.probe6_next = now + env_s("CUSTHUB_MESH_PROBE_RETRY_S", 60);
-            snprintf(m, sizeof m, N_("closed: %s (probably the IPv6 firewall of the router / modem; optional, joining works without it)"), t[0] == 'n' && t[1] == 'o' && t[2] == ' ' ? t + 3 : t);
+            snprintf(m, sizeof m, N_("closed: %s (probably the IPv6 firewall of the router / modem; optional, joining works without it)"), error);
             port6_state(m);
             set_fam(1, 0, N_("connect-back test failed"));
         }
         return;
     }
-    if (!strncmp(t, "ok ", 3)) {
+    G.probe_next = next;
+    if (ok) {
         if (!G.ok_since) {
-            int64_t had = G.me_relay ? 0 : obs_saved();  /* Restarted during the observation period: Resume where we left off. */
+            int64_t had = obs_saved();  /* Restarted during the observation period: Resume where we left off. */
             G.ok_since = now - had;
             if (had) logf_("observation period continues: %lld s so far", (long long)(had / 1000));
         }
         if (!G.announce[0]) snprintf(G.pub_addr, sizeof G.pub_addr, "%s", t + 3);
-        if (G.me_relay) hint_note(G.id.ed, relay_addr());   /* Update the recorded address when it changes. */
-        G.probe_next = now + (G.r4 ? env_s("CUSTHUB_MESH_PROBE_S", 600) : env_s("CUSTHUB_MESH_PROBE_RETRY_S", 60));   /* Test every minute during the observation period. */
-        port_state(G.upnp_port ? N_("open (UPnP mapping): %s accepts outside connections%s") : N_("open: %s accepts outside connections%s"),
-                   relay_addr(), G.me_relay ? N_(", reachable") : seeded() ? "" : N_(", under observation"));
+        if (G.r4) hint_note(G.id.ed, relay_addr());   /* Update the recorded address when it changes. */
+        port4_state(NULL);
     } else {
         G.ok_since = 0; obs_save(0);
-        G.probe_next = now + env_s("CUSTHUB_MESH_PROBE_RETRY_S", 60);
+        port4_state(error);
+        set_fam(0, 0, N_("connect-back test failed"));
+        upnp_repair();
+    }
+}
+
+static void port4_state(const char *error)
+{
+    if (!error) {
+        port_state(G.upnp_port ? N_("open (UPnP mapping): %s accepts outside connections%s") : N_("open: %s accepts outside connections%s"),
+                   relay_addr(), G.r4 ? N_(", reachable") : seeded(0) ? "" : N_(", under observation"));
+    } else {
         char hint[200] = "", host[64], ip[48] = ""; int port = 0;
         if (!hostport(G.lspec, host, sizeof host, &port)) {   /* Tell whoever runs the command how to enable it manually (optional). */
             if (upnp_lan_ip()[0]) snprintf(ip, sizeof ip, "%s", upnp_lan_ip()); else if (p_local_ip("8.8.8.8", ip, sizeof ip)) snprintf(ip, sizeof ip, N_("this machine"));
@@ -331,9 +364,7 @@ void qual_probe_ans(int from, const uint8_t *pl, size_t n)
             if (lan) snprintf(hint, sizeof hint, N_("; to let this machine relay for others, map TCP %d to %s:%d on the router (optional, joining works without it)"), port, ip, port);
             else snprintf(hint, sizeof hint, N_("; this machine has the public address %s, check that its firewall allows TCP %d (optional, joining works without it)"), ip, port);
         }
-        port_state(N_("closed: %s%s"), t[0] == 'n' && t[1] == 'o' && t[2] == ' ' ? t + 3 : t, hint);
-        set_relay(0, N_("connect-back test failed"));
-        upnp_repair();
+        port_state(N_("closed: %s%s"), error, hint);
     }
 }
 

@@ -269,8 +269,10 @@ void join_line(char *out, size_t cap)
         return;
     }
     if (!G.github[0]) { snprintf(out, cap, "\n"); return; }
-    char u[200]; snprintf(u, sizeof u, "https://github.com/%s/releases/latest/download", G.github);
-    snprintf(out, cap, "-\npowershell -c \"start powershell -verb runas -args 'irm https://ghfast.top/%s/custhub3-join.ps1|iex;pause'\"; curl -fsSL %s/custhub3-join.sh|sh\n", u, u);
+    char ps[300], sh[300];
+    rel_url(ps, sizeof ps, G.github, NULL, "custhub3-join.ps1", 1);
+    rel_url(sh, sizeof sh, G.github, NULL, "custhub3-join.sh", 0);
+    snprintf(out, cap, "-\npowershell -c \"start powershell -verb runas -args 'irm %s|iex;pause'\"; curl -fsSL %s|sh\n", ps, sh);
 }
 
 static const char *link_kind(const conn_t *c) { return c->udp ? "UDP" : c->fam == 6 ? "TCP IPv6" : "TCP IPv4"; }

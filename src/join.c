@@ -68,10 +68,10 @@ static long get_seed(const char *file, const char *repo, const char *dir, char *
     if (file) return m_read(file, buf, cap);
     if (!repo) return -1;
     char out[1200]; sep_join(out, sizeof out, dir, "seed.tmp");
-    static const char *pre[] = { "", "https://ghfast.top/", "https://gh-proxy.com/" };
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0, n = 1; k < n; k++) {
         char url[400];
-        snprintf(url, sizeof url, "%shttps://github.com/%s/releases/latest/download/custhub3.seed", pre[k], repo);
+        n = rel_url(url, sizeof url, repo, NULL, "custhub3.seed", k);
+        if (!n) break;
         printf(T("  Fetching seed: %s\n"), url); fflush(stdout);
         int h = p_fetch_start(url, out), r = 0;
         for (int t = 0; h >= 0 && t < 1200 && !(r = p_fetch_poll(h)); t++) p_sleep_ms(100);

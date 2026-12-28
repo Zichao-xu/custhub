@@ -1,5 +1,5 @@
-/* Streams: reachable node forwarding (paired S_FWD) + both endpoint roles on this machine (S_INIT initiates / S_RESP receives)
- *   OPEN  payload = destination public key 32 + source public key 32 + remaining hops 1; reachable nodes forward via route(), translating stream IDs at each hop
+/* Streams: member forwarding (paired S_FWD) + both endpoint roles on this machine (S_INIT initiates / S_RESP receives)
+ *   OPEN  payload = destination public key 32 + source public key 32 + remaining hops 1; members translate stream IDs at each hop
  *   Each stream starts with one end-to-end Noise IK handshake (the first DATA carries the encrypted service request), then all DATA is end-to-end ciphertext: reachable nodes see only who connects to whom
  *   The connectivity layer ignores permissions: the receiver passes "who wants to open what" to the service layer (svc.c), which decides together with the pass layer whether to accept
  *   Credit: WIN bytes in flight per direction; the receiver returns CREDIT after writing locally. Reachable nodes ignore credit and forward it unchanged
@@ -11,6 +11,7 @@
 #include <string.h>
 
 #define ROUTE_ERR "\xe8\xb7\xaf\xe7\x94\xb1:"     /* protocol: this path failed, try another. Versions up to 40 compare exactly these bytes */
+#define OPEN_TTL 3                                    /* Number of times an OPEN may be forwarded */
 
 static int s_find(int conn, uint32_t sid)
 {
@@ -52,35 +53,57 @@ static void st_close(int si, const char *why)   /* Notify the peer and free reso
 
 static int avoided(int c, const int *avoid, int na)
 {
-    for (int k = 0; k < na; k++) if (avoid[k] == c) return 1;
+    for (int k = 0; k < na; k++) {
+        conn_t *a = &G.c[avoid[k]];
+        if (avoid[k] == c || (a->state == C_UP && !memcmp(a->peer, G.c[c].peer, 32))) return 1;
+    }
     return 0;
 }
 
-/* Pick next hop: direct connection to peer > reachable node in the peer's position record that we are connected to > any reachable node (if we are not a reachable node) */
-int route(const uint8_t dst[32], const int *avoid, int na)
+/* Walk signed neighbor lists backwards from the destination, one layer per
+ * remaining relay. Pick the lowest-latency live link (either direction) in
+ * the first layer we can reach. Each member enters the queue at most once. */
+static int next_hop(const uint8_t dst[32], const int *avoid, int na, int ttl)
 {
     int k = conn_by_peer(dst);
     if (k >= 0 && !avoided(k, avoid, na)) return k;
-    rec_t *r = rec_by_ed(dst);
-    if (r && strcmp(r->relays, "-")) {                   /* Among members directly connected to both the peer and this machine, relay through the one with the lowest latency (reachable or not) */
-        char tmp[160], *sv = NULL; snprintf(tmp, sizeof tmp, "%s", r->relays);
-        int best = -1, bs = 0;
-        for (char *t = m_tok(tmp, ",", &sv); t; t = m_tok(NULL, ",", &sv)) {
-            member_t *m = member_by_name(t);
-            if (!m || !memcmp(m->ed, G.id.ed, 32) || has_feat(m->ed, "leaf")) continue;
-            int c = conn_by_peer(m->ed);
-            if (c < 0 || avoided(c, avoid, na)) continue;
-            int s = G.c[c].rtt ? G.c[c].rtt : 500;
-            if (best < 0 || s < bs) { best = c; bs = s; }
+    if (!ttl) return -1;
+    member_t *queue[MAXM], *target = member_by_ed(dst);
+    uint8_t seen[MAXM] = { 0 };
+    int head = 0, tail = 0;
+    if (target) { queue[tail++] = target; seen[target - G.trust.m] = 1; }
+    while (head < tail && ttl-- > 0) {
+        int end = tail, best = -1, bs = 0;
+        while (head < end) {
+            rec_t *r = rec_by_ed(queue[head++]->ed);
+            if (!r || !strcmp(r->relays, "-")) continue;
+            char tmp[sizeof r->relays], *sv = NULL;
+            memcpy(tmp, r->relays, sizeof tmp);
+            for (char *t = m_tok(tmp, ",", &sv); t; t = m_tok(NULL, ",", &sv)) {
+                member_t *m = member_by_name(t);
+                if (!m || seen[m - G.trust.m]) continue;
+                seen[m - G.trust.m] = 1;
+                if (!memcmp(m->ed, G.id.ed, 32) || has_feat(m->ed, "leaf")) continue;
+                int c = conn_by_peer(m->ed);
+                if (c < 0) { queue[tail++] = m; continue; }
+                if (avoided(c, avoid, na)) continue;
+                int s = G.c[c].rtt ? G.c[c].rtt : 500;
+                if (best < 0 || s < bs) { best = c; bs = s; }
+            }
         }
         if (best >= 0) return best;
     }
-    if (!G.me_relay)
+    if (!G.me_relay)                                   /* Positions may not have arrived yet */
         for (int t = 0; t < G.nt; t++) {
             int c = conn_by_peer(G.t[t].ed);
             if (c >= 0 && !avoided(c, avoid, na) && !has_feat(G.t[t].ed, "leaf")) return c;
         }
     return -1;
+}
+
+int route(const uint8_t dst[32], const int *avoid, int na)
+{
+    return next_hop(dst, avoid, na, OPEN_TTL);
 }
 
 static void send_open(int conn, uint32_t sid, const uint8_t dst[32], const uint8_t src[32], int ttl)
@@ -121,7 +144,7 @@ static void init_try(int si)
         pn += len;
     }
     long n = hs_write1(&s->hs, (const uint8_t *)pl, (size_t)pn, m1);
-    send_open(r, s->sid, s->dst, G.id.ed, 3);
+    send_open(r, s->sid, s->dst, G.id.ed, OPEN_TTL);
     conn_send(r, F_DATA, s->sid, m1, (size_t)n);
 }
 
@@ -342,8 +365,7 @@ void hop_frame(int i, int type, uint32_t sid, const uint8_t *pl, size_t n)
                 return;
             }
         }
-        int avoid[1] = { i };
-        int r = ttl == 0 ? -1 : route(dst, avoid, 1);   /* Every node helps forward traffic (direct connections to both sides suffice), not just reachable nodes */
+        int r = ttl == 0 ? -1 : next_hop(dst, &i, 1, ttl - 1);
         if (r < 0) {
             snprintf(why, sizeof why, ROUTE_ERR " " N_("%s cannot reach %s"), G.name, name_of(dst));
             conn_send(i, F_CLOSE, sid, why, strlen(why));

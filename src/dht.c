@@ -341,7 +341,7 @@ int dht_puts_ok(void) { return D.puts_ok; }
 
 /* ---------- Daemon: publish this machine's entry / look up missing members ---------- */
 static char pubbed[300], last_put[300], dstate[300];
-static int64_t next_pub, pub_wall, next_find; static int put_n, fidx;
+static int64_t next_pub, pub_wall, next_find, retry_at; static int put_n, fidx;
 
 static void my_value(char *o, size_t cap)
 {
@@ -352,31 +352,27 @@ static void put_done(int ok)
 {
     put_n = dht_puts_ok();
     if (ok) { snprintf(last_put, sizeof last_put, "%s", pubbed); pub_wall = wall_ms(); next_pub = now_ms() + DHT_REFRESH_MS; logf_("DHT: entry published (stored by %d DHT nodes): %s", put_n, pubbed); snprintf(dstate, sizeof dstate, N_("published")); }
-    else { next_pub = now_ms() + 5 * 60000; snprintf(dstate, sizeof dstate, N_("publish failed (DHT unreachable?), retrying in 5 minutes")); }   /* When dht_tick sees "failure", wait until next_pub. */
+    else { retry_at = now_ms() + 5 * 60000; snprintf(dstate, sizeof dstate, N_("publish failed (DHT unreachable?), retrying in 5 minutes")); }
 }
 
-static uint8_t find_ed[32];
 static void find_done(int ok)
 {
     int64_t seq; const char *v = dht_result(&seq);
     if (!ok || !v) return;
-    char v4[80] = "-", v6[96] = "-"; long long t = 0; int m = 0;
+    char v4[80] = "-", v6[96] = "-"; long long age = wall_ms() / 1000 - seq;
     const char *p;
     if ((p = strstr(v, " v4="))) sscanf(p + 4, "%79s", v4);
     if ((p = strstr(v, " v6="))) sscanf(p + 4, "%95s", v6);
-    if ((p = strstr(v, " m="))) m = atoi(p + 3);
-    t = seq;
-    if (strncmp(v, "custhub1 ", 9) || wall_ms() / 1000 - t > 3 * 3600) return;   /* Ignore stale records. */
-    char b64[48], line[300]; b64_encode(find_ed, 32, b64);
+    if (strncmp(v, "custhub1 ", 9) || age > 3 * 3600) return;   /* Ignore stale records. */
+    char b64[48], line[300]; b64_encode(D.k, 32, b64);
     snprintf(line, sizeof line, "%s %s %s", b64, v4, strcmp(v6, "-") ? v6 : "");
-    (void)m;
-    if (hint_import(line, seq)) { logf_("DHT: found entry of %s v4=%s v6=%s (published %lld s ago), added to the address book", name_of(find_ed), v4, v6, (long long)(wall_ms() / 1000 - t)); targets_sync(); }
+    if (hint_import(line, seq)) { logf_("DHT: found entry of %s v4=%s v6=%s (published %lld s ago), added to the address book", name_of(D.k), v4, v6, age); targets_sync(); }
 }
 
 int64_t dht_tick(int lonely, const member_t *target)
 {
-    static int64_t last_try, retry_at;
-    if (getenv("CUSTHUB_DHT_OFF") || !member_by_ed(G.id.ed)) return 0;
+    static int64_t last_try;
+    if (getenv("CUSTHUB_DHT_OFF") || !member_by_ed(G.id.ed)) return -1;
     dht_step();
     if (D.op) return now_ms() + DHT_REPLY_MS;
     int64_t now = now_ms();
@@ -390,7 +386,6 @@ int64_t dht_tick(int lonely, const member_t *target)
         else retry_at = now + 60000;
         return now + DHT_REPLY_MS;
     }
-    if (dstate[0] && strstr(dstate, "failed") && !D.op) retry_at = next_pub;
     if (now < next_find) return next_find;
     if (lonely) {  /* Fully isolated: keep the existing round-robin search. */
         int n = G.trust.n;
@@ -403,10 +398,9 @@ int64_t dht_tick(int lonely, const member_t *target)
         }
     }
     if (!target) return 0;
-    memcpy(find_ed, target->ed, 32);
-    if (!dht_get_start(find_ed, find_done) && lonely)
-        snprintf(dstate, sizeof dstate, N_("isolated: looking up the entry of %s in the DHT"), target->name);
     next_find = now + DHT_FIND_MS;
+    if (!dht_get_start(target->ed, find_done) && lonely)
+        snprintf(dstate, sizeof dstate, N_("isolated: looking up the entry of %s in the DHT"), target->name);
     return 0;
 }
 

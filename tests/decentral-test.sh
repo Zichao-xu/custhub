@@ -6,6 +6,7 @@
 #   2 New machine n knows only the LAN address of y and checks in directly with y (accepted even though y is unreachable)
 #   3 The only reachable address is the last peer of a full member list (loopback only)
 #   4 Restart with a removed member and an obsolete address ahead of the valid entries
+#   5 Read B's report over a chain of ordinary members, up to the OPEN forwarding limit
 set -u                                                  # no pipefail: "x | grep -q" would fail at random when grep leaves first
 cd "$(dirname "$0")/.."
 ./build.sh >/dev/null || exit 1
@@ -16,7 +17,7 @@ ok(){ if eval "$2"; then pass=$((pass+1)); echo "  ✔ $1"; else fail=$((fail+1)
 wait_for(){ local s=$1; shift; for _ in $(seq $((s*4))); do "$@" >/dev/null 2>&1 && return 0; sleep 0.25; done; return 1; }
 base=${PORT_BASE:-$((20000 + RANDOM % 20000))}; PR=$base PX=$((base+1)) PY=$((base+2)) PZ=$((base+3)) PN=$((base+4)) ECHO=$((base+5))
 export CUSTHUB_MESH_OBS_S=3600 CUSTHUB_IP6= CUSTHUB_DHT_OFF=1
-unset CUSTHUB_REL_URL
+unset SSH_AUTH_SOCK CUSTHUB_REL_URL
 . tests/testlib.sh
 ssh-keygen -q -t ed25519 -N '' -C master -f "$T/master"
 LAN=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -E '^(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.' | head -1)
@@ -116,6 +117,48 @@ retired=$("$M" keygen "$T/retired") || exit 1
 } >"$T/caller/peers"
 "$M" run "$T/caller" &
 ok "Restarted caller finds the updated address and transfers a second file intact" 'transfer_last restarted.txt'
+
+echo "== 5 Signed paths across multiple ordinary members, loopback only"
+# v <- w -> x <- y -> a <- b. Arrows are dials. X has two inbound links,
+# no dial targets, and only one of those neighbors leads to B.
+C="$T/chain"
+mkdir "$C"
+export CUSTHUB_LANG=en
+echo "custhub-mesh-trust 1" >"$C/list"
+i=0
+for n in v w x y a b; do
+  key=$("$M" keygen "$C/$n") || exit 1
+  echo "node $n $key" >>"$C/list"
+  echo "$key 127.0.0.1:$((base+50+i))" >"$C/$n.addr"
+  printf 'master %s\nctl 127.0.0.1:%s\nlisten 127.0.0.1:%s\nlog %s\nupnp off\ngithub -\n' \
+    "$(cat "$T/master.pub")" "$((base+40+i))" "$((base+50+i))" "$T/chain-$n.log" >"$C/$n/conf"
+  i=$((i+1))
+done
+echo "--end--" >>"$C/list"
+ssh-keygen -q -Y sign -f "$T/master" -n custhub-mesh-trust "$C/list" || exit 1
+cat "$C/v.addr" "$C/x.addr" >"$C/w/peers"
+cat "$C/x.addr" "$C/a.addr" >"$C/y/peers"
+cp "$C/a.addr" "$C/b/peers"
+targets="$(cut -d' ' -f1 "$C/a.addr") $(cut -d' ' -f1 "$C/b.addr")"
+for n in v w x y; do
+  mkpass "$T/master" "$C/$n/pass" "$(cut -d' ' -f1 "$C/$n.addr")" "$targets" info
+done
+for n in v x a w y b; do
+  cat "$C/list" "$C/list.sig" >"$C/$n/trust"
+  "$M" run "$C/$n" &
+done
+chain_ready(){
+  local links
+  links=$("$M" ls "$C/x")
+  grep -qE "^  w +inbound " <<<"$links" && grep -qE "^  y +inbound " <<<"$links" &&
+    grep -qE "^  a +node addr=- via=y,b " <<<"$links" && grep -qE "^  b +node addr=- via=a " <<<"$links" &&
+    "$M" ls "$C/v" | grep -qE "^  y +node addr=- via=x,a " && "$M" ctl "$C/v" "CHECK b online" | grep -qx yes
+}
+report(){ "$M" netcheck "$C/$1" "$2" --json | grep -q "^{\"name\":\"$2\","; }
+ok "X reaches A through inbound Y and Y reaches B through unadvertised A" 'wait_for 10 chain_ready && report x a && report y b'
+ok "X reads B with a pass via Y and A, without retrying through W" 'report x b && grep -qF "relay x -> b (x -> a)" "$T/chain-y.log" && grep -qF "relay x -> b (y -> b)" "$T/chain-a.log" && ! grep -q "path failed" "$T/chain-x.log"'
+ok "W reads B and V reads A through three forwarding members" 'report w b && grep -qF "relay w -> b (w -> y)" "$T/chain-x.log" && report v a'
+ok "V sees B but cannot cross four forwarding members" '"$M" ping "$C/v" b --json | grep -q "\"route\":null" && ! report v b 2>/dev/null'
 
 echo "== result: passed $pass, failed $fail"
 [ $fail -eq 0 ] || { KEEP=1; tail -n 20 "$T"/*.log; }

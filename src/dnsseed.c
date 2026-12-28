@@ -81,7 +81,7 @@ static int servers(char sv[][48], int max)
     return p_dns_servers(sv, max);
 }
 
-void dns_tick(int discover)
+int dns_tick(int discover)
 {
     int64_t now = now_ms();
     if (D.fd1) {                                  /* Wait for responses: accept the first valid one */
@@ -95,24 +95,24 @@ void dns_tick(int discover)
             snprintf(D.last, sizeof D.last, N_("%d TXT records, %d new addresses"), n, got);
             logf_("DNS TXT (%s) gave %d new reachable addresses (%d records)", G.dnsseed, got, n);
             if (got) targets_sync();
-            return;
+            return 0;
         }
         if (now > D.deadline) { p_close(D.fd1 - 1); D.fd1 = 0; D.last_ms = wall_ms(); snprintf(D.last, sizeof D.last, N_("resolver did not answer")); }
-        return;
+        return 0;
     }
-    if (!discover || !G.dnsseed[0] || now < D.next) return;
+    if (!discover || !G.dnsseed[0] || now < D.next) return 0;
     D.next = now + 120000;
     uint8_t q[300]; rnd((uint8_t *)&D.id, 2);
     q[0] = (uint8_t)(D.id >> 8); q[1] = (uint8_t)D.id; q[2] = 1; q[3] = 0;   /* RD = 1 */
     memset(q + 4, 0, 8); q[5] = 1;                    /* One question */
     size_t nl = put_name(q + 12, sizeof q - 16, G.dnsseed);
-    if (!nl) { snprintf(D.last, sizeof D.last, N_("bad domain name: %s"), G.dnsseed); return; }
+    if (!nl) { snprintf(D.last, sizeof D.last, N_("bad domain name: %s"), G.dnsseed); return 0; }
     size_t o = 12 + nl;
     q[o++] = 0; q[o++] = 16; q[o++] = 0; q[o++] = 1; /* TXT, IN */
     char sv[DNSMAX][48]; int ns = servers(sv, DNSMAX);
-    if (ns <= 0) { snprintf(D.last, sizeof D.last, N_("no usable resolver (add dns_server to conf)")); return; }
+    if (ns <= 0) { snprintf(D.last, sizeof D.last, N_("no usable resolver (add dns_server to conf)")); return 0; }
     int fd = p_udp_open();
-    if (fd < 0) return;
+    if (fd < 0) return 0;
     D.fd1 = fd + 1;
     for (int k = 0; k < ns; k++) {                    /* Send the same question to each resolver and use the first response */
         char h[48]; int pt = 53;
@@ -120,6 +120,7 @@ void dns_tick(int discover)
         p_udp_sendto(fd, h, pt, q, o);
     }
     D.deadline = now + 5000;
+    return 1;
 }
 
 void dns_text(buf_t *o)                              /* custhub dns: status + suggested TXT records */

@@ -28,7 +28,8 @@
 #define BINMAX  (32L * 1024 * 1024)
 #define MAXF    24
 #define MAXPEER 7                /* Members asked for one asset */
-#define MAXSRC  (MAXPEER + 3)    /* ... then GitHub and its two mirrors */
+static const char *const mirrors[] = { "", "https://ghfast.top/", "https://gh-proxy.com/" };
+enum { WEB_SOURCES = sizeof mirrors / sizeof *mirrors, MAXSRC = MAXPEER + WEB_SOURCES };
 
 int sshsig_verify(const char *armored, const uint8_t *msg, size_t mlen, const char *ns, uint8_t (*keys)[32], int nkeys);
 
@@ -288,17 +289,30 @@ static void add_peer_sources(job_t *j, const relf_t *f, const char *need_ver)
     for (int i = 0; i < n; i++) { j->src[j->nsrc].peer = 1; memcpy(j->src[j->nsrc].ed, ed[i], 32); j->nsrc++; }
 }
 
+/* An explicit join repository is independent of this node's update
+ * settings. Return the number of sources so callers can rotate or stop. */
+int rel_url(char *out, size_t cap, const char *repo, const char *ver, const char *asset, unsigned k)
+{
+    if (!repo) {
+        const char *base = getenv("CUSTHUB_REL_URL");
+        if (!base && G.relbase[0]) base = G.relbase;
+        if (base) { snprintf(out, cap, "%s%s", base, asset); return 1; }
+        repo = G.github;
+    }
+    if (!*repo) return 0;
+    const char *pre = mirrors[k % WEB_SOURCES];
+    if (ver) snprintf(out, cap, "%shttps://github.com/%s/releases/download/v%s/%s", pre, repo, ver, asset);
+    else snprintf(out, cap, "%shttps://github.com/%s/releases/latest/download/%s", pre, repo, asset);
+    return WEB_SOURCES;
+}
+
 static void add_web_sources(job_t *j, const char *ver)
 {
-    const char *base = getenv("CUSTHUB_REL_URL");          /* Test: point to a mock GitHub */
-    if (!base && G.relbase[0]) base = G.relbase;           /* conf release_base: self-hosted release source / mirror */
-    if (base) { j->src[j->nsrc].peer = 0; snprintf(j->src[j->nsrc++].url, sizeof j->src[0].url, "%s%s", base, j->asset); return; }
-    if (!G.github[0]) return;
-    static const char *pre[] = { "", "https://ghfast.top/", "https://gh-proxy.com/" };
-    for (int k = 0; k < 3 && j->nsrc < MAXSRC; k++) {
-        if (j->is_manifest) snprintf(j->src[j->nsrc].url, sizeof j->src[0].url, "%shttps://github.com/%s/releases/latest/download/%s", pre[k], G.github, j->asset);
-        else snprintf(j->src[j->nsrc].url, sizeof j->src[0].url, "%shttps://github.com/%s/releases/download/v%s/%s", pre[k], G.github, ver, j->asset);
+    for (int k = 0; j->nsrc < MAXSRC; k++) {
+        int n = rel_url(j->src[j->nsrc].url, sizeof j->src[0].url, NULL, j->is_manifest ? NULL : ver, j->asset, k);
+        if (!n) break;
         j->src[j->nsrc++].peer = 0;
+        if (k + 1 == n) break;
     }
 }
 

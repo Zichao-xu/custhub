@@ -76,11 +76,12 @@ typedef struct { char name[32]; uint8_t ed[32], x[32]; int relay; char addr[64],
 typedef struct { long ver; int n; member_t m[MAXM]; char text[MAXTEXT]; size_t tlen; } trust_t;
 typedef struct {
     uint8_t ed[32]; char addr[64], addr6[80];       /* Persisted in <directory>/peers */
-    int64_t dht_until;                              /* Local precedence over unsigned replies, never persisted */
+    int64_t dht_until[2];                              /* Local precedence over unsigned replies, never persisted */
 } hint_t;
 typedef struct {
     uint8_t ed[32]; uint64_t seq; int64_t rx_ms;
-    int observed;                 /* Direct peer or more than one signed position seen locally */
+    enum { FORWARDED_ONCE, REPEATED, DIRECT_PEER } observed;
+    int was_entry;                /* Local history survives withdrawal during requalification */
     int relay; char addr[64], relays[160], status[320], ver[16], info[200];
     char addr6[80];               /* "" = no IPv6 advertised; "-" = outbound IPv6 available but inbound connections fail; "[...]:port" = reachable over IPv6 */
     char feats[160];              /* Self-reported supported features (comma-separated; empty for older versions that omit this field) */
@@ -195,6 +196,7 @@ typedef struct {
 
 typedef struct {
     uint8_t ed[32]; char name[32], addr[64], alt[64], why[96];   /* addr: reachable node's self-reported address (fallback to member list); alt: address hint from the member list (alternate attempts if different from addr) */
+    int verified4, verified6;     /* Keep a successful outbound candidate locally through requalification */
     int conn; unsigned attempt; int64_t next_try, backoff;   /* IPv4 address and proxy rotation share one cursor */
     char addr6[80], why6[96]; int conn6; int64_t next6, back6;   /* IPv6 link (only if the peer is reachable over IPv6), kept connected alongside the IPv4 link */
     char ep[4][64]; int nep, direct;  /* Peer's reported LAN endpoint; direct = peer is unreachable, try only the endpoint (longer backoff) */
@@ -217,7 +219,7 @@ typedef struct {
     conn_t c[MAXC]; stream_t s[MAXS]; target_t t[MAXM]; int nt; ctlq_t q[MAXQ];
     rec_t r[MAXM]; int nr;
     uint64_t myseq; char mybody[900]; int64_t mypub_ms;
-    int64_t last_up_ms, last_fb_ms;
+    int64_t started_ms, last_up_ms, last_fb_ms;
     int dump;                     /* Debug: reachable node appends forwarded DATA verbatim to dir/dump */
     /* Reachability self-test (qual.c, design-v3 section 0, item 14) */
     int relay_off;                /* conf: relay off = this machine is not considered reachable and does not listen */
@@ -375,6 +377,7 @@ void upnp_tick(void);                                    /* upnp.c */
 /* rel.c: release artifacts + self-upgrade */
 long ver_cmp(const char *a, const char *b);
 void rel_set_args(char *const *argv);                    /* Full command line (pass through unchanged when restarting into the new version) */
+int  rel_url(char *out, size_t cap, const char *repo, const char *ver, const char *asset, unsigned k);
 void rel_start(void);
 void rel_tick(void);
 void rel_saw(const char *ver);
@@ -396,8 +399,8 @@ void link_accept(int lfd);                                /* link.c: accept an i
 /* dht.c: DHT fallback (BEP44) */
 #define DHT_FIND_MS    20000
 #define DHT_REFRESH_MS (45 * 60000)
-int64_t dht_tick(int lonely, const member_t *target);    /* Retry time if a lookup was deferred, otherwise 0 */
-void dns_tick(int discover);                              /* dnsseed.c: on loss of connectivity, query TXT records for the conf dnsseed domain */
+int64_t dht_tick(int lonely, const member_t *target);    /* Deferred until timestamp, 0 for attempted, -1 if disabled */
+int  dns_tick(int discover);                              /* dnsseed.c: on loss of connectivity, query TXT records for the conf dnsseed domain */
 void dns_text(buf_t *o);
 int  dns_parse_txt(const uint8_t *b, size_t n, uint16_t id, void (*cb)(const char *txt, void *u), void *u);
 void dht_step(void);

@@ -169,8 +169,17 @@ static void on_up(int i)
         return;
     }
     logf_("link up %s (%s, %s%s%s)", name_of(c->peer), c->udp ? "UDP" : c->punch ? "punched" : c->initiator ? "outbound" : "inbound", c->addr, c->proxy ? ", via proxy" : "", c->guest ? ", guest" : "");
-    for (int t = 0; t < G.nt; t++) if (G.t[t].conn == i) { G.t[t].backoff = 1000; snprintf(G.t[t].why, sizeof G.t[t].why, "%s", c->proxy ? N_("up via proxy") : "up"); G.t[t].attempt = 0; }
-    for (int t = 0; t < G.nt; t++) if (G.t[t].conn6 == i) { G.t[t].back6 = 1000; snprintf(G.t[t].why6, sizeof G.t[t].why6, "up"); }
+    if (c->target >= 0) {
+        target_t *t = &G.t[c->target];
+        if (t->conn == i) {
+            if (!strcmp(c->addr, t->addr)) t->verified4 = 1;
+            t->backoff = 1000; t->attempt = 0;
+            snprintf(t->why, sizeof t->why, "%s", c->proxy ? N_("up via proxy") : "up");
+        } else if (t->conn6 == i) {
+            if (!strcmp(c->addr, t->addr6)) t->verified6 = 1;
+            t->back6 = 1000; snprintf(t->why6, sizeof t->why6, "up");
+        }
+    }
     G.last_up_ms = now_ms();
     dedupe(i);
     if (c->state == C_UP) disc_on_up(i);
