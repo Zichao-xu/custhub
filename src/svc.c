@@ -61,13 +61,16 @@ static int svc_port(int p, char *why, size_t wcap)
     return fd;
 }
 
+/* Public packages use the existing member handshake in both directions. */
+static int package_request(const char *req) { return req && !strncmp(req, "pkg:", 4); }
+
 int svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t plen, uint8_t who[32], char *why, size_t wcap)
 {
     static pass_t P;
     char id[9]; uint8_t x[32];
     memset(who, 0, 32);
     if (!service_enabled(req)) { snprintf(why, wcap, N_("unknown service")); goto deny; }
-    if (!strncmp(req, "pkg:", 4)) {                    /* Fetch packages: Packages are already public, so no pass is required; only members on the member list have access (design-v3 section 0, item 15) */
+    if (package_request(req)) {
         member_t *m = member_by_x(rs);
         if (!m) { snprintf(why, wcap, N_("not a member")); goto deny; }
         memcpy(who, m->ed, 32);
@@ -146,6 +149,7 @@ static int pass_auto(char *buf, size_t cap)
 
 int pass_load(const uint8_t *dst, const char *svc, char *buf, size_t cap, char *reason, size_t rcap)
 {
+    if (package_request(svc)) return 0;  /* No pass to load, issue or store. */
     static char t[PASSMAX + 1]; static pass_t P;
     char p[1300], why[120]; int fk = -1;
     const char *id = svc && grant_req(svc) ? strchr(svc, ':') + 1 : NULL;
@@ -163,7 +167,7 @@ int pass_load(const uint8_t *dst, const char *svc, char *buf, size_t cap, char *
     }
     if (id) return 0;   /* Never substitute a broad default pass. */
     if (dst) { int an = pass_auto(buf, cap); if (an) return an; }
-    if (fk < 0) return 0;                      /* No suitable pass: Send the first one (the peer will explain the rejection; fetching packages requires no pass) */
+    if (fk < 0) return 0;                      /* No suitable pass: Send the first one (the peer will explain the rejection) */
     pass_slot(fk, p, sizeof p);
     long n = m_read(p, buf, cap);
     return n > 0 ? (int)n : 0;

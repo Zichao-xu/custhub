@@ -82,7 +82,8 @@ old=$(issue y 4 read 1 x)
 online() { "$M" ctl "$T/$1" 'FEAT r fresume' | grep -qx yes && "$M" wait "$T/$1" r direct --timeout 1; }
 start_receiver() { "$M" run "$T/r" & rp=$!; }
 start_receiver
-CUSTHUB_TEST_NOFEAT=grants "$M" run "$T/x" &
+start_caller() { CUSTHUB_REL_FIRST_S=$1 CUSTHUB_REL_CHECK_S=3 CUSTHUB_TEST_NOFEAT=grants "$M" run "$T/x" & xp=$!; }
+start_caller 3600   # Hold the first package check until the pass slots are full.
 "$M" run "$T/y" &
 wait_for online x && wait_for online y || { cat "$T"/*.log; exit 1; }
 
@@ -335,6 +336,15 @@ mv "$box/data" "$T/moved"
 check "Retry after losing DONE returns the original receipt" deliver
 check "No second delivery, even if the first was moved" test ! -e "$box/data"
 check "Expired grant has no legacy clock allowance" rejected "$T/late" "$M" pull --grant "$short" "$T/x" "$T/late" r a
+# Poll for public packages while all pass slots are occupied, including an
+# expired grant. The poll must not create a pass or evict the grant.
+kill "$xp"
+wait "$xp" || true
+start_caller 1
+wait_for online x || exit 1
+package_poll() { grep -q 'x asked for pkg:custhub3.release:' "$T/r.log" "$T/y.log"; }
+kept_grant() { wait_for package_poll && grep -q "^grant $short " "$T/x/pass.3"; }
+check "Update check leaves the expired grant in place" kept_grant
 check "Agent distinguishes expiry" machine 1 expired '"retryable":false' capabilities "$T/x" r "$short"
 check "Expired grant cannot list files" machine 1 expired '"retryable":false' files "$T/x" r "$short"
 check "Expired diagnostics cannot fall back to legacy info" denied "$M" ctl "$T/x" "CONNECT r net:$brief"
