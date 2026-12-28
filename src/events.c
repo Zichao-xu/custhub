@@ -29,7 +29,7 @@ static const char *cap_now(const uint8_t ed[32], rec_t *r)
     (void)ed; return cap_name(v4, v6, pu, 1);
 }
 
-static int online_now(const uint8_t ed[32], rec_t *r)    /* Has a direct link or a record received from it within 150 seconds (override with CUSTHUB_ONLINE_S for testing) */
+int peer_online(const uint8_t ed[32], const rec_t *r)    /* Has a direct link or a record received from it within 150 seconds (override with CUSTHUB_ONLINE_S for testing) */
 {
     static int64_t lim; if (!lim) lim = (int64_t)(getenv("CUSTHUB_ONLINE_S") ? atoi(getenv("CUSTHUB_ONLINE_S")) : 150) * 1000;
     return conn_by_peer(ed) >= 0 || (r && now_ms() - r->rx_ms < lim);
@@ -45,14 +45,14 @@ void events_tick(void)
     if (now - at < 2000) return;
     at = now;
     const char *newest = CH_VERSION;                    /* Latest version seen on the network */
-    for (int i = 0; i < G.nr; i++) if (member_by_ed(G.r[i].ed) && G.r[i].ver[0] && ver_cmp(G.r[i].ver, newest) > 0) newest = G.r[i].ver;
+    for (int i = 0; i < G.nr; i++) if (!has_feat(G.r[i].ed, "leaf") && member_by_ed(G.r[i].ed) && G.r[i].ver[0] && ver_cmp(G.r[i].ver, newest) > 0) newest = G.r[i].ver;
     for (int t = 0; t < G.trust.n; t++) {
         member_t *m = &G.trust.m[t];
         if (!memcmp(m->ed, G.id.ed, 32)) continue;
         int k = 0; while (k < MAXM && S[k].seen && memcmp(S[k].ed, m->ed, 32)) k++;
         if (k >= MAXM) continue;
         rec_t *r = rec_by_ed(m->ed);
-        int on = online_now(m->ed, r), lk = on ? link_now(m->ed) : 0;
+        int on = peer_online(m->ed, r), lk = on ? link_now(m->ed) : 0;
         const char *cap = on ? cap_now(m->ed, r) : "";
         const char *ver = r ? r->ver : "";
         if (!S[k].seen) {                                 /* First check: Record the state without counting it as a change */
@@ -67,7 +67,7 @@ void events_tick(void)
         if (ver[0] && strcmp(ver, S[k].ver)) { push(m->name, "version", S[k].ver, ver); snprintf(S[k].ver, sizeof S[k].ver, "%s", ver); S[k].behind_since = 0; S[k].behind_told = 0; }
         if (on && cap[0] && strcmp(cap, S[k].cap)) { push(m->name, "capability", S[k].cap, cap); snprintf(S[k].cap, sizeof S[k].cap, "%s", cap); }
         if (on && lk != S[k].linkk) { push(m->name, "link", link_name(S[k].linkk), link_name(lk)); S[k].linkk = lk; }
-        if (on && ver[0] && ver_cmp(ver, newest) < 0) {   /* Behind: Online but still hasn't upgraded */
+        if (on && ver[0] && !has_feat(m->ed, "leaf") && ver_cmp(ver, newest) < 0) {   /* Behind: Online but still hasn't upgraded */
             if (!S[k].behind_since) S[k].behind_since = now;
             else if (!S[k].behind_told && now - S[k].behind_since >= (int64_t)(getenv("CUSTHUB_EV_BEHIND_S") ? atoi(getenv("CUSTHUB_EV_BEHIND_S")) : 1800) * 1000) { push(m->name, "behind", ver, newest); S[k].behind_told = 1; }
         } else S[k].behind_since = 0;
@@ -99,7 +99,7 @@ int events_check(const char *name, const char *cond, const char *val, char *out,
 {
     member_t *m = member_find(name);
     if (!m) { snprintf(out, cap, "ERR %s", member_miss(name)); return -1; }
-    rec_t *r = rec_by_ed(m->ed); int on = online_now(m->ed, r), y;
+    rec_t *r = rec_by_ed(m->ed); int on = peer_online(m->ed, r), y;
     if (!strcmp(cond, "online")) y = on;
     else if (!strcmp(cond, "offline")) y = !on;
     else if (!strcmp(cond, "version")) y = on && r && val && val[0] && ver_cmp(r->ver, val) >= 0;
@@ -111,18 +111,6 @@ int events_check(const char *name, const char *cond, const char *val, char *out,
 }
 
 /* ---------- Command line ---------- */
-static int ask(const char *dir, const char *line, char *out, size_t cap)
-{
-    int fd = ctl_open_raw(dir);
-    if (fd < 0) return -1;
-    size_t n = strlen(line);
-    if (p_send(fd, line, n) != (long)n || p_send(fd, "\n", 1) != 1) { p_close(fd); return -1; }
-    size_t k = 0; long r;
-    while (k < cap - 1 && (r = p_recv(fd, out + k, cap - 1 - k)) > 0) k += (size_t)r;
-    p_close(fd); out[k] = 0;
-    return 0;
-}
-
 static const char *zh(const char *type)
 {
     return !strcmp(type, "online") ? T("online") : !strcmp(type, "offline") ? T("offline") : !strcmp(type, "offline_long") ? T("offline for over 10 minutes") :
@@ -136,7 +124,7 @@ int cmd_alerts(const char *dir, const char *what)
     if (!strcmp(what, "status")) { printf(T("Alerts: %s\n"), p_autostart_on("alerts") ? T("on (watching in the background from login; notifies when a machine is offline for 10 min, behind on version for 30 min, or loses capability)") : T("off")); return 0; }
     int on = !strcmp(what, "on");
     if (!on && strcmp(what, "off")) { fprintf(stderr, T("usage: custhub alerts on | off | status\n")); return 2; }
-    if (on) { char b[64]; if (ask(dir, "EVENTS -1", b, sizeof b)) { fprintf(stderr, T("cannot reach the local daemon (is the custhub service running?)\n")); return 1; } }
+    if (on) { char b[64]; if (ctl_req(dir, "EVENTS -1", b, sizeof b) < 0) { fprintf(stderr, T("cannot reach the local daemon (is the custhub service running?)\n")); return 1; } }
     char args[1400]; snprintf(args, sizeof args, "watch %s --notify", dir);   /* Include the node directory so the daemon can be found even with a nondefault directory */
     if (strchr(dir, ' ')) { fprintf(stderr, T("the node directory contains a space, cannot set up autostart: %s\n"), dir); return 1; }
     if (p_autostart("alerts", on, args, why, sizeof why)) { fprintf(stderr, "%s\n", Tx(why)); return 1; }
@@ -149,16 +137,16 @@ int cmd_watch(const char *dir, int json, int notify)
 {
     if (notify && !json) p_hide_console();              /* Background instance started at login: Don't leave a console window open on Windows */
     static char b[256 * 1024];
-    while (ask(dir, "EVENTS -1", b, sizeof b)) {         /* Background (--notify): Wait if the daemon starts later; report errors immediately in the foreground */
+    while (ctl_req(dir, "EVENTS -1", b, sizeof b) < 0) {         /* Background (--notify): Wait if the daemon starts later; report errors immediately in the foreground */
         if (!notify) { fprintf(stderr, T("cannot reach the local daemon\n")); return 1; }
         p_sleep_ms(10000);
     }
     long last = atol(b);
     for (;;) {
         char l[60]; snprintf(l, sizeof l, "EVENTS %ld", last);
-        if (ask(dir, l, b, sizeof b)) {                  /* Daemon restarted (upgrade): Event IDs start over */
+        if (ctl_req(dir, l, b, sizeof b) < 0) {                  /* Daemon restarted (upgrade): Event IDs start over */
             if (!notify) { fprintf(stderr, T("cannot reach the local daemon\n")); return 1; }
-            p_sleep_ms(10000); while (ask(dir, "EVENTS -1", b, sizeof b)) p_sleep_ms(10000); last = atol(b); continue;
+            p_sleep_ms(10000); while (ctl_req(dir, "EVENTS -1", b, sizeof b) < 0) p_sleep_ms(10000); last = atol(b); continue;
         }
         if (atol(b) == 0 && last > 0 && !strchr(b, ' ')) { }   /* Empty: No new events */
         char *sv = NULL;
@@ -189,7 +177,7 @@ int cmd_wait(const char *dir, const char *name, const char *cond, const char *va
     char l[200], b[300]; snprintf(l, sizeof l, "CHECK %s %s %s", name, cond, val ? val : "");
     int64_t end = now_ms() + (int64_t)(tmo > 0 ? tmo : 600) * 1000;
     for (;;) {
-        if (ask(dir, l, b, sizeof b)) { fprintf(stderr, T("cannot reach the local daemon\n")); return 1; }
+        if (ctl_req(dir, l, b, sizeof b) < 0) { fprintf(stderr, T("cannot reach the local daemon\n")); return 1; }
         if (!strncmp(b, "ERR", 3)) { fprintf(stderr, "%s", b + 4); return 2; }
         if (!strncmp(b, "yes", 3)) return 0;
         if (now_ms() > end) { fprintf(stderr, T("timed out: %s is still not %s%s%s\n"), name, cond, val ? " " : "", val ? val : ""); return 4; }

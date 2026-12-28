@@ -4,6 +4,8 @@
 #   y listens on all addresses (reports its LAN endpoint), x, z listen only on 127.0.0.1, no punching (TCP / UDP both off) → no direct link between x and z, both link directly to y
 #   1 After r shuts down, x connects to the service on z via relay y (unreachable)
 #   2 New machine n knows only the LAN address of y and checks in directly with y (accepted even though y is unreachable)
+#   3 The only reachable address is the last peer of a full member list (loopback only)
+#   4 Restart with a removed member and an obsolete address ahead of the valid entries
 set -u                                                  # no pipefail: "x | grep -q" would fail at random when grep leaves first
 cd "$(dirname "$0")/.."
 ./build.sh >/dev/null || exit 1
@@ -13,11 +15,12 @@ pass=0; fail=0
 ok(){ if eval "$2"; then pass=$((pass+1)); echo "  ✔ $1"; else fail=$((fail+1)); echo "  ✘ $1"; fi; }
 wait_for(){ local s=$1; shift; for _ in $(seq $((s*4))); do "$@" >/dev/null 2>&1 && return 0; sleep 0.25; done; return 1; }
 base=${PORT_BASE:-$((20000 + RANDOM % 20000))}; PR=$base PX=$((base+1)) PY=$((base+2)) PZ=$((base+3)) PN=$((base+4)) ECHO=$((base+5))
-export CUSTHUB_MESH_OBS_S=3600 CUSTHUB_IP6=
-LAN=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -E '^(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.' | head -1)
-[ -n "$LAN" ] || { echo "  (no LAN IPv4 on this machine, skipping)"; echo "== result: passed 0, failed 0"; exit 0; }
-
+export CUSTHUB_MESH_OBS_S=3600 CUSTHUB_IP6= CUSTHUB_DHT_OFF=1
+unset CUSTHUB_REL_URL
+. tests/testlib.sh
 ssh-keygen -q -t ed25519 -N '' -C master -f "$T/master"
+LAN=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -E '^(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.' | head -1)
+if [ -n "$LAN" ]; then
 for n in r x y z n; do mkdir -p "$T/$n"; $M keygen "$T/$n" >"$T/$n.pub"; done
 { echo "custhub-mesh-trust 1"; echo "node r $(cat "$T/r.pub") 127.0.0.1:$PR"; for n in x y z; do echo "node $n $(cat "$T/$n.pub")"; done; echo "--end--"; } >"$T/d"
 ssh-keygen -q -Y sign -f "$T/master" -n custhub-mesh-trust "$T/d"; cat "$T/d" "$T/d.sig" >"$T/t1"
@@ -40,7 +43,6 @@ def h(c):
 while True:
     c, _ = s.accept(); threading.Thread(target=h, args=(c,), daemon=True).start()
 EOF
-. tests/testlib.sh
 mkpass "$T/master" "$T/x/pass" "$(cat "$T/x.pub")" all "port:*"
 $M run "$T/r" &
 $M run "$T/y" &
@@ -61,6 +63,59 @@ printf '%s %s:%s\n' "$(cat "$T/y.pub")" "$LAN" "$PY" >"$T/n/peers"   # n knows o
 $M run "$T/n" &
 wait_for 20 grep -qF "$(cat "$T/n.pub")" "$T/y/pending"
 ok "y (unreachable) accepts the check-in from n and adds it to the pending list" 'grep -qF "$(cat "$T/n.pub")" "$T/y/pending"'
+else
+  echo "  (no LAN IPv4 on this machine, skipping LAN cases only)"
+fi
+
+echo "== 3 Only the last peer in a full member list is reachable"
+export CUSTHUB_NO_TCP_PUNCH=1 CUSTHUB_NO_UDP=1 CUSTHUB_NATF_OFF=1
+members=$(awk '$2 == "MAXM" {print $3}' src/mesh.h)
+[ "$members" -gt 65 ] || { echo "Need more than 64 peers to exercise the former dial limit"; exit 1; }
+caller=$("$M" keygen "$T/caller")
+last=$("$M" keygen "$T/last")
+port=$((base+30))
+# Only caller has hints. The last peer cannot connect back to rescue a skipped dial.
+{
+  echo "custhub-mesh-trust 1"
+  echo "node caller $caller"
+  for ((i=1; i<=members-2; i++)); do
+    key=$("$M" keygen "$T/offline$i") || exit 1
+    echo "node offline$i $key"
+    echo "$key 127.0.0.1:$((base+100+i)) [::1]:$((base+100+i))" >>"$T/full.peers"
+  done
+  echo "node last $last"
+  echo "--end--"
+} >"$T/full"
+echo "$last 127.0.0.1:$port" >>"$T/full.peers"
+cp "$T/full.peers" "$T/caller/peers"
+ssh-keygen -q -Y sign -f "$T/master" -n custhub-mesh-trust "$T/full" || exit 1
+mkpass "$T/master" "$T/caller/pass" "$caller" "$last" file
+echo "last of $((members-1)) peers" >"$T/send.txt"
+echo "listen 127.0.0.1:$port" >"$T/last/conf"
+echo "listen 127.0.0.1:$((base+33))" >"$T/caller/conf"
+for n in last caller; do
+  cat "$T/full" "$T/full.sig" >"$T/$n/trust"
+  port=$((port+1))
+  printf 'master %s\nctl 127.0.0.1:%s\nlog %s\nupnp off\n' "$(cat "$T/master.pub")" "$port" "$T/$n.log" >>"$T/$n/conf"
+done
+"$M" run "$T/last" &
+CUSTHUB_IP6=::1 "$M" run "$T/caller" & caller_pid=$!
+last_up(){ "$M" ctl "$T/caller" "CHECK last direct" | grep -qx yes; }
+transfer_last(){ wait_for 10 last_up && "$M" send "$T/caller" "$T/send.txt" last "$T/$1" && cmp -s "$T/send.txt" "$T/$1"; }
+ok "Caller reaches candidate $((members-1)) after dual-stack failures and transfers an authorized file intact" 'transfer_last received.txt'
+
+echo "== 4 Obsolete, removed and malformed entries cannot displace the last peer"
+kill "$caller_pid" || exit 1
+wait "$caller_pid" 2>/dev/null
+retired=$("$M" keygen "$T/retired") || exit 1
+{
+  echo "$retired 127.0.0.1:$((base+34))"
+  echo "$last 127.0.0.1:$((base+35))"
+  cat "$T/full.peers"
+  echo "$last 127.0.0.1:0"   # A malformed final row must not erase a usable address.
+} >"$T/caller/peers"
+"$M" run "$T/caller" &
+ok "Restarted caller finds the updated address and transfers a second file intact" 'transfer_last restarted.txt'
 
 echo "== result: passed $pass, failed $fail"
 [ $fail -eq 0 ] || { KEEP=1; tail -n 20 "$T"/*.log; }

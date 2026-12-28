@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>File drop · custhub</title>
+<link rel="icon" href="/custhub.svg">
+<link rel="stylesheet" href="/drop.css">
+<script src="/client.js" defer></script>
+<script src="/drop.js" defer></script>
+</head>
+<body>
+<header>
+  <strong><img src="/custhub.svg" alt="" width="32" height="32">custhub</strong>
+  <div class="row"><a id="open-console" href="/console" target="_blank" rel="noopener" hidden>Device console</a>
+  <button id="end" class="quiet" type="button">End session</button></div>
+</header>
+<main id="delivery" aria-labelledby="title" data-state="initializing" data-code="pending" data-retryable="false" data-confirmed="false">
+  <h1 id="title">Deliver a file</h1>
+  <p id="intro">Once the owner approves, your file will go to the folder they choose.</p>
+  <section id="access" aria-labelledby="identity">
+    <h2 id="identity"><span>1</span>Share this temporary public key with the owner</h2>
+    <p>The owner uses this key to issue a pass. Keep this page open. Reloading creates a new key.</p>
+    <div class="copy">
+      <output id="public" aria-label="Temporary public key">Generating…</output>
+      <button id="copy" type="button" disabled>Copy</button>
+    </div>
+    <hr>
+    <h2><span>2</span><label for="ticket">Import your pass</label></h2>
+    <textarea id="ticket" rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="status"
+              placeholder="Paste the complete single-use pass"></textarea>
+    <div class="row">
+      <label class="picker" for="import">Import from file<input id="import" type="file"></label>
+      <button class="primary" id="apply" type="button" disabled>Verify pass</button>
+    </div>
+  </section>
+  <section id="upload" aria-labelledby="name" hidden>
+    <div class="row"><h2 id="name"></h2><span id="state" aria-live="polite"></span></div>
+    <dl>
+      <dt>Folder</dt><dd id="folder"></dd>
+      <dt>Access</dt><dd id="scope">Add one new file. No reading or overwriting.</dd>
+      <dt>Expires</dt><dd><time id="expires"></time></dd>
+    </dl>
+    <label class="picker field" id="drop" for="file">
+      <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+        <path d="M5 16v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3M12 16V3m-5 5 5-5 5 5"/>
+      </svg>
+      <b id="filename">Choose a file or drop it here</b><small id="filesize"></small>
+      <input id="file" type="file" aria-describedby="name folder scope expires">
+    </label>
+    <progress id="meter" aria-labelledby="filename" max="100" value="0" hidden></progress>
+    <div class="row"><button class="quiet" id="check" type="button">Check connection</button>
+      <button class="primary" id="send" type="button" disabled>Send file</button></div>
+    <section id="receipt" role="status" aria-labelledby="verified" hidden>
+      <h2 id="verified">Saved and verified</h2>
+      <b id="delivered"></b>
+      <p><data id="bytes"></data></p>
+      <p id="algorithm">File checksum · BLAKE2b-256</p><output id="digest" aria-labelledby="algorithm"></output>
+    </section>
+    <details>
+      <summary>How to revoke access</summary>
+      <p>Ask the owner to run this command on their admin computer. Revocation takes effect when the destination confirms. Ending this session clears your browser identity and keeps any files already delivered.</p>
+      <code id="revoke">custhub key revoke <span id="revoke-target"></span> <span id="task"></span></code>
+    </details>
+  </section>
+  <p role="status" id="status" aria-live="polite"></p>
+</main>
+</body>
+</html>

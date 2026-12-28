@@ -10,7 +10,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-typedef struct { char name[32], code[8], key[48], addr[64], via[96], status[128], ver[16], host[64], plat[24], os[64], model[64]; int relay, rec, link, link4, link6, linku, self, punch, nat, mapped; long age; char addr6[80], tp[64], up[64], alias[420], fv4[20], fv6[48]; int fused; } row_t;
+typedef struct { char name[32], code[8], key[48], addr[64], via[96], status[128], ver[16], host[64], plat[24], os[64], model[64]; int relay, rec, stale, no_shell, link, link4, link6, linku, self, punch, nat, mapped; long age; char addr6[80], tp[64], up[64], alias[420], fv4[20], fv6[48]; int fused; } row_t;
 typedef struct { char code[8], key[48], from[80], host[64], plat[24], ver[16]; } pend_t;
 
 static row_t RW[MAXM]; static int nrw;
@@ -89,14 +89,9 @@ static long ctl_get(const char *cmd, char *b, size_t cap)
 {
     G.quiet = 1;
     char la[4]; snprintf(la, sizeof la, "%s", lang_get()); if (!show) lang_set("en");
-    int fd = ctl_open_raw(tdir); lang_set(la);
-    if (fd < 0) return -1;
-    size_t l = strlen(cmd);
-    if (p_send(fd, cmd, l) != (long)l || p_send(fd, "\n", 1) != 1) { p_close(fd); return -1; }
-    size_t n = 0; long r;
-    while (n < cap - 1 && (r = p_recv(fd, b + n, cap - 1 - n)) > 0) n += (size_t)r;
-    p_close(fd); b[n] = 0;
-    return (long)n;
+    long n = ctl_req(tdir, cmd, b, cap);
+    lang_set(la);
+    return n;
 }
 
 /* Run custhub's own subcommands and capture stdout + stderr */
@@ -201,6 +196,8 @@ static void load_ls(void)
             if (c) sscanf(c + 6, "%127s", st);
             if (d) sscanf(d + 4, "%15[^(](%lds", vr, &age);
             r->rec = 1; r->age = age;
+            r->stale = strstr(ln, " offline=1") != NULL;
+            r->no_shell = strstr(ln, " shell=0") != NULL;
             r->relay = strstr(ln, " reachable ") != NULL;         /* Determine reachability from the peer's own report (self-check), not the member list */
             if (strcmp(ad, "-")) snprintf(r->addr, sizeof r->addr, "%s", ad);
             r->punch = strstr(ln, "punch=") != NULL;        /* Reported a punching endpoint (" Punching=" for TCP or " UDP punching=") */
@@ -288,7 +285,7 @@ static void set_info(row_t *r, const char *mi)
 }
 
 /* ---------- Draw ---------- */
-static int online(const row_t *r) { return r->self || r->link || (r->rec && r->age < 150 && strstr(r->status, ":up")); }
+static int online(const row_t *r) { return r->self || r->link || (r->rec && !r->stale); }
 
 /* Detail columns follow the same stops when Tab reveals the extra rows. */
 static int expanded;
@@ -529,7 +526,8 @@ static void draw(void)
     if (footer >= 2) {
         out("\x1b[%d;1H", rows - (footer >= 3) - bottom_rule);
         if (bottom_rule) rule();
-        hints(T(" ↑↓ select  Enter shell  e alias  f forwards  v passes  i install pass  r refresh  q quit"), cols);
+        if (sel < nrw && RW[sel].no_shell) hints(T(" ↑↓ select  Tab details  v passes  i install pass  r refresh  q quit"), cols);
+        else hints(T(" ↑↓ select  Enter shell  e alias  f forwards  v passes  i install pass  r refresh  q quit"), cols);
     }
     if (footer >= 3) {
         int w = disp_w(T("Language"));
@@ -673,6 +671,7 @@ static void act_shell(void)
 {
     if (sel >= nrw) return;
     row_t *r = &RW[sel];
+    if (r->no_shell) { set_msg(1, T("This device has no shell. Use a scoped pass.")); return; }
     if (r->self) { set_msg(1, T("this is the local machine")); return; }
     screen(0);
     printf(T("\x1b[2J\x1b[H── custhub sh %s (exit to return to the list) ──\n"), r->name); fflush(stdout);
@@ -845,6 +844,7 @@ static void act_sign(void)
 {
     if (sel >= nrw) { set_msg(1, T("select the target machine first")); return; }
     row_t *r = &RW[sel];
+    if (r->no_shell) { set_msg(0, "custhub key pass --to %s --grant read --path inbox", r->name); return; }
     char who[64] = "", svc[100] = "sh", hrs[16] = "2";
     char ask[200]; snprintf(ask, sizeof ask, T(" Pass for %s, given to (Enter = this machine, or a member name): "), r->name);
     if (!prompt(ask, who, sizeof who)) return;
@@ -882,6 +882,7 @@ static void act_new_client(void)
     if (ctl_get("LINE", b, sizeof b) <= 0 || !strchr(b, '\n')) { set_msg(1, T("the local daemon gave no join command (old version?)")); return; }
     char *line = strchr(b, '\n'); *line++ = 0;
     char *e = strchr(line, '\n'); if (e) *e = 0;
+    if (!*line) { set_msg(1, T("Use custhub join --seed custhub3.seed with a trusted file")); return; }
     osc52(line);
     snprintf(text, sizeof text,
              T("Join command (copied to the clipboard if the terminal supports it; otherwise copy it below):\n"

@@ -130,7 +130,7 @@ static void ctl_do(int qi)
     if (f >= 1 && !strcmp(cmd, "LOG")) {                 /* custhub log (this machine): LOG <line count> [keyword (encode spaces as %20)] */
         buf_t o = { 0 }; char key[160] = ""; size_t kl = 0;
         for (const char *c = f >= 3 ? b : ""; *c && kl < sizeof key - 1; c++) { if (c[0] == '%' && c[1] == '2' && (c[2] == '0' || c[2] == '5')) { key[kl++] = c[2] == '0' ? ' ' : '%'; c += 2; } else key[kl++] = *c; }
-        key[kl] = 0; log_tail(&o, f >= 2 ? atoi(a) : 100, key); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
+        key[kl] = 0; log_tail(&o, f >= 2 ? atoi(a) : LOG_DEFAULT_LINES, key); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
     }
     if (f >= 1 && !strcmp(cmd, "INV")) { buf_t o = { 0 }; inventory_text(&o, f >= 2 && !strcmp(a, "json")); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return; }
     if (f >= 1 && !strcmp(cmd, "NETCHECK")) { buf_t o = { 0 }; if (f >= 2 && !strcmp(a, "json")) netcheck_json(&o); else netcheck_text(&o); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return; }
@@ -151,8 +151,8 @@ static void ctl_do(int qi)
             d[dn] = 0;
             if (pass_store((const char *)d, (size_t)dn, slot, sizeof slot)) { add(&o, "ERR %s\n", slot); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return; }
             logf_("installed a pass from the local control port (%s)", slot);
-            pass_text(&o, (const char *)d, (size_t)dn);
-        } else pass_text(&o, NULL, 0);
+            pass_text(&o, (const char *)d, (size_t)dn, 0);
+        } else pass_text(&o, NULL, 0, f == 2 && !strcmp(a, "json"));
         put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
     }
     if (f >= 1 && !strcmp(cmd, "DNS")) { buf_t o = { 0 }; dns_text(&o); put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return; }
@@ -172,12 +172,31 @@ static void ctl_do(int qi)
         put_all(fd, o.p, o.len); buf_free(&o); p_close(fd); return;
     }
     uint8_t ed[32];
+    if (f == 3 && !strcmp(cmd, "REVOKE")) {
+        uint8_t proof[PASSMAX]; char req[48], why[96]; pass_t p;
+        char *data = strrchr(q->line, ' ') + 1;
+        long n = b64_decode(data, strlen(data), proof, sizeof proof);
+        if (n > 0 && !resolve(a, ed) && grant_id_ok(b) &&
+            !pass_parse((char *)proof, (size_t)n, G.master, &p, why, sizeof why) &&
+            !strcmp(p.svc, "revoke") && !strcmp(b, p.grant) &&
+            !pass_allows(&p, G.id.ed, ed, NULL, wall_ms() / 1000, why, sizeof why)) {
+            snprintf(req, sizeof req, "revoke:%s", p.grant);
+            if (!memcmp(ed, G.id.ed, 32)) {
+                if (!grant_mark_revoked(&p)) { put_str(fd, "OK\nREVOKED "); put_str(fd, p.grant); put_str(fd, "\n"); }
+                p_close(fd); return;
+            }
+            if (!hop_open_proof(fd, ed, req, proof, (size_t)n)) return;
+        }
+        put_str(fd, T("ERR bad request\n")); p_close(fd); return;
+    }
     if (f == 3 && !strcmp(cmd, "CONNECT")) {
         int relayok = !strncmp(b, "relay+", 6);           /* Speed test: local flag for "test even via relay" (custhub bench --via-relay), never sent to the peer */
         if (relayok) memmove(b, b + 6, strlen(b + 6) + 1);
         int port = atoi(b);
         char req[160];
-        if (!strcmp(b, "sh")) snprintf(req, sizeof req, "sh");
+        int scoped = grant_req(b) && strncmp(b, "revoke:", 7);
+        if (scoped) snprintf(req, sizeof req, "%s", b);
+        else if (!strcmp(b, "sh")) snprintf(req, sizeof req, "sh");
         else if (!strncmp(b, "bench:", 6) || !strcmp(b, "file") || !strncmp(b, "info:", 5) || !strncmp(b, "lanid:", 6)) snprintf(req, sizeof req, "%s", b);
         else snprintf(req, sizeof req, "port:%d", port);
         if (resolve(a, ed)) { put_str(fd, "ERR "); put_str(fd, member_miss(a)); put_str(fd, "\n"); p_close(fd); return; }
@@ -186,13 +205,21 @@ static void ctl_do(int qi)
             snprintf(m, sizeof m, T("ERR no direct link to %s now (only through a relay): the result would be the relay's bandwidth and use its uplink; wait for a direct link with custhub wait %s direct, or add --via-relay to test anyway\n"), a, a);
             put_str(fd, m); p_close(fd); return;
         }
-        const char *need = !strncmp(b, "bench:", 6) ? "bench" : !strcmp(b, "file") ? "file" : !strncmp(b, "info:", 5) ? "info" : !strncmp(b, "lanid:", 6) ? "lanid" : NULL;
+        const char *need = scoped ? "grants" : !strncmp(b, "bench:", 6) ? "bench" : !strcmp(b, "file") ? "file" : !strncmp(b, "info:", 5) ? "info" : !strncmp(b, "lanid:", 6) ? "lanid" : NULL;
+        if (!strcmp(b, "sh") && has_feat(ed, "leaf")) need = "sh";
+        /* Check the exact local grant on each attempt, even while a peer sleeps.
+         * The destination checks it again before doing any work. */
+        char proof[PASSMAX], reason[160];
+        int len = scoped ? pass_load(ed, req, proof, sizeof proof, reason, sizeof reason) : 0;
+        if (scoped && (!len || !peer_online(ed, rec_by_ed(ed)))) {
+            put_str(fd, "ERR "); put_str(fd, len ? N_("offline") : reason); put_str(fd, "\n"); p_close(fd); return;
+        }
         if (need && !has_feat(ed, need)) {               /* Peer doesn't advertise this feature: explain immediately and skip the attempt */
             rec_t *r = rec_by_ed(ed); char m[200];
             snprintf(m, sizeof m, T("ERR the remote version (%s) does not support %s yet, try again after it upgrades itself\n"), r && r->ver[0] ? r->ver : T("unknown"), need);
             put_str(fd, m); p_close(fd); return;
         }
-        if ((strcmp(b, "sh") && strcmp(b, "file") && strncmp(b, "bench:", 6) && strncmp(b, "info:", 5) && strncmp(b, "lanid:", 6) && (port <= 0 || port > 65535)) || hop_open_local(fd, ed, req)) { put_str(fd, T("ERR bad arguments or too many streams\n")); p_close(fd); }
+        if ((!scoped && strcmp(b, "sh") && strcmp(b, "file") && strncmp(b, "bench:", 6) && strncmp(b, "info:", 5) && strncmp(b, "lanid:", 6) && (port <= 0 || port > 65535)) || hop_open_proof(fd, ed, req, proof, (size_t)len)) { put_str(fd, T("ERR bad arguments or too many streams\n")); p_close(fd); }
         return;
     }
     put_str(fd, T("ERR unknown command\n"));
@@ -215,7 +242,7 @@ static void add(buf_t *o, const char *fmt, ...)
 
 /* Universal one-line join command (Windows from Win7 onward: Win+R / cmd / PowerShell, triggers UAC; Mac / Linux: terminal), with the download source on the first line for users
  * Address: an online machine running the latest version (at least 0.3.11, with read-only HTTP), including this machine; first consider only those that passed the loopback self-test (qual.c: reachable from inside and outside the LAN),
- *       falling back to those tested successfully only from outside if none qualify (machines on the same LAN may fail to connect, noted on the first line); otherwise fall back to GitHub (unavailable on Win7) */
+ *       falling back to those tested successfully only from outside if none qualify (machines on the same LAN may fail to connect, noted on the first line); otherwise use only the configured repository or return no command */
 void join_line(char *out, size_t cap)
 {
     const char *best = NULL, *bv = "0.3.11", *who = ""; char self[80] = "";
@@ -225,12 +252,12 @@ void join_line(char *out, size_t cap)
     for (int six = 0; six < 2 && !best; six++) {        /* Prefer IPv4 addresses (new machines likely have only IPv4); use IPv6 only if none are available */
         const char *ma = six ? relay_addr6() : G.r4 ? relay_addr() : "";
         if (strict && !(six ? G.hp6 : G.hp4)) ma = "";
-        if (ma[0] && strcmp(ma, "-") && ver_cmp(CH_VERSION, bv) >= 0) { snprintf(self, sizeof self, "%s", ma); best = self; bv = CH_VERSION; who = me ? me->name : T("this machine"); }
+        if (ma[0] && strcmp(ma, "-") && rel_installer() && ver_cmp(CH_VERSION, bv) >= 0) { snprintf(self, sizeof self, "%s", ma); best = self; bv = CH_VERSION; who = me ? me->name : T("this machine"); }
         for (int i = 0; i < G.nr; i++) {
             rec_t *r = &G.r[i];
             const char *a = six ? (r->addr6[0] == '[' ? r->addr6 : "") : (r->relay && addr_fam(r->addr) == 4 ? r->addr : "");
             member_t *m = member_by_ed(r->ed);
-            if (!a[0] || !strcmp(a, "-") || now - r->rx_ms > 180000 || !m) continue;
+            if (!a[0] || !strcmp(a, "-") || now - r->rx_ms > 180000 || !m || has_feat(r->ed, "nojoin")) continue;
             if (strict && !strchr(r->hp, six ? '6' : '4')) continue;
             if (ver_cmp(r->ver, bv) > 0 || (!best && ver_cmp(r->ver, bv) >= 0)) { best = a; bv = r->ver; who = m->name; }
         }
@@ -241,7 +268,8 @@ void join_line(char *out, size_t cap)
                  best, who, hp ? T("works from inside and outside the LAN") : T("works from outside only: machines on the same LAN cannot use this command"), best, best);
         return;
     }
-    char u[200]; snprintf(u, sizeof u, "https://github.com/%s/releases/latest/download", G.github[0] ? G.github : "Zichao-xu/custhub");
+    if (!G.github[0]) { snprintf(out, cap, "\n"); return; }
+    char u[200]; snprintf(u, sizeof u, "https://github.com/%s/releases/latest/download", G.github);
     snprintf(out, cap, "-\npowershell -c \"start powershell -verb runas -args 'irm https://ghfast.top/%s/custhub3-join.ps1|iex;pause'\"; curl -fsSL %s/custhub3-join.sh|sh\n", u, u);
 }
 
@@ -294,7 +322,8 @@ int targets_resolve(const char *expr, char *out, size_t cap)
             if (grp) {
                 if (!memcmp(m->ed, G.id.ed, 32)) continue;
                 rec_t *r = rec_by_ed(m->ed);
-                int online = conn_by_peer(m->ed) >= 0 || (r && now_ms() - r->rx_ms < 150000);
+                if (has_feat(m->ed, "leaf") && !has_feat(m->ed, "sh")) continue;
+                int online = peer_online(m->ed, r);
                 const char *plat = r ? r->info : "";
                 if (!strcmp(t, "@all")) ;
                 else if (!strcmp(t, "@online")) { if (!online) continue; }
@@ -339,7 +368,7 @@ void inventory_text(buf_t *o, int json)
         const char *ver = self ? CH_VERSION : r ? r->ver : "";
         int c = self ? -1 : conn_by_peer(m->ed);
         long age = r ? (long)((now - r->rx_ms) / 1000) : -1;
-        int online = self || c >= 0 || (r && age < 150);
+        int online = self || peer_online(m->ed, r);
         int v4 = self ? my_v4() : r && r->relay && addr_fam(r->addr) == 4 ? (r->mapped ? 2 : 1) : 0, v6 = self ? G.r6 : r && r->addr6[0] == '[';
         int punch = self ? (G.punch[0] || G.upunch[0]) : r && (r->punch[0] || r->upunch[0]);
         const char *addr = self ? (G.r4 ? relay_addr() : G.r4m ? G.map_addr : "") : r && r->relay ? r->addr : "";
@@ -394,13 +423,23 @@ void ping_text(buf_t *o, const uint8_t ed[32])
 static const char *kind_json(const conn_t *c) { return c->udp ? "udp" : c->fam == 6 ? "tcp6" : "tcp4"; }
 
 /* netcheck --json: English field names, original status descriptions (in Chinese) kept in *_state for users */
-void netcheck_json(buf_t *o)
+static void netcheck_report(buf_t *o, int scoped)
 {
     char ips[16][48], tp[200], up[200], v6[64]; int ni = p_local_ipv4s(ips, 16);
     add(o, "{\"name\":"); json_str(o, G.name);
     add(o, ",\"capability\":\"%s\",\"local_addrs\":[", cap_of(my_v4(), G.r6, G.punch[0] || G.upunch[0], 1));
     for (int k = 0; k < ni; k++) { if (k) add(o, ","); json_str(o, ips[k]); }
-    add(o, "],\"tcp_in\":{\"ok\":%s,\"addr\":", G.r4 ? "true" : "false"); json_str(o, G.r4 ? relay_addr() : "");
+    add(o, "],\"tcp_in\":{\"ok\":%s", G.r4 ? "true" : "false");
+    if (scoped) {
+        /* A browser only sees this target. Omit peers and free-form states
+         * that can contain other members' names or endpoints. */
+        add(o, "},\"udp_in\":{\"ok\":%s},\"ipv6\":{\"ok\":%s},\"nat\":{\"type\":\"%s\"}",
+            G.uin_ok ? "true" : "false", G.r6 ? "true" : "false", nat_code(G.nat));
+        add(o, ",\"platform\":"); json_str(o, p_plat());
+        add(o, ",\"version\":"); json_str(o, CH_VERSION);
+        add(o, "}\n"); return;
+    }
+    add(o, ",\"addr\":"); json_str(o, G.r4 ? relay_addr() : "");
     add(o, ",\"state\":"); json_str(o, G.port_state);
     add(o, "},\"udp_in\":{\"ok\":%s,\"state\":", G.uin_ok ? "true" : "false"); json_str(o, G.uin_state);
     add(o, "},\"hairpin\":{\"v4\":%s,\"v6\":%s,\"state\":", G.hp4 && G.r4 ? "true" : "false", G.hp6 && G.r6 ? "true" : "false"); json_str(o, G.hp_state);
@@ -425,6 +464,9 @@ void netcheck_json(buf_t *o)
     }
     add(o, "]}\n");
 }
+
+void netcheck_json(buf_t *o) { netcheck_report(o, 0); }
+void netcheck_scoped_json(buf_t *o) { netcheck_report(o, 1); }
 
 void ping_json(buf_t *o, const uint8_t ed[32])
 {
@@ -507,6 +549,8 @@ void ls_text(buf_t *o, int local)
         if (r->upunch[0]) { o->len--; add(o, T(" udppunch=%s\n"), r->upunch); }
         if (r->nat) { o->len--; add(o, " NAT=%s\n", nat_code(r->nat)); }
         if (r->mapped) { o->len--; add(o, T(" mapped\n")); }
+        if (!peer_online(r->ed, r)) { o->len--; add(o, " offline=1\n"); }
+        if (has_feat(r->ed, "leaf") && !has_feat(r->ed, "sh")) { o->len--; add(o, " shell=0\n"); }
     }
     int hdr = 0;
     for (int t = 0; local && t < G.trust.n; t++) {
@@ -550,6 +594,19 @@ int ctl_open_raw(const char *dir)
     return fd;
 }
 
+long ctl_req(const char *dir, const char *line, char *out, size_t cap)   /* Send one message to this machine's node and collect all replies */
+{
+    int fd = ctl_open_raw(dir);
+    if (fd < 0) return -1;
+    size_t l = strlen(line);
+    if (p_send(fd, line, l) != (long)l || p_send(fd, "\n", 1) != 1) { p_close(fd); return -1; }
+    size_t n = 0; long r;
+    while (n < cap - 1 && (r = p_recv(fd, out + n, cap - 1 - n)) > 0) n += (size_t)r;
+    p_close(fd);
+    out[n] = 0;
+    return (long)n;
+}
+
 int cmd_ctl(const char *dir, const char *line)    /* Send a one-line command and print the reply (for administration scripts) */
 {
     int fd = ctl_open_raw(dir);
@@ -587,15 +644,39 @@ static void say_alias(const char *dir, const char *target)
 
 int ctl_open(const char *dir, const char *target, const char *req)
 {
+    return ctl_open_detail(dir, target, req, 0, NULL, 0);
+}
+
+int ctl_open_detail(const char *dir, const char *target, const char *req, int64_t deadline, char *why, size_t cap)
+{
+    if (why) snprintf(why, cap, N_("cannot connect"));
     say_alias(dir, target);
     int fd = ctl_open_raw(dir);
     if (fd < 0) return -1;
-    char l[160]; int n = snprintf(l, sizeof l, "CONNECT %s %s\n", target, req);
+    char l[256]; int n = snprintf(l, sizeof l, "CONNECT %s %s\n", target, req);
+    if (n < 0 || (size_t)n >= sizeof l) { p_close(fd); return -1; }
     if (p_send(fd, l, n) != n) { p_close(fd); return -1; }
     char resp[200]; size_t k = 0;
-    while (k < sizeof resp - 1) { long r = p_recv(fd, resp + k, 1); if (r <= 0) break; if (resp[k++] == '\n') break; }
+    while (k < sizeof resp - 1) {
+        if (deadline) {
+            int64_t left = deadline - now_ms();
+            pfd_t p = { fd, P_IN, 0 };
+            if (left <= 0 || p_poll(&p, 1, left > INT32_MAX ? INT32_MAX : (int)left) <= 0) {
+                if (why) snprintf(why, cap, N_("offline"));
+                p_close(fd); return -1;
+            }
+        }
+        long r = p_recv(fd, resp + k, 1);
+        if (r <= 0 || resp[k++] == '\n') break;
+    }
     resp[k] = 0;
-    if (strncmp(resp, "OK\n", 3)) { fprintf(stderr, "mesh %s: %s", strcmp(req, "sh") ? "connect" : "sh", k ? Tx(resp) : T("no answer from the daemon\n")); p_close(fd); return -1; }
+    if (strncmp(resp, "OK\n", 3)) {
+        if (why) {
+            resp[strcspn(resp, "\r\n")] = 0;
+            snprintf(why, cap, "%s", !strncmp(resp, "ERR ", 4) ? resp + 4 : N_("offline"));
+        } else fprintf(stderr, "mesh %s: %s", strcmp(req, "sh") ? "connect" : "sh", k ? Tx(resp) : T("no answer from the daemon\n"));
+        p_close(fd); return -1;
+    }
     return fd;
 }
 
@@ -625,11 +706,12 @@ int cmd_connect(const char *dir, const char *target, const char *port)
 }
 
 /* Pass overview (custhub pass): one = the newly installed pass (show only that one), otherwise show all passes stored on this machine */
-void pass_text(buf_t *o, const char *one, size_t olen)
+void pass_text(buf_t *o, const char *one, size_t olen, int json)
 {
     static char t[PASSMAX + 1]; static pass_t P; char why[160], p[1300];
     int64_t now = wall_ms() / 1000; int shown = 0;
-    if (!one) add(o, T("Passes on this machine %s:\n"), G.name);
+    if (json) add(o, "[");
+    else if (!one) add(o, T("Passes on this machine %s:\n"), G.name);
     for (int k = one ? -1 : 0; k < (one ? 0 : PASSSLOTS); k++) {
         long n;
         if (k < 0) { n = (long)olen; memcpy(t, one, olen); t[olen] = 0; }
@@ -638,6 +720,23 @@ void pass_text(buf_t *o, const char *one, size_t olen)
             n = m_read(p, t, sizeof t);
         }
         if (n <= 0 || pass_parse(t, (size_t)n, G.master, &P, why, sizeof why)) continue;
+        if (json) {
+            /* Metadata only. A local time check never implies consent at the destination. */
+            add(o, "%s{\"targets\":[", shown++ ? "," : "");
+            if (P.to_all) json_str(o, "*");
+            else for (int i = 0; i < P.nto; i++) {
+                if (i) add(o, ",");
+                json_str(o, name_of(P.to[i]));
+            }
+            add(o, "],\"service\":"); json_str(o, P.svc);
+            add(o, ",\"grant\":"); json_str(o, P.grant);
+            add(o, ",\"action\":"); json_str(o, grant_mode(&P));
+            add(o, ",\"path\":"); json_str(o, P.dir);
+            add(o, ",\"from\":%lld,\"until\":", (long long)P.from);
+            if (P.until == PASSNEVER) add(o, "null"); else add(o, "%lld", (long long)P.until);
+            add(o, ",\"valid_local\":%s}", pass_allows(&P, G.id.ed, NULL, NULL, now, why, sizeof why) ? "false" : "true");
+            continue;
+        }
         char tos[400] = ""; size_t tl = 0;
         if (P.to_all) snprintf(tos, sizeof tos, T("all machines"));
         else for (int i = 0; i < P.nto && tl < sizeof tos - 40; i++) tl += (size_t)snprintf(tos + tl, sizeof tos - tl, "%s%s", i ? "," : "", name_of(P.to[i]));
@@ -650,8 +749,11 @@ void pass_text(buf_t *o, const char *one, size_t olen)
         add(o, T("%saccess to %s, services %s, %s\n"), one ? T("Installed: ") : "  ", tos, P.svc, st);
         if (P.cmd[0]) add(o, T("%s  shell may only run: %s\n"), one ? "" : "  ", P.cmd);
         if (P.dir[0]) add(o, T("%s  files only in: %s\n"), one ? "" : "  ", P.dir);
+        if (P.grant[0]) add(o, "  --grant %s (%s)\n", P.grant, grant_mode(&P));
+        if (one && P.grant[0]) return;
         if (one) { add(o, T("You can now run: custhub sh %s\n"), P.to_all ? T("<machine>") : name_of(P.to[0])); return; }
         shown++;
     }
-    if (!shown) add(o, T("  (none) Ask the administrator to sign one: custhub key pass --for %s --to <machine>\n"), G.name);
+    if (json) add(o, "]\n");
+    else if (!shown) add(o, T("  (none) Ask the administrator to sign one: custhub key pass --for %s --to <machine>\n"), G.name);
 }

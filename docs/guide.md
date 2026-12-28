@@ -12,6 +12,8 @@ custhub ls                                           # Who's on the network and 
 custhub inventory [--json]                           # all machines: OS, model, version, capabilities, and link from here (reads position records without connecting to the machines)
 ```
 
+`inventory --json` lists each machine's supported operations in the signed `features` field. Look for `file.read`, `file.write`, `file.list`, `info.read`, `photos.read`, `photos.write`, `device.status` and `compute.hash`. These labels grant no access. [Scoped passes](#scoped-passes) require the target to advertise `grants`.
+
 ### Aliases (office-pc, box, remote-host, ...)
 
 ```sh
@@ -72,6 +74,74 @@ custhub pull local-path A-2 remote-file              # If the local path is a di
 
 The local path always comes first, followed by the remote machine and path. A pass with either `file` or `sh` works. Paths containing Chinese characters and spaces are supported. Once the transfer completes, custhub verifies the entire file using BLAKE2b and discards it if the hashes don't match. If the connection drops mid-transfer, custhub automatically reconnects within the same invocation and resumes from the point the receiver reached (it gives up only after 6 consecutive attempts with no progress; `reconnects` in the `--json` output is the number of reconnection attempts). Even after custhub gives up, running the same command again resumes the transfer (the partial file is saved as `destination.<first 8 characters of the hash>.custhub-part`). Transfers are limited to one file at a time.
 
+### Scoped passes
+
+To share an existing folder on `nas` with the admin computer for one hour, run the first two commands. Use the printed grant ID in place of `GRANT_ID`. `capabilities` asks the target which operation the pass allows and when it expires.
+
+```sh
+custhub key unlock
+custhub key pass --to nas --path /srv/inbox --grant rw --hours 1
+custhub capabilities nas GRANT_ID
+custhub send note.txt nas note.txt --grant GRANT_ID --wait 60
+custhub receipt nas GRANT_ID
+custhub pull copy.txt nas note.txt --grant GRANT_ID
+```
+
+- Choose `read`, `write`, `rw` (both) or `once` (one new file, no downloads or overwrites). Each grant covers one caller and one target. It expires after two hours by default. Permanent grants are disabled. To authorize another machine, add `--for alex` and have Alex run `custhub pass alex.pass`. A request with `--grant` uses only that pass.
+- `--wait` takes a positive whole number of seconds. Keep the command open. Only `send` and `pull` with `--grant` wait when the target is offline at the first connection. Access denials return immediately. Later interruptions follow the usual resume rules.
+- An upload uses the grant ID as its task ID by default. With `receipt`, `DONE` confirms delivery and gives the byte count and BLAKE2b-256 checksum. For `PENDING`, retry with the same task, contents and destination. A completed retry returns the saved receipt. If the result is unknown, check the destination before starting another task.
+- For a new upload on a reusable grant, add `--task TASK_ID` to `send` with a fresh ID of 32 lowercase hexadecimal digits. Check it with `custhub receipt nas GRANT_ID TASK_ID`.
+- To stop access, run `custhub key revoke nas GRANT_ID` on the admin computer. Wait for confirmation from the target. If it is offline, retry when it returns. Delivered files stay in place.
+
+### iPhone
+
+The [iPhone app](../ios/README.md) joins as its own node. Import a trusted `custhub3.seed`, then have the administrator verify the code and run `custhub key approve CODE phone`. Keep the app open. Going into the background pauses work. The phone offers no shell or port forwarding.
+
+Enable only the operations you need **before** signing passes. Turning sharing off stops access. Turning it back on or restarting the app requires fresh grants. For files, use `--to phone --path inbox` in the example above. The folder is **Files → On My iPhone → CustHub → Transfers**. Reading and writing have separate switches.
+
+```sh
+custhub key pass --to phone --svc status --grant read
+custhub device phone STATUS_ID
+custhub key pass --to phone --svc compute --grant hash
+custhub hash phone HASH_ID note.txt
+```
+
+Use the ID printed for each service. `device` reports battery and storage. `hash` needs both computation and file reading enabled. Give it one filename directly in `inbox`. The phone reads up to 64 KiB per turn and returns only the byte count and BLAKE2b-256 checksum. Hashing and file transfers share eight slots on the target. Disconnecting cancels the calculation.
+
+For Photos, `--svc photos --grant read` shares a copy of one image chosen on the phone. `--svc photos --grant write` only adds images. If an import is uncertain, check Photos before starting a new task.
+
+### Send one file from a browser
+
+Set up a [trusted HTTPS entry for visitors](../web/README.md). The visitor sends the page's temporary public key to the administrator over a trusted channel. Verify the key, replace `$BROWSER_PUBLIC` with it and choose the target and folder. For an iPhone, enable writing and use `--to phone --path inbox`.
+
+```sh
+custhub key pass --for "$BROWSER_PUBLIC" --to nas --svc drop --path /srv/inbox --grant once --hours 1 --out delivery.pass
+```
+
+Send `delivery.pass` to the visitor. They import it, check the target, folder and expiration, then send one file. Wait for the target's receipt even after the progress bar reaches 100%. Retry with the same file on the same page. Refreshing or closing the page requires a new pass.
+
+### Web device console
+
+Start the [web entry](../web/README.md#device-console) with `--console`. The home page still handles one delivery. Open `/console` on a phone or computer and send that tab's temporary public key to the owner. The owner chooses which of these passes to issue.
+
+```sh
+custhub key pass --for "$BROWSER_PUBLIC" --to nas --svc file --path /srv/shared --grant read --hours 1 --out files.pass
+custhub key pass --for "$BROWSER_PUBLIC" --to nas --svc info --grant read --hours 1 --out info.pass
+custhub key pass --for "$BROWSER_PUBLIC" --to phone --svc status --grant read --hours 1 --out phone.pass
+```
+
+Import multiple passes in one tab and switch devices. Opening a service checks access with the destination. Browse regular files directly inside the shared folder, choose a name, fetch it and save the verified copy locally. On older targets enter the file name manually. Use `rw` for transfers in both directions. Writes replace a file of the same name. Diagnostics show that device's network details, event times and event types.
+
+For an iPhone destination keep the app open and enable the relevant actions. Use `inbox` for files. Grant photos and checksums separately as above. Removing a pass clears it from this tab. To revoke access, run `custhub key revoke NAME GRANT_ID` and wait for the destination's confirmation. A reload, tab close or session end requires fresh passes.
+
+The CLI and assistants can use their own local grants as follows. Pass the returned `data.next` after the file grant ID for the next page. Stop at `null`. Restart from the first page if the folder changes.
+
+```sh
+custhub files nas FILE_ID --json
+custhub netcheck nas --grant INFO_ID --json
+custhub log nas --grant INFO_ID --json
+```
+
 ### Check status, test speed, and troubleshoot
 
 ```sh
@@ -105,11 +175,81 @@ Run `custhub` to see the machine list (online status, version, capabilities, dir
 
 ### For AI agents
 
-The instructions are in `skills/custhub/SKILL.md` (in Claude Code skill format, but other AI agents can read them too). Start with `inventory --json` to get an overview, use `exec` instead of sending keystrokes to the terminal, and ask a human to sign a pass if access is denied.
+**Prefer stdio wherever the agent can run CustHub.** The same setup works on a local computer or a cloud host you control. [Join the host](#joining-the-network-in-detail) as a regular member and keep its node running. Use `custhub pass --json` to find the agent's installed [scoped passes](#scoped-passes). Replace the executable path and `GRANT_ID` below. Repeat `--grant ID` for each additional pass. No device is exposed by default. Add `--dir DIR` for a custom node directory.
+
+```json
+{"mcpServers":{"custhub":{"command":"/absolute/path/to/custhub","args":["mcp","--grant","GRANT_ID"]}}}
+```
+
+No browser, public MCP port or fixed domain is needed. The agent names the device. The local node verifies membership, discovers addresses and selects direct links or relays. A path change preserves the caller, grant and task. Targets check each operation. MCP cannot execute arbitrary commands, sign passes or manage membership. One process handles calls in order, so a slow device can delay other calls to that process.
+
+**HTTP clients on the same host** can connect to `http://127.0.0.1:8081/mcp` if they share the node's loopback interface. A container or hosted platform has its own loopback. This example creates a temporary token. For long-term use, store it in a private directory.
+
+```sh
+umask 077
+token_file=$(mktemp)
+openssl rand -hex 32 >"$token_file"
+custhub mcp --grant GRANT_ID --http 8081 --token-file "$token_file"
+```
+
+Set `Authorization: Bearer …` using the file contents in the client's secret settings. Keep tokens out of URLs, chat and logs. Give each agent its own grants and token. Restart the MCP process after rotating its token. For clients that require a public URL, see [optional HTTPS access](#cloud-entry-failover).
+
+**Call the requested tool directly** when you know the target. For example, call `list_files` with `{"device":"nas"}`. Use `list_devices` to discover local scopes and transfer limits. Specify `grant` when more than one grant matches or when accessing photos. Use `check_access` only for a separate live check. Verify the operation's `ok`, `code` and receipt.
+
+- `get_file` and `send_file` take a single filename and use `content_base64`. The default raw byte limit is one protocol message (65,535 bytes). Set `--max-bytes N` up to 32 MiB, the existing outbound buffer budget. Request `selected.jpg` for the selected photo. The CLI can stream larger files.
+- Save a fresh 32-character lowercase hex `task` before uploading. A single-use drop may omit it. Use `get_receipt` with the original task. Retry with identical task, name and bytes. Never create a replacement task for an uncertain delivery.
+- `device_status`, `file_checksum`, `network_status` and `recent_events` use their respective grants. See the [agent guide](../skills/custhub/SKILL.md) for results and CLI usage.
+
+#### Cloud entry failover
+
+**Optional for clients that require a remote URL.** The client needs Streamable HTTP and a custom Bearer token. Append `--origin https://tools.example.org` to the HTTP command above. This client depends on the hostname and certificate. Losing the domain can disable both entries. Other members operate independently.
+
+On the node holding the grants, configure a trusted HTTPS reverse proxy to forward `https://tools.example.org/mcp` to `http://127.0.0.1:8081/mcp` over HTTP/1.1 with Content-Length. Preserve Host, Authorization and any Origin header. Both the TLS terminator and the executing node can see the content. There is no built-in OAuth flow.
+
+Configure the client once with `https://tools.example.org/mcp`. In this example, `east` and `west` are publicly reachable members. The agent already has grants on `caller`. Substitute your own names, domain, addresses and ports.
+
+1. On `caller`, run the MCP command above. Use the [HAProxy 2.6 example](mcp-origin.cfg) to terminate TLS on `127.0.0.1:8443` and forward to `127.0.0.1:8081`. Store a valid certificate chain and key in a PEM file readable only by the proxy. Run `custhub expose 8443`. Keep the plaintext MCP listener and control port private.
+2. On an unlocked admin computer, issue a separate port pass for each entry. These examples expire after two hours. Choose an appropriate duration and renew before expiry. Deliver each pass only to its intended entry.
+
+   ```sh
+   custhub key pass --for east --to caller --svc port:8443 --hours 2 --out east.pass
+   custhub key pass --for west --to caller --svc port:8443 --hours 2 --out west.pass
+   ```
+
+3. On each entry install its own pass and bind an address assigned to that machine. Allow incoming traffic through the firewall and set up any necessary public port mapping. The addresses below are documentation examples.
+
+   ```sh
+   # east
+   custhub pass east.pass
+   custhub forward 192.0.2.11:443 caller 8443
+   # west
+   custhub pass west.pass
+   custhub forward 192.0.2.12:443 caller 8443
+   ```
+
+**Choose one way to reach the entries**
+
+- **DNS with per-address health checks.** Point A or AAAA records for one hostname at both entries. Configure your DNS provider to probe each address over HTTPS, supplying the hostname in SNI and Host, validating the certificate and requiring HTTP 200 for `GET /ready`. Withdraw unhealthy addresses and restore them when ready. Probes need no bearer token. With static records alone, failover depends on the client trying another address. DNS cache, TTL and connect timeouts affect recovery.
+- **Existing highly available load balancer.** For clients that pin a single IP, use the [primary and backup configuration](mcp-ingress.cfg) on your existing highly available TCP load balancer. Point DNS at its service address and configure the two entry addresses directly as backends. It checks the full HTTPS path and passes TCP through. Adding a single required proxy would introduce a failure point.
+
+**What switches.** Entries carry encrypted TLS traffic. They need no device grants, TLS private key or client token. CustHub uses existing signed position records, direct links and relays to reach `caller` and the target. Ordinary relays never become public entries automatically. To verify failover, stop an entry and call `network_status` or `list_files` through the unchanged URL. The samples check every second and mark a backend down after two consecutive failures. DNS probe schedules depend on your provider.
+
+**Recovery.** `/ready` reflects the proxy's latest check for the local MCP authentication challenge (401). It cannot confirm target availability or authorization. Both routes for this identity depend on `caller` being online. Other nodes and agents operate independently. Only new connections switch. If an upload loses its reply, call `get_receipt` with the original grant and task and verify size and digest. Never retry a write with a different grant or switch entries to bypass a denial or revocation.
 
 ## Joining the network in detail
 
-**Install from GitHub.** Ask the administrator for the release repository and replace `<owner>/<repo>` with its owner and name.
+**Join from a trusted file.** Run the first command on an existing member. Deliver `custhub3.seed` and the binary for the new machine through a trusted channel. Run the second command on the new machine. If you have no members yet, see [initial setup](#setting-up-the-network-for-the-first-time).
+
+```sh
+custhub key seed --github - --dns - --out custhub3.seed
+custhub join --seed custhub3.seed
+```
+
+The file contains the master public key, signed membership list and known address hints. Verify the master public key with the administrator on first use. A new device needs at least one working way to contact a member. The administrator verifies and approves its join code as usual. When no suitable download peer or configured release repository is available, `custhub line` and the terminal's `n` action suggest this method.
+
+Omitting `--github` and `--dns` inherits the current node's settings. Use `-` to omit either field on export. A rejoin preserves manually configured DNS fallback settings. The public DHT is a separate, optional discovery path. Set `CUSTHUB_DHT_OFF=1` on the node process to disable it.
+
+**Optional install from GitHub.** Ask the administrator for the release repository and replace `<owner>/<repo>` with its owner and name.
 
 ```sh
 curl -fsSL https://github.com/<owner>/<repo>/releases/latest/download/custhub3-join.sh | sh          # Linux / OpenWrt / macOS
@@ -121,13 +261,13 @@ irm https://github.com/<owner>/<repo>/releases/latest/download/custhub3-join.ps1
 
 After installation, a **join code** (such as `R44-CQP`) appears on the screen. Give it to the administrator.
 
-**Installing from a machine on the network (works on Win7 too)**: The administrator runs `custhub line` (or presses `n` in the interface) to get a one-line command that uses the address of a machine on the network **reachable from both inside and outside the LAN**. Each reachable machine periodically fetches the join script from its own public address (a loopback self-test; see `custhub netcheck` for the results). Other machines test whether they can connect from outside the LAN. The self-test checks whether the address also works from inside the LAN. If the router does not support NAT loopback (hairpinning) or has it disabled, new machines on the same LAN cannot reach the machine at its public address, so custhub leaves it out of the join command. Only if no machine passes the self-test does custhub fall back to one that works from outside only. The first line warns that machines on the same LAN cannot use this command:
+**Installing from a machine on the network (works on Win7 too)**: The administrator runs `custhub line` (or presses `n` in the interface) to get a one-line command that uses the address of a machine on the network **reachable from both inside and outside the LAN**. Nodes that report missing installer files are skipped. Each reachable machine periodically fetches the join script from its own public address (a loopback self-test; see `custhub netcheck` for the results). Other machines test whether they can connect from outside the LAN. The self-test checks whether the address also works from inside the LAN. If the router does not support NAT loopback (hairpinning) or has it disabled, new machines on the same LAN cannot reach the machine at its public address, so custhub leaves it out of the join command. Only if no machine passes the self-test does custhub fall back to one that works from outside only. The first line warns that machines on the same LAN cannot use this command:
 
 ```
 powershell -c "start powershell -verb runas -args '-NoExit -c iex(New-Object Net.WebClient).DownloadString(''http://IP:8444/ps1'')'"; curl -fsSL http://IP:8444/sh|sh
 ```
 
-On Windows, paste the command into Win+R / cmd / PowerShell (a UAC prompt appears). On Mac / Linux, paste it into a terminal. Every machine can provide all artifacts from the latest release (binaries for all platforms, join scripts, and source code, with a manifest signed by the master key; anything it does not have, it passes on from another member, or points to GitHub if no member has it). It serves them over read-only HTTP on its listening port using the same paths as the GitHub Release. This lets machines install custhub even if they cannot reach GitHub over HTTPS. Note that plain HTTP does not protect against tampering in transit. The join script checks the binary's sha512 hash against the manifest, but the script itself is not verified.
+On Windows, paste the command into Win+R / cmd / PowerShell (a UAC prompt appears). On Mac / Linux, paste it into a terminal. Every machine can provide all artifacts from the latest release (binaries for all platforms, join scripts, and source code, with a manifest signed by the master key; anything it does not have, it passes on from another member, or uses a configured release source if no member has it). It serves them over read-only HTTP on its listening port using the same paths as the GitHub Release. This lets machines install custhub even if they cannot reach GitHub over HTTPS. Note that plain HTTP does not protect against tampering in transit. The join script checks the binary's sha512 hash against the manifest, but the script itself is not verified.
 
 **What gets installed**: The join script downloads the binary for this platform (using a mirror if GitHub is unreachable), checks its sha512 hash against the release manifest, installs it in a system directory, registers it as a system service, and checks in with the network. The `custhub` command is added to PATH (Linux / macOS `/usr/local/bin`, OpenWrt `/usr/bin`, user mode `~/.local/bin`; on Windows, the installation directory is added to the system PATH).
 
@@ -142,7 +282,7 @@ On Windows, paste the command into Win+R / cmd / PowerShell (a UAC prompt appear
 On your own computer, install custhub in **user mode** (installs in `~/.custhub`, runs from your own login items, no root required):
 
 ```sh
-custhub join --user --github <owner>/<repo>
+custhub join --user --seed custhub3.seed
 ```
 
 ```sh
@@ -163,7 +303,7 @@ custhub line                                         # One-line join command for
 2. The administrator runs `custhub key approve <join code> alex`, then `custhub key pass --for alex --to web1,web2 --hours 8`, and sends the resulting `alex.pass` file to the engineer.
 3. The engineer runs `custhub pass alex.pass`, then `custhub sh web1`. Running `custhub pass` without arguments lists the passes on this machine and the time remaining on each.
 
-Services available in a pass: `sh` (terminal access, command execution, speed tests), `file` (file transfers), `info` (read-only access to network status and logs), and `port:N` (access to a port on this machine). `sh` includes `file` and `info`. Passes default to 2 hours, with no upper limit on duration (`--hours 0` = permanent).
+Standard passes support `sh` (terminal access, command execution, speed tests), `file` (file transfers), `info` (read-only access to network status and logs), and `port:N` (access to a port on this machine). `sh` includes `file` and `info`. They default to 2 hours. Use `--hours 0` for permanent access or [issue a scoped pass](#scoped-passes) for access you can revoke.
 
 **Restricting access** (for people who don't need full access):
 
@@ -186,9 +326,9 @@ Restricted passes contain additional `cmd` / `dir` lines. Older versions don't r
    ```
    ```sh
    custhub key sign-trust content --master "ssh-ed25519 AAAA…" --out trust
-   custhub key seed --trust trust --master "ssh-ed25519 AAAA…" --github <owner>/<repo> --out custhub3.seed
+   custhub key seed --trust trust --master "ssh-ed25519 AAAA…" --out custhub3.seed
    ```
-4. Publish a release (see “Development”), then join the seed machines and the admin computer to the network as usual. Allow both TCP and UDP on port 8444 in the firewall / security group for each seed machine.
+4. Deliver the seed to the machines that generated the keys. Run `custhub join --seed custhub3.seed` on seed machines and `custhub join --user --seed custhub3.seed` on the admin computer. Keep the original node directories. Allow TCP and UDP port 8444 on the seed machines. Add `--github <owner>/<repo>` to the seed generation command only if you want to use that repository for releases.
 
 Addresses in the member list are used only during initial network setup (the legacy syntax `relay <name> <public-key> <address>` is still supported). After that, the member list determines membership only. Each update to the member list automatically removes these addresses.
 
@@ -197,23 +337,30 @@ Addresses in the member list are used only during initial network setup (the leg
 ### Finding peers: reachability, the address book, and seeds
 
 - **Reachability** is determined by each machine independently. Once it passes a connect-back test and completes the observation period (5 minutes by default, with a connect-back test every minute and the timer resetting on any failure), it declares itself reachable in its **position record**. When UPnP is available, it automatically opens a port on the router. If multiple machines on the same LAN need port 8444, they automatically try successive ports to avoid conflicts.
-- **Address book** (`peers` in the node directory): Each machine records the reachable addresses it has seen and uses them to find peers after a restart. Machines that were reachable before a restart skip the observation period. If a machine restarts during the observation period (for example, during an upgrade), it resumes where it left off (`obs`).
-- **Seed**: Seeds distributed to new machines include reachable addresses from the address book (`hint` lines). Once a new machine joins, it saves these addresses in its own address book. Incorrect addresses are harmless because public keys are verified during the handshake. If a machine cannot connect to any peer for more than 1 minute, it automatically fetches the latest `custhub3.seed` from the publication source.
-- Being reachable serves just one purpose: allowing new machines to find a node when they first contact the network. Every node can provide other forms of assistance (relaying traffic, checking mappings, handling check-ins, and accepting guests).
+- **Address book** (`peers` in the node directory): On restart, the node loads addresses for current members. It keeps the last well-formed address for each public key and address family. Removed members no longer occupy dial slots. Machines that were reachable before a restart skip the observation period. If a machine restarts during the observation period (for example, during an upgrade), it resumes where it left off (`obs`).
+- **Seeds** include reachable addresses from the address book (`hint` lines). Joining machines save these addresses locally and verify each peer's public key during the handshake. Reachable entries help new and returning machines find the network. Other nodes can also relay traffic, check mappings, handle check-ins and accept guests.
+
+### Reconnecting after a network split
+
+A node with no links starts looking up members in rotation after one minute by default. A regular node with working links can also look for a missing group. It checks verified position records for two previously connected peers whose updates stopped around the same time. At least one must advertise a reachable entry in its last position. Either peer's signed position can confirm the previous link, even if one neighbor list was too short to name every peer. Both must be quiet for the full interval. A single sleeping peer or a single forwarded record for a peer never seen directly is insufficient. `CUSTHUB_MESH_LONELY_S` sets the waiting time in seconds for both cases.
+
+Nodes with the same view take turns in signed member list order. They try one missing entry every 20 seconds, doubling the interval after a full pass up to 45 minutes. Each node decides independently, so different views can lead to overlapping attempts. A node uses the DHT if enabled, DNS TXT if configured and `custhub3.seed` from a configured release source. No designated coordinator or fixed domain is required. Fallback replies cannot overwrite a connected peer's address or a fresh signed position. Once a link succeeds, normal position exchange and direct or relay routing resume. Probes for that group stop as updates return.
+
+The waiting time is a threshold for starting recovery. Simultaneous shutdowns can also trigger a probe. A cold start, missing evidence of a previous link, no usable new addresses, or a continuing physical outage can prevent recovery. A node may lack a usable discovery source on its turn, delaying a lookup for several rounds. If both groups restart on new addresses and reconnect locally first, neither may start a lookup. An online status confirms recent updates, but a route across multiple relays may still be unavailable.
 
 ### Direct connections: LAN, punching, UDP, and dual stack
 
-Machines connect directly whenever possible and use another machine as a relay only when a direct connection fails. The same rules apply to every machine, without exception.
+Machines connect directly whenever possible and use another machine as a relay only when a direct connection fails. Every member with a candidate address can enter the dial list. The connection table allows two links per member for concurrent IPv4 and IPv6 attempts. Guests, probes and other connections share the same slots.
 
 - **Direct LAN connections**: A machine listening on all addresses writes all its LAN IPv4 addresses to its position record (`endpoint=`). Other machines try these addresses in rotation with its public addresses and keep whichever ones work. Machines on the same LAN naturally communicate over the LAN. If only LAN endpoints are available and the other machine is unreachable, the retry interval increases to 1 minute.
 - **TCP punching**: When neither machine accepts inbound connections, each uses its fixed punch port (listening port + 10) to ask two different members what its public address is (STUN, `/whoami`). It writes the address to its position record (`punch=`) only if both answers match. Different answers indicate symmetric NAT, so it advertises nothing. When both machines have punch endpoints, they dial each other once per second during the same time window (the first 6 seconds of every 15-second interval). As the handshake packets cross, both NATs open up, establishing a single TCP connection. The machine with the smaller public key acts as the Noise initiator.
 - **NAT type**: Machines with a listener use a fixed port (listening port + 2). The local firewall automatically allows traffic on this port to prevent the firewall itself from causing a false `port-restricted` result. Machines without a listener open a temporary port. Both use a port separate from the UDP link port, which has already communicated with every member. Each machine asks two reachable nodes with different public IPs what mapping they see. Different mappings indicate symmetric NAT. If the mappings match, the machine asks others to send packets containing a secret token to the mapping to determine whose packets get through. If a machine it has never contacted gets through, the NAT is full cone. If only a reachable node it queried can get through from a different port, the NAT is address-restricted cone. If neither gets through, the NAT is port-restricted cone. For symmetric NAT, the machine also tests the port allocation pattern. It opens 5 temporary ports in quick succession and queries the same reachable node from each in turn to determine whether the NAT preserves local ports, assigns public ports sequentially (a fixed, predictable increment), roughly sequentially (other connections intervene), or randomly (reports the port range containing the samples). If the two reachable nodes see different public IPs, it reports "probably a proxy or several uplinks". A machine classifies its NAT as more open only when it actually receives a packet. It retests after 10 minutes if it does not detect full cone NAT, after 30 minutes if it does, and immediately whenever the network changes. The result goes into the position record (`|n=`). `netcheck` explains it in plain English, and `inventory` appends it to the capabilities column, for example `IPv6(full cone)`.
 - **Mapped public addresses (full cone NAT automatically counts as public)**: A node classified as full cone that has no fixed public IPv4 address (for example, a router behind an ISP's CGNAT) maintains a persistent connection from its punch port (listening port + 10) to a reachable node so the ISP's NAT keeps the mapping. It also listens on the same port using port reuse, and the local firewall automatically allows traffic on that port. Once a minute, it asks the reachable node over this link what address it sees. That address is the current entry. Whenever an entry first appears or changes, the node immediately asks a directly connected member to dial back at that address. A Noise handshake proves that the connection reaches this machine. If the connect-back test succeeds, the node advertises the entry as a reachable address in its position record, marked `|m=1` (mapped, subject to change). The record propagates across the entire network over existing links within seconds. Other machines dial it directly as usual, and it can also relay traffic for others. Redialing / IP changes: If the link used to keep the mapping goes down, the node immediately dials another reachable node, queries the new entry, verifies it, and republishes it. It immediately stops advertising the entry if it goes unconfirmed for more than 150 seconds, verification fails, or the NAT is no longer full cone. The capabilities column distinguishes fixed and mapped addresses: `Public` / `Public (mapped)`, `Dual stack` / `Dual stack (mapped)`. `netcheck` includes a "Mapped entry" line showing the current entry, how many seconds ago it was confirmed, and how many minutes ago it passed a connect-back test. This replaces NATMap.
-- **DHT fallback (optional, no dependency)**: Nodes with an entry (fixed public IPv4, mapped public IPv4, or reachable IPv6) sign it and publish it to the BitTorrent Mainline DHT as a BEP44 mutable record. The key is the node's ed25519 public key, the salt is `custhub`, and the value is `custhub1 v4=… m=… v6=… t=…`. Nodes publish immediately when an entry changes (seq = current time in seconds), refresh unchanged entries every 45 minutes (DHT records expire after about 2 hours), and overwrite the old record with an empty one when the entry disappears. When this machine is isolated (no links for 1 minute), it looks up the entries of members on the member list in the DHT in rotation. It verifies signatures using the public keys on the member list, rejects records older than 3 hours, and adds any entries it finds to the address book for dialing. It operates only as a client (queries include `ro=1`). It bootstraps from public routing nodes run by the BitTorrent community, using built-in IPs if DNS responses are poisoned. It saves nodes that responded to `<directory>/dht.nodes` for direct use next time. SHA1 and bencode are implemented in-house with no external libraries. custhub only transports and caches these records. Position records distributed within the network remain the primary mechanism. `custhub dht` shows publication status, `custhub dht get <name>` queries the DHT directly, and `custhub dht selftest` publishes a record with a temporary key and reads it back to test connectivity.
-- **DNS TXT fallback (optional, no dependency)**: When isolated, this machine also queries TXT records on a domain you control, in addition to fetching the seed from GitHub and querying the DHT. The administrator adds several nodes with **fixed public IPs**, one record per node in the format `custhub1 <node public key> <IPv4:port>` (`custhub dns` prints suggested records. Mapped entries can change, so leave them out). The records are unsigned. They provide only candidate addresses, and the public key is checked during the handshake when dialing, so a bogus entry cannot establish a connection. The seed distributes the domain in its `dns` line (use `custhub key seed --dns <domain>`, or add `dnsseed <domain>` to a reachable node's conf so seeds issued within the network include it). When a machine joins, it saves the domain as `dnsseed` in its conf. custhub constructs DNS messages itself and sends them over UDP without external libraries. It uses the system resolvers (`/etc/resolv.conf` or Windows network adapter settings). You can specify a resolver with `dns_server IP[:port]` in the conf. It queries every 2 minutes while isolated and stops once connected.
+- **DHT fallback (optional, no dependency)**: Nodes with an entry (fixed public IPv4, mapped public IPv4, or reachable IPv6) sign it and publish it to the BitTorrent Mainline DHT as a BEP44 mutable record. The key is the node's ed25519 public key, the salt is `custhub`, and the value is `custhub1 v4=… m=… v6=… t=…`. Nodes publish immediately when an entry changes (seq = current time in seconds), refresh unchanged entries every 45 minutes (DHT records expire after about 2 hours), and overwrite the old record with an empty one when the entry disappears. An isolated node looks up members in rotation. A suspected split triggers targeted lookups of missing entries. The node verifies signatures against the member list and ignores answers older than 3 hours or older than the last known position. Verified results have priority over static hints in the same lookup round. It operates only as a client (queries include `ro=1`). It bootstraps from public routing nodes run by the BitTorrent community. While links are active it uses cached routers and numeric IPs to avoid blocking on name resolution. It saves nodes that responded to `<directory>/dht.nodes` for direct use next time. SHA1 and bencode are implemented in-house with no external libraries. custhub only transports and caches these records. Position records distributed within the network remain the primary mechanism. `custhub dht` shows publication status, `custhub dht get <name>` queries the DHT directly, and `custhub dht selftest` publishes a record with a temporary key and reads it back to test connectivity.
+- **DNS TXT fallback (optional, no dependency)**: During recovery the node can also query TXT records on a domain you control. The administrator adds several nodes with **fixed public IPs**, one record per node in the format `custhub1 <node public key> <IPv4:port>` (`custhub dns` prints suggested records. Mapped entries can change, so leave them out). The records are unsigned. They provide only candidate addresses, and the public key is checked during the handshake when dialing, so a bogus entry cannot establish a connection. The seed distributes the domain in its `dns` line (use `custhub key seed --dns <domain>`, or add `dnsseed <domain>` to a reachable node's conf so seeds issued within the network include it). When a machine joins, it saves the domain as `dnsseed` in its conf. custhub constructs DNS messages itself and sends them over UDP without external libraries. It uses the system resolvers (`/etc/resolv.conf` or Windows network adapter settings). You can specify a resolver with `dns_server IP[:port]` in the conf. Each node queries at most once every 2 minutes.
 - **UDP links (hot standby)**: Each machine opens UDP on the same port number as its TCP listener and maintains a UDP link to every online member. Each link carries the same Noise handshake and frames over KCP (`src/vendor/ikcp.c`, stream mode, MTU 1200). Machines try LAN endpoints, reachable addresses, and UDP punch endpoints in rotation. Traffic normally goes over TCP. If TCP goes down, new traffic immediately switches to UDP without redialing. UPnP also maps UDP, and the machine asks a member outside its LAN to send a packet containing a secret token for verification. It reports "inbound UDP is open" only after receiving the packet and rechecks every 10 minutes.
 - **Dual-stack hot standby**: When this machine has a public IPv6 address, it listens on both IPv4 and IPv6, runs separate self-tests for each address family, and determines reachability independently for each. When the other machine is reachable over both, it keeps both links up. New traffic prefers IPv6 and immediately switches to IPv4 if the IPv6 link goes down. The machine advertises the network interface's stable IPv6 address and excludes temporary addresses. On Windows, custhub adds a firewall rule to allow its own traffic at startup. You can specify `listen6` / `announce6` in the conf.
-- **Outbound connections through an HTTP proxy**: Some machines can access the internet only through a proxy (corporate networks or firewalls that allow only proxy traffic). With `proxy host:port` in the conf, after 2 consecutive failed attempts to dial a member directly, the machine dials through the proxy (HTTP `CONNECT`). It then alternates between direct and proxy attempts, returning to direct connections when the network recovers. The proxy simply carries the end-to-end Noise connection and cannot see its contents. Links through a proxy do not reveal this machine's actual public address, so they are excluded from mapping queries, NAT classification, and punching. Only ordinary HTTP proxies that do not decrypt TLS are supported (Clash / mihomo HTTP listeners, Squid, and most corporate proxies). Proxies that decrypt TLS to inspect traffic are unsupported because they would require a bundled TLS implementation, violating the rule that "all cryptography must use Monocypher exclusively". During `custhub join`, custhub automatically detects the installing user's proxy (`HTTPS_PROXY` / `HTTP_PROXY`, plus the current user's system proxy settings on Windows), writes it to the conf, and notifies the user. Use `--proxy host:port` to specify a proxy or `--proxy off` to disable proxy use. Note that `sudo` clears proxy environment variables by default. Use `--proxy` in that case.
+- **Outbound connections through an HTTP proxy**: Some machines can access the internet only through a proxy (corporate networks or firewalls that allow only proxy traffic). With `proxy host:port` in the conf, after 2 consecutive failed attempts to dial a member directly, the machine dials through the proxy (HTTP `CONNECT`). It then switches paths after each full pass over the candidate addresses. Each address gets both a proxied and a direct attempt. A change of IPv4 candidates or local network restarts direct dialing. The proxy simply carries the end-to-end Noise connection and cannot see its contents. Links through a proxy do not reveal this machine's actual public address, so they are excluded from mapping queries, NAT classification, and punching. Only ordinary HTTP proxies that do not decrypt TLS are supported (Clash / mihomo HTTP listeners, Squid, and most corporate proxies). Proxies that decrypt TLS to inspect traffic are unsupported because they would require a bundled TLS implementation, violating the rule that "all cryptography must use Monocypher exclusively". During `custhub join`, custhub automatically detects the installing user's proxy (`HTTPS_PROXY` / `HTTP_PROXY`, plus the current user's system proxy settings on Windows), writes it to the conf, and notifies the user. Use `--proxy host:port` to specify a proxy or `--proxy off` to disable proxy use. Note that `sudo` clears proxy environment variables by default. Use `--proxy` in that case.
 - **Relay**: When there is no direct link, this machine selects the lowest-latency member among those directly connected to both machines and relays traffic through it. The relay itself need not be a reachable node. Each relayed stream has an additional layer of end-to-end encryption, so the relay can see only which machines are communicating.
 
 ### Route selection, speed, and self-repair
@@ -225,7 +372,7 @@ Machines connect directly whenever possible and use another machine as a relay o
 
 ### Upgrades and Compatibility
 
-- **Self-upgrade**: Each machine fetches the signed release manifest from GitHub Releases. If a machine on the network already has the new version, other machines try to fetch it from the network first and fall back to GitHub if that fails. The network keeps 3 copies of every package. A machine running it counts as one; for the rest, every machine computes from the same formula (public key + sha512 of the package) who keeps it, so nobody assigns anything. When a machine has been offline for 10 minutes, the next in line takes over. Machines short of storage do not take part: the space for their own upgrade comes first. As soon as the network has a newer version, a machine stops fetching the old one and upgrades itself first. Each machine also keeps a copy of the last executable it ran. After switching to the new version, it runs it on a trial basis and automatically rolls back if it cannot connect to the network.
+- **Self-upgrade**: Members exchange signed release manifests and packages. If no member can supply an update, the node checks its configured release source, if any. The network keeps 3 copies of every package. A machine running it counts as one; for the rest, every machine computes from the same formula (public key + sha512 of the package) who keeps it, so nobody assigns anything. When a machine has been offline for 10 minutes, the next in line takes over. Machines short of storage do not take part: the space for their own upgrade comes first. As soon as the network has a newer version, a machine stops fetching the old one and upgrades itself first. Each machine also keeps a copy of the last executable it ran. After switching to the new version, it runs it on a trial basis and automatically rolls back if it cannot connect to the network.
 - **Version numbers**: Starting with 37, versions use a single number (`v37`, `v38`, etc., incremented by 1 with each release). Earlier versions used three components (0.3.70). Older versions compare all three components and treat 37 as 37.0.0, so they still recognize it as newer and upgrade to it.
 - **Feature negotiation**: Each machine advertises the features it supports in its position record (`|f=`, the `features` field in `inventory --json`). Before using a feature, custhub checks whether the remote machine supports it. If it does not, custhub immediately reports that “the remote version (%s) does not support %s yet, try again after it upgrades itself”. It never infers support from version numbers, so it identifies supported features correctly even when different versions run on the same network.
 
@@ -244,6 +391,7 @@ Machines connect directly whenever possible and use another machine as a relay o
 | Linux (x86_64 / arm64 / armv5 / mips / mipsel, statically linked with musl) | systemd | Pseudoterminal |
 | OpenWrt | procd | Pseudoterminal |
 | macOS (arm64 / x86_64) | launchd | Pseudoterminal |
+| iPhone (iOS 16 or later) | Foreground app | None |
 | Windows 10 1809 and later (x64 / x86; on ARM64, Windows 11 uses the x64 build and Windows 10 the x86 build) | Scheduled task (SYSTEM) | ConPTY for interactive sessions, pipes for command execution |
 | Windows 7 / 8 / 8.1 (x64 / x86, compatibility module `plat_win7.c`, linked with msvcrt) | Scheduled task (SYSTEM) | Pipes with line editing and echo handled by the daemon (no ConPTY); no terminal UI |
 
@@ -292,6 +440,9 @@ All tests are in `tests/`.
 |---|---|
 | `purity.sh` | Core files contain no conditional compilation and use only C99 standard headers (all system-specific code is confined to platform modules) |
 | `pass-test.sh` | Pass verification and signing |
+| `grant-test.sh` | Scoped access, file list pagination, diagnostics, expiration, revocation, single-use delivery and receipts across restarts |
+| `mcp-test.sh` | Stdio and loopback HTTP, grant isolation, receipts, independent callers and relay failover without external services |
+| `mcp-entry-test.sh` | Two entries, two relays, TLS pass-through, health-based failover, receipt recovery, revocation and restart. The Debian test image includes HAProxy and OpenSSL |
 | `core-test.sh` | Two reachable nodes + a node behind NAT + a guest: connectivity, high traffic volumes, forwarding nodes cannot read the content, switching nodes, address changes, fallback, and access denial |
 | `role-test.sh` | Reachability self-check, observation period, registration / approval |
 | `lan-test.sh` | Direct LAN connections: two unreachable nodes connect using the LAN endpoints they each advertise |
@@ -299,13 +450,13 @@ All tests are in `tests/`.
 | `udp-test.sh` | UDP links: mapping discovery, punching, handshake and frames over KCP; 1 MB arrives intact despite 20% packet loss |
 | `v6-test.sh` | Dual stack: IPv4 and IPv6 reachability is assessed separately; both links stay active for immediate failover, with IPv6 preferred and IPv4 taking over as soon as IPv6 fails |
 | `map-test.sh` | Network namespaces simulate a full-cone NAT router: detect full-cone NAT → keep the mapping → run a connect-back test → publish the entry (public IP (mapped)) → other nodes connect directly; after a simulated redial changes the public IP, the node tracks the new entry and other nodes obtain the new address and reconnect directly; the entry is withdrawn when the NAT is no longer full-cone |
-| `dht-test.sh` | Mock DHT node in Python: a reachable node publishes its entry, an isolated node with only an old address in its member list discovers the new entry via the DHT and connects, `dht get` queries the DHT directly, and tampered records (signature mismatch) are rejected |
-| `dns-test.sh` | Mock DNS server in Python: an isolated node with only an incorrect address in its member list finds the peer via a TXT lookup and connects; malformed records, records for nonmembers, and this machine's own records are ignored; lookups stop once connected |
-| `proxy-test.sh` | Mock HTTP proxy in Python: when direct connections are always refused, the node connects through the proxy (CONNECT) and can transfer files; proxy 403 errors are clearly explained; the proxy is never used when direct connections work |
+| `dht-test.sh` | A local mock covers publication, isolated recovery, direct lookup and signature checks. Two groups reconnect and transfer an authorized file after an address change. A second split tests rotation past an unavailable entry. A single missing peer does not trigger a lookup. |
+| `dns-test.sh` | Local TXT recovery with DHT off, protection for live addresses and a relayed network report when only one peer recorded the previous link. |
+| `proxy-test.sh` | Proxy transfers, refusal messages and direct preference. With two candidates and a refusing proxy, a recovered direct address carries a verified file transfer. |
 | `fwd-test.sh` | Service forwarding: expose ports / LAN devices, forward local ports to them (including a 1 MB transfer), reject requests with an explanation when the service was never exposed, exposure was withdrawn, or the pass is missing, and preserve forwards across restarts |
 | `nat-test.sh` | Network namespaces simulate a router: detect full-cone, address-restricted, port-restricted, and symmetric NAT, as well as no NAT; `inventory` on another machine reports the same result |
 | `net-test.sh` | Heartbeat-based latency measurement, `ping` / `netcheck`, immediate reconnection on network changes, automatic window adjustment under high latency |
-| `decentral-test.sh` | Decentralization: an unreachable node acts as a relay after the only reachable node shuts down; a new machine registers with an unreachable node |
+| `decentral-test.sh` | Ordinary peers can relay and accept check-ins. The last candidate in a full list can transfer files, including after a restart with obsolete, duplicate and malformed entries. |
 | `file-test.sh` | File transfers: send / pull, transfer into a directory, paths containing Chinese characters and spaces, resuming interrupted transfers, automatic reconnection when the link is cut mid-transfer (completion in a single invocation, no simultaneous writes from both ends, bounded retries, no reconnection with older peers), content verification, and permissions |
 | `exec-test.sh` | inventory, parallel exec across multiple machines, grouping identical output, exit codes, `--json`, timeouts, offline machines, and insufficient permissions |
 | `alerts-test.sh` | Alerts: on configures automatic startup and starts alerts immediately, status reports their state, off removes automatic startup and stops alerts |
@@ -330,7 +481,7 @@ All files are under `src/`.
 | Command line, user interface, control port | `main.c` `tui.c` `app.c` |
 | Tools for humans and AI | `alias.c` (aliases) `exec.c` (run commands on multiple machines) `file.c` (file transfers) `bench.c` (speed tests) `info.c` (read-only inspection) `events.c` (events and alerts) |
 | Services (shell / ports / package retrieval) | `svc.c` `sh.c` `rel.c` |
-| Passes | `pass.c` |
+| Passes | `pass.c` (verification) `grant.c` (scoped access and revocation) |
 | Connectivity (links, forwarding, peer discovery, self-checks, punching, NAT types, UDP, UPnP) | `link.c` `hop.c` `disc.c` `qual.c` `punch.c` `nat.c` `map.c` `dht.c` `dnsseed.c` `udp.c` `fwd.c` `upnp.c` |
 | Identity (handshakes, signatures, password-based key derivation) | `noise.c` `sig.c` `sshsig.c` `kdf.c` `b64.c` |
 | Deployment / administration | `join.c` `key.c` |

@@ -3,7 +3,7 @@
  *   Config: conf dnsseed <domain> (the dns line in the seed, written to conf on join); defaults to the system resolver (read by the platform layer), overridable with conf dns_server <IP[:port]>
  *   Records: one TXT "custhub1 <base64 node public key> <IPv4:port>" per node; unsigned: these are just candidate addresses, and the handshake verifies the public key when dialing, so fakes cannot connect (at most one wasted dial)
  *            Only accept public keys on the member list; only publish fixed public IPs (mapped entries change, so leave them to position records and DHT); custhub dns prints suggested records
- *   Lookup: query every 2 minutes while isolated (no links for one minute); build DNS packets directly and send over UDP, with no extra library */
+ *   Lookup: query at most every 2 minutes during recovery; build DNS packets directly and send over UDP, with no extra library */
 #include "mesh.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,14 +68,11 @@ int dns_parse_txt(const uint8_t *b, size_t n, uint16_t id, void (*cb)(const char
 
 static void on_txt(const char *t, void *u)
 {
-    int *got = u;
-    char kb[64], addr[80]; uint8_t ed[32];
-    if (sscanf(t, "custhub1 %63s %79s", kb, addr) != 2) return;
-    if (b64_decode(kb, strlen(kb), ed, 32) != 32 || !member_by_ed(ed) || !memcmp(ed, G.id.ed, 32)) return;
-    char h[64]; int pt;
-    if (hostport(addr, h, sizeof h, &pt)) return;
-    const char *old = hint_addr(ed);
-    if (!old || strcmp(old, addr)) { hint_note(ed, addr); (*got)++; }
+    char kb[64], addr[80], host[64], ip[16], line[160]; int port;
+    if (sscanf(t, "custhub1 %63s %79s", kb, addr) != 2 || addr_fam(addr) != 4 ||
+        hostport(addr, host, sizeof host, &port) || p_resolve4(host, ip, sizeof ip, 1)) return;
+    snprintf(line, sizeof line, "%s %s:%d", kb, ip, port);
+    *(int *)u += hint_import(line, 0);
 }
 
 static int servers(char sv[][48], int max)
@@ -84,7 +81,7 @@ static int servers(char sv[][48], int max)
     return p_dns_servers(sv, max);
 }
 
-void dns_tick(int lonely)
+void dns_tick(int discover)
 {
     int64_t now = now_ms();
     if (D.fd1) {                                  /* Wait for responses: accept the first valid one */
@@ -96,14 +93,14 @@ void dns_tick(int lonely)
             if (n < 0) continue;
             p_close(D.fd1 - 1); D.fd1 = 0; D.last_ms = wall_ms();
             snprintf(D.last, sizeof D.last, N_("%d TXT records, %d new addresses"), n, got);
-            logf_("isolated: DNS TXT (%s) gave %d new reachable addresses (%d records)", G.dnsseed, got, n);
-            if (got) { targets_sync(); for (int t = 0; t < G.nt; t++) if (G.t[t].conn < 0) { G.t[t].next_try = 0; G.t[t].backoff = 1000; } }
+            logf_("DNS TXT (%s) gave %d new reachable addresses (%d records)", G.dnsseed, got, n);
+            if (got) targets_sync();
             return;
         }
         if (now > D.deadline) { p_close(D.fd1 - 1); D.fd1 = 0; D.last_ms = wall_ms(); snprintf(D.last, sizeof D.last, N_("resolver did not answer")); }
         return;
     }
-    if (!lonely || !G.dnsseed[0] || now < D.next) return;
+    if (!discover || !G.dnsseed[0] || now < D.next) return;
     D.next = now + 120000;
     uint8_t q[300]; rnd((uint8_t *)&D.id, 2);
     q[0] = (uint8_t)(D.id >> 8); q[1] = (uint8_t)D.id; q[2] = 1; q[3] = 0;   /* RD = 1 */
@@ -128,7 +125,7 @@ void dns_tick(int lonely)
 void dns_text(buf_t *o)                              /* custhub dns: status + suggested TXT records */
 {
     char l[400];
-    if (G.dnsseed[0]) snprintf(l, sizeof l, T("DNS fallback: %s (used when isolated)\n"), G.dnsseed);
+    if (G.dnsseed[0]) snprintf(l, sizeof l, T("DNS fallback: %s\n"), G.dnsseed);
     else snprintf(l, sizeof l, T("DNS fallback: not configured (add dnsseed <domain> to conf, or a dns line to the seed)\n"));
     buf_add(o, l, strlen(l));
     if (D.last[0]) { snprintf(l, sizeof l, T("  last lookup: %s\n"), Tx(D.last)); buf_add(o, l, strlen(l)); }
@@ -139,7 +136,7 @@ void dns_text(buf_t *o)                              /* custhub dns: status + su
     int n = 0;
     for (int i = 0; i < G.nr; i++) {
         rec_t *r = &G.r[i]; member_t *m = member_by_ed(r->ed);
-        if (!m || !r->relay || r->mapped || !r->addr[0] || !strcmp(r->addr, "-")) continue;
+        if (!m || !r->relay || r->mapped || addr_fam(r->addr) != 4) continue;
         if (!n++) { snprintf(l, sizeof l, T("Suggested TXT records (%s, one each, only nodes with a fixed public IP):\n"), G.dnsseed[0] ? G.dnsseed : T("<domain>")); buf_add(o, l, strlen(l)); }
         char kb[48]; b64_encode(r->ed, 32, kb);
         snprintf(l, sizeof l, "  \"custhub1 %s %s\"    # %s\n", kb, r->addr, m->name); buf_add(o, l, strlen(l));

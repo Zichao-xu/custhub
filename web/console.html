@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Device console · custhub</title>
+<link rel="icon" href="/custhub.svg">
+<link rel="stylesheet" href="/drop.css">
+<link rel="stylesheet" href="/console.css">
+<script src="/client.js" defer></script>
+<script src="/console.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="brand"><strong><img src="/custhub.svg" width="32" height="32" alt="">custhub</strong><span>Device console</span></div>
+  <div class="row"><a href="/" target="_blank" rel="noopener">File drop</a><button id="end" type="button">End session</button></div>
+</header>
+<main id="console" data-state="initializing" data-code="pending" data-retryable="false" data-confirmed="false" aria-label="Device console">
+  <section id="access" aria-labelledby="intro-title">
+    <div class="welcome">
+      <svg viewBox="0 0 280 128" aria-hidden="true" width="280" height="128" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M42 76v23q0 10 10 10h70m37 0h68q10 0 10-10V76M140 80v13" stroke-dasharray="3 6"/>
+        <g fill="white"><rect x="12" y="22" width="60" height="49" rx="9"/><rect x="92" y="8" width="96" height="63" rx="8"/><rect x="219" y="12" width="37" height="64" rx="8"/></g>
+        <path d="M12 46h60M23 35h11M23 58h11M118 79h44m70-10h10"/>
+        <circle cx="59" cy="35" r="2" fill="currentColor"/><circle cx="59" cy="58" r="2" fill="currentColor"/>
+        <circle cx="140" cy="109" r="13" fill="#00675a"/><path d="m134 109 4 4 8-9" stroke="white"/>
+        <path d="M131 32a10 10 0 0 1 18 0v6h-18z"/><rect x="126" y="38" width="28" height="17" rx="4" fill="#ceeee4"/>
+      </svg>
+      <h1 id="intro-title">Connect your devices</h1>
+      <p>Use the files, photos and diagnostics the owner shares with you.</p>
+      <p class="hint">Only approved devices appear. Refreshing or closing this tab ends the session.</p>
+      <button id="back" hidden>Back to devices</button>
+    </div>
+    <div class="authorize">
+      <h2><span>1</span>Share this temporary public key with the owner</h2>
+      <div class="copy"><output id="public" aria-label="Temporary public key">Generating…</output><button id="copy" disabled>Copy</button></div>
+      <hr>
+      <h2><span>2</span><label for="ticket">Import access passes</label></h2>
+      <p>Each pass grants one service on one device. You can add more during this session.</p>
+      <textarea id="ticket" rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Paste one or more signed passes"></textarea>
+      <div class="row"><label class="picker" for="import">Choose files<input id="import" type="file" multiple></label>
+        <button class="primary" id="apply" disabled>Verify and connect</button></div>
+    </div>
+  </section>
+  <div id="workspace" hidden>
+    <aside>
+      <div class="row"><h2>Devices</h2><button id="add">Add access</button></div>
+      <nav id="devices" aria-label="Authorized devices"></nav>
+      <p class="hint">Only approved devices appear. Refreshing or closing this tab ends the session.</p>
+    </aside>
+    <section id="panel" aria-labelledby="name">
+      <div class="row heading"><div><h1 id="name"></h1><span id="state" role="status"></span></div><button id="check">Check access</button></div>
+      <nav id="grants" aria-label="Authorized services"></nav>
+      <dl id="scope"><dt>Access</dt><dd id="mode"></dd><dt id="path-label">Folder</dt><dd id="folder"></dd>
+        <dt>Expires</dt><dd><time id="expires"></time></dd></dl>
+      <div id="actions" hidden>
+        <div id="upload" hidden>
+          <label id="drop" class="field picker" for="file">
+            <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3M12 16V3m-5 5 5-5 5 5"/></svg>
+            <b id="filename">Choose a file or drop it here</b><small id="filesize"></small>
+            <input type="file" id="file" aria-describedby="name mode folder">
+          </label>
+          <div class="row buttons"><button id="send" class="primary" disabled>Send file</button><button id="receipt-check" hidden>Check receipt</button></div>
+        </div>
+        <div id="read" hidden>
+          <div class="row"><label id="remote-label" for="remote">File name</label><button id="list" hidden>Browse files</button></div>
+          <div id="listing" hidden><ul id="files" aria-label="Shared files"></ul><button id="more" hidden>Next page</button></div>
+          <div class="row input"><input type="text" id="remote" placeholder="Name in the shared folder" autocomplete="off" spellcheck="false" autocapitalize="off">
+            <button id="get">Fetch file</button><button id="hash" hidden>Calculate checksum</button></div>
+        </div>
+        <button id="device" hidden>Read device status</button>
+        <div id="diagnostics" class="row buttons" hidden><button id="net">Network status</button><button id="logs">Recent events</button></div>
+      </div>
+      <div id="working" hidden><progress id="meter" max="100" aria-label="Transfer progress"></progress><button id="cancel">Cancel</button></div>
+      <section id="receipt" role="status" aria-labelledby="verified" hidden>
+        <h2 id="verified">Saved and verified</h2>
+        <b id="delivered"></b><data id="bytes"></data>
+        <output id="digest" aria-label="BLAKE2b-256"></output>
+        <a id="save" class="download" hidden>Save to this device</a>
+        <details id="task-detail"><summary>Task ID</summary><code id="task"></code></details>
+      </section>
+      <dl id="network" hidden></dl><ol id="events" hidden></ol><dl id="health" hidden></dl>
+      <details id="manage"><summary>Manage access</summary><p>Removing a pass clears it in this tab only. The owner can revoke it on their admin computer.</p>
+        <code id="revoke"></code><button id="remove">Remove this pass</button></details>
+    </section>
+  </div>
+  <p id="notice" role="status" data-code="pending" aria-live="polite"></p>
+</main>
+</body>
+</html>

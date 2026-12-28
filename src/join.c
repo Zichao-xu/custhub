@@ -1,12 +1,12 @@
 /* Deployment (design-v3 section 0, item 17): custhub join / run / remove
- *   join: seed (master public key + hosted repository + seed member list) -> install in installation directory -> node key -> conf -> register system service -> check in
+ *   join: seed (master public key + signed member list + optional sources) -> install in installation directory -> node key -> conf -> register system service -> check in
  *         Display the join code (derived from the node public key) and wait up to 10 minutes for "Joined"; closing is fine, the service keeps waiting in the background. Safe to rerun
  *   run:  The system service runs this (networking + self-update)
  *   remove: Unregister the service and delete the installation directory
- * Seed custhub3.seed (distributed with the Release; the same hosted repository is the trust anchor for both the seed and the program, and the embedded master public key verifies the member list signature):
+ * Use a trusted copy of custhub3.seed. Its embedded master public key verifies the member list:
  *   custhub-seed v1
  *   master ssh-ed25519 AAAA...
- *   github owner/name
+ *   [github owner/name]
  *   --trust--
  *   <original member list signed with the master key> */
 #include "mesh.h"
@@ -81,7 +81,7 @@ static long get_seed(const char *file, const char *repo, const char *dir, char *
     return -1;
 }
 
-static int seed_parse(char *t, char *master_line, size_t mc, char *repo, size_t rc, const char **trust)
+int seed_parse(char *t, char *master_line, size_t mc, char *repo, size_t rc, const char **trust)
 {
     if (strncmp(t, "custhub-seed v1\n", 16)) return -1;
     char *tr = strstr(t, "\n--trust--\n");
@@ -94,20 +94,38 @@ static int seed_parse(char *t, char *master_line, size_t mc, char *repo, size_t 
     memcpy(master_line, m, ml); master_line[ml] = 0;
     repo[0] = 0;
     if (g) { g += 8; size_t gl = strcspn(g, "\n"); if (gl < rc) { memcpy(repo, g, gl); repo[gl] = 0; } }
+    if (!strcmp(repo, "-")) repo[0] = 0;  /* Legacy peer exports used a placeholder. */
     return 0;
+}
+
+/* Merge seed addresses without overwriting fresher local entries. */
+int seed_hints(const char *node, const char *seed)
+{
+    char p[1300];
+    sep_join(p, sizeof p, node, "peers");
+    static char pb[MAXM * 200 * 2]; long pn = m_read(p, pb, sizeof pb / 2); size_t pl = pn > 0 ? (size_t)pn : 0; int add = 0;
+    if (pl && pb[pl - 1] != '\n') pb[pl++] = '\n';
+    pb[pl] = 0;
+    for (const char *h = strstr(seed, "\nhint "); h; h = strstr(h + 1, "\nhint ")) {
+        char kb[64], kk[70], l[300]; size_t ll = strcspn(h + 6, "\n");   /* Record "<public key> <v4|-> [<v6>]" verbatim */
+        if (ll >= sizeof l || sscanf(h + 6, "%63s", kb) != 1) continue;
+        memcpy(l, h + 6, ll); l[ll] = 0;
+        snprintf(kk, sizeof kk, "%s ", kb);
+        if (strstr(pb, kk) || pl + ll + 2 > sizeof pb) continue;
+        pl += (size_t)snprintf(pb + pl, sizeof pb - pl, "%s\n", l); add++;
+    }
+    if (add && m_write(p, pb, pl)) return -1;
+    return add;
 }
 
 /* Query the daemon on this machine for the first line (This machine ...) and the "Port:" line */
 static int ask_state(const char *node, char *first, size_t fc, char *port, size_t pc)
 {
     char la[4]; snprintf(la, sizeof la, "%s", lang_get()); lang_set("en");
-    int fd = ctl_open_raw(node); lang_set(la);
-    if (fd < 0) return -1;
-    if (p_send(fd, "LS\n", 3) != 3) { p_close(fd); return -1; }
-    static char b[16384]; size_t n = 0; long r;
-    while (n < sizeof b - 1 && (r = p_recv(fd, b + n, sizeof b - 1 - n)) > 0) n += (size_t)r;
-    p_close(fd);
-    b[n] = 0;
+    static char b[16384];
+    long n = ctl_req(node, "LS", b, sizeof b);
+    lang_set(la);
+    if (n < 0) return -1;
     char *nl = strchr(b, '\n'); if (!nl) return -1;
     *nl = 0; snprintf(first, fc, "%s", b);
     if (strncmp(first, "This node ", 10)) return -1;    /* ERR bad token: the daemon has just restarted and the token on disk is not its own yet, ask again */
@@ -135,8 +153,8 @@ int cmd_join3(int argc, char **argv)
     if (!seedf && !repo) {                              /* Rejoin / repair: get the repository from github in this machine's conf */
         char cp[1300], ct[8192]; snprintf(cp, sizeof cp, "%s%sconf", node_default(), strncmp(CH_PLAT, "win", 3) ? "/" : "\\");
         char *g = m_read(cp, ct, sizeof ct) > 0 ? strstr(ct, "github ") : NULL;
-        if (g && (g == ct || g[-1] == '\n') && sscanf(g + 7, "%99s", crepo) == 1) repo = crepo;
-        else { fprintf(stderr, T("This machine has never joined: use the one-line command first (curl ... custhub3-join.sh | sh), or custhub join --github owner/name\n")); return 2; }
+        if (g && (g == ct || g[-1] == '\n') && sscanf(g + 7, "%99s", crepo) == 1 && strcmp(crepo, "-")) repo = crepo;
+        else { fprintf(stderr, "%s\n", T("Use custhub join --seed custhub3.seed with a trusted file")); return 2; }
         if (strstr(node_default(), p_user_dir()) == node_default()) p_set_user_mode(1);
     }
     if (!p_user_mode() && !p_is_admin() && !getenv("CUSTHUB_HOME")) { fprintf(stderr, T("administrator / root rights needed (Linux / Mac: prefix with sudo; Windows: run as administrator)\n")); return 1; }
@@ -151,7 +169,7 @@ int cmd_join3(int argc, char **argv)
     if (p_private_dir(node)) { fprintf(stderr, T("cannot restrict permissions of %s\n"), node); return 1; }
     printf(T("custhub %s (%s) joining\n  install directory: %s\n"), CH_VERSION, CH_PLAT, dir);
 
-    static char seed[MAXTEXT + 4096]; char master_line[200], srepo[100]; const char *trust;
+    static char seed[MAXSEED]; char master_line[200], srepo[100]; const char *trust;
     long sn = get_seed(seedf, repo, dir, seed, sizeof seed);
     if (sn <= 0 || seed_parse(seed, master_line, sizeof master_line, srepo, sizeof srepo, &trust)) { fprintf(stderr, T("cannot fetch or read the seed (custhub3.seed)\n")); return 1; }
     if (ssh_pub(master_line, G.master)) { fprintf(stderr, T("bad master public key in the seed\n")); return 1; }
@@ -185,22 +203,8 @@ int cmd_join3(int argc, char **argv)
     long on = m_read(p, old, sizeof old);
     if (on <= 0 || mtrust_parse(old, (size_t)on, &ot, G.master) || ot.ver < t.ver) m_write(p, trust, strlen(trust));
     else t = ot;                                        /* The local copy is newer (e.g., already approved): use it to decide */
-    /* Address book: add reachable addresses from the seed that this machine has not recorded yet (on rejoin, local entries are newer, so do not overwrite them) */
-    sep_join(p, sizeof p, node, "peers");
-    {
-        static char pb[MAXM * 200 * 2]; long pn = m_read(p, pb, sizeof pb / 2); size_t pl = pn > 0 ? (size_t)pn : 0; int add = 0;
-        if (pl && pb[pl - 1] != '\n') pb[pl++] = '\n';
-        pb[pl] = 0;
-        for (const char *h = strstr(seed, "\nhint "); h; h = strstr(h + 1, "\nhint ")) {
-            char kb[64], kk[70], l[300]; size_t ll = strcspn(h + 6, "\n");   /* Record "<public key> <v4|-> [<v6>]" verbatim */
-            if (ll >= sizeof l || sscanf(h + 6, "%63s", kb) != 1) continue;
-            memcpy(l, h + 6, ll); l[ll] = 0;
-            snprintf(kk, sizeof kk, "%s ", kb);
-            if (strstr(pb, kk) || pl + ll + 2 > sizeof pb) continue;
-            pl += (size_t)snprintf(pb + pl, sizeof pb - pl, "%s\n", l); add++;
-        }
-        if (add) { m_write(p, pb, pl); printf(T("  %d reachable addresses (from the seed)\n"), add); }
-    }
+    int added = seed_hints(node, seed);
+    if (added > 0) printf(T("  %d reachable addresses (from the seed)\n"), added);
     /* conf: rewrite, preserving only the few entries added manually on this machine */
     sep_join(p, sizeof p, node, "conf");
     static char oc[8192], nc[8192]; char host[100], logp[1300];

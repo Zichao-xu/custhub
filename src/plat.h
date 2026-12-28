@@ -37,7 +37,7 @@ void p_open_firewall(int port);             /* Allow inbound traffic after the n
 void p_open_port(int port, const char *proto, const char *tag);   /* Allow inbound traffic on another port: proto "udp" / "tcp", tag is the rule name (OpenWrt uci section name); for NAT detection / mapped entry; no-op on Windows, where the program is already allowed */
 
 /* UDP (for UPnP router discovery) */
-int  p_resolve4(const char *host, char *ip, size_t cap);   /* Domain name -> IPv4 literal (blocking, used only occasionally for DHT bootstrap nodes); 0 on success */
+int  p_resolve4(const char *host, char *ip, size_t cap, int numeric);   /* Resolve IPv4, or only accept numeric addresses without DNS */
 int  p_udp_open(void);                      /* Nonblocking UDP socket; -1 on failure */
 int  p_udp_sendto(int fd, const char *host, int port, const void *b, size_t n);   /* 0 on success */
 long p_udp_recv(int fd, void *b, size_t cap); /* >0 byte count; P_AGAIN; P_FAIL */
@@ -57,11 +57,17 @@ int64_t now_ms(void);                       /* Monotonic clock in milliseconds *
 int64_t wall_ms(void);                      /* Milliseconds since 1970 */
 void rnd(uint8_t *out, size_t n);           /* Terminate the program if unavailable */
 int64_t p_disk_free(const char *dir);       /* Bytes this program can still write on the disk holding dir; -1 if unknown */
+int  p_publish_new(const char *from, const char *to); /* Commit without replacing an existing name */
+void *p_part_open(const char *path, int resume);    /* Regular private file, no link traversal at the leaf */
 int  p_replace(const char *from, const char *to);  /* Atomic rename with replacement; 0 on success */
 /* Files (all paths are UTF-8; converted to wide characters on Windows, so Chinese paths work too) */
 void *p_fopen(const char *path, const char *mode);   /* Equivalent to fopen, returns FILE * */
 int  p_fseek64(void *f, int64_t off);                /* 0 on success */
 int64_t p_fsize(const char *path);                   /* File size; -1 if missing / a directory */
+/* Start with *scan = NULL. One directory entry per call. 1 = entry (empty
+ * name skips non-files, links and hidden entries), 0 = end, -1 = error. */
+int  p_files_next(void **scan, const char *root, char *name, size_t cap, int64_t *size);
+void p_files_close(void *scan);
 int  p_isdir(const char *path);
 int  p_remove(const char *path);
 char p_sep(void);                                    /* Path separator: '/' or '\\' */

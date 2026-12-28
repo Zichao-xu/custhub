@@ -43,6 +43,8 @@ for n in r x y; do $M run "$T/$n" & done
 punched(){ $M ls "$T/x" | sed -n '/^Links/,/^Positions/p' | grep -qE "^  y +punched 127.0.0.1:$QY"; }
 
 echo "== 1 STUN: query the reachable node via /whoami and write the punch endpoint to the position record"
+# Wait for the relay's control loop before making the single fixed-port request.
+wait_for 20 "$M" ls "$T/r"
 ok "/whoami returns the caller's address:port" '[ "$(curl -s --local-port $((base+30)) http://127.0.0.1:$PR/whoami)" = "127.0.0.1:$((base+30))" ]'
 wait_for 20 eval '$M ls "$T/x" | grep -q "punch=127.0.0.1:$QY"'
 ok "x receives y's punch endpoint 127.0.0.1:$QY" '$M ls "$T/x" | grep -q "^  y .*punch=127.0.0.1:$QY"'

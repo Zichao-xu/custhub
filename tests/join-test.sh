@@ -98,5 +98,22 @@ sleep 1
 ! kill -0 "$pid" 2>/dev/null && ok "service stopped" || ng "daemon still running"
 [ ! -e "$T/home" ] && ok "install directory deleted" || ng "install directory still exists: $(ls "$T/home" 2>&1)"
 
+echo "== 6 Fresh join with a local seed and no repository"
+mkdir -p "$T/home/node"
+printf 'upnp off\nrelay off\n' >"$T/home/node/conf"
+NP=$($M keygen "$T/home/node")
+sign 3 "relay r $(cat "$T/r.pub") 127.0.0.1:$PR" "node n2 $NP" >"$T/t3"
+$M ctl "$T/r" "TRUSTPUT $(base64 <"$T/t3" | tr -d '\n')" >/dev/null
+$M key --dir "$T/r" seed --out "$T/local.seed" &&
+  ! grep -Eq '^(github|dns) ' "$T/local.seed" &&
+  CUSTHUB_SVC_KIND=systemd $M join --seed "$T/local.seed" --wait 5 >"$T/local.out" 2>&1 &&
+  grep -qx 'Joined as n2' "$T/local.out" && ! grep -Eq '^(github|dnsseed) ' "$T/home/node/conf" &&
+  $M wait "$T/home/node" r direct --timeout 5 >/dev/null &&
+  ok "Local seed joins n2 and reaches r directly without a repository or domain" || ng "Local join: $(cat "$T/local.out" 2>/dev/null)"
+awk '/^--trust--$/ {print "github -"} {print}' "$T/local.seed" >"$T/legacy.seed"
+CUSTHUB_SVC_KIND=systemd $M join --seed "$T/legacy.seed" --wait 5 >"$T/legacy.out" 2>&1 &&
+  grep -qx 'Joined as n2' "$T/legacy.out" && ! grep -q '^github ' "$T/home/node/conf" &&
+  ok "Legacy github - line leaves the repository unset" || ng "Legacy seed: $(cat "$T/legacy.out")"
+
 echo "== result: passed $pass, failed $fail"
 [ $fail = 0 ]

@@ -71,6 +71,11 @@ echo "== 3 seed / release manifest / pass"
 K seed --github example/repo --out "$T/seed" 2>/dev/null
 K seed --github example/repo --entry nobody --out "$T/seed.none" 2>/dev/null; [ $? = 1 ] && [ ! -e "$T/seed.none" ] && ok "--entry machine has no reachable address: no seed generated" || ng "--entry nobody"
 head -3 "$T/seed" | grep -q "^master $(cut -d' ' -f1,2 "$T/master.pub") custhub-master$" && grep -q "^github example/repo$" "$T/seed" && grep -qE "^custhub-mesh-trust (6|7)$" "$T/seed" && ok "seed: master public key + repository + current member list" || ng "seed: $(head -5 "$T/seed")"
+K seed --entry r --dns seed.example --out "$T/local.seed" &&
+  ! grep -q '^github ' "$T/local.seed" && grep -qx 'dns seed.example' "$T/local.seed" &&
+  awk '/^hint / {print $2, $3}' "$T/local.seed" | grep -Fqx "$(cat "$T/r.pub") 127.0.0.1:$PR" &&
+  sed '1,/^--trust--$/d' "$T/local.seed" | cmp -s - "$T/adm/trust" &&
+  ok "Local seed keeps the selected address, optional DNS and signed list without a repository" || ng "Local seed export"
 cp "$M" "$T/custhub3-0.0.9-t1"
 K release 0.0.9 "$T/custhub3-0.0.9-t1" --only "adm" --out "$T/custhub3.release" 2>/dev/null
 sed '/^--end--$/q' "$T/custhub3.release" >"$T/rb"; sed -n '/BEGIN SSH SIGNATURE/,$p' "$T/custhub3.release" >"$T/rb.sig"
@@ -91,6 +96,10 @@ mkdir -p "$T/g1"; $M keygen "$T/g1" >"$T/g1.pub"
 printf 'custhub-mesh-trust 1\nrelay seed1 %s 127.0.0.1:%s\nnode boss %s\n--end--\n' "$(cat "$T/r.pub")" $PR "$(cat "$T/g1.pub")" >"$T/body"
 $M key --dir "$T/fresh" sign-trust "$T/body" --master "$(cut -d' ' -f1,2 "$T/master.pub")" --out "$T/gtrust" 2>/dev/null && head -1 "$T/gtrust" | grep -q "custhub-mesh-trust 1" && ok "sign-trust: signs the first member list" || ng "sign-trust failed"
 $M key --dir "$T/fresh" seed --trust "$T/gtrust" --master "$(cut -d' ' -f1,2 "$T/master.pub")" --github o/r --out "$T/gseed" 2>/dev/null && grep -q "^relay seed1 " "$T/gseed" && ok "seed --trust: generates a seed from the member list" || ng "seed failed"
+$M key --dir "$T/fresh" seed --trust "$T/gtrust" --master "$(cut -d' ' -f1,2 "$T/master.pub")" --out "$T/first.seed" &&
+  ! grep -Eq '^(github|dns) ' "$T/first.seed" &&
+  sed '1,/^--trust--$/d' "$T/first.seed" | cmp -s - "$T/gtrust" &&
+  ok "First seed preserves the signed list without a repository or domain" || ng "First seed without --github"
 o=$(CUSTHUB_CTL=127.0.0.1:$((base+30)) CUSTHUB_HOME=$T/ghome CUSTHUB_SVC_DRY=1 CUSTHUB_SVC_KIND=systemd $M join --seed "$T/gseed" --wait 1 2>&1)
 echo "$o" | grep -q "Join code" && ok "can join using this seed" || ng "join: $o"
 [ -f "$T/ghome/node/dry/pid" ] && kill "$(cat "$T/ghome/node/dry/pid")" 2>/dev/null

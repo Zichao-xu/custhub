@@ -22,6 +22,10 @@ custhub sh office
 
 custhub connects machines directly when it can. When two networks block a direct connection, another member can relay the traffic. The network needs no central coordinator.
 
+[Join from an iPhone](ios/README.md), [deliver one file](web/README.md) or [open the device console in a browser](web/README.md#device-console). A [scoped pass](docs/guide.md#scoped-passes) limits each action and its duration.
+
+[Connect an AI agent](docs/guide.md#for-ai-agents) by running `custhub mcp` on a local computer or cloud host you control. No public domain is required. Clients that require a remote URL can use [optional HTTPS access](docs/guide.md#cloud-entry-failover).
+
 ## Add a machine
 
 Starting a network? [Set up the first nodes](docs/guide.md#setting-up-the-network-for-the-first-time). For an existing network, follow these steps.

@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAXU MAXC
+#define MAXU MAXM                    /* One UDP session per peer, independent of the two TCP families */
 #define UMTU 1200
 static struct { int used, conn; ikcpcb *k; char addr[64]; uint32_t conv; long rxn; int64_t rx_ms; } U[MAXU];   /* rxn / rx_ms: number of KCP packets received and time of the last one (for diagnostics) */
 static char ubind[16];

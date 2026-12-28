@@ -199,7 +199,7 @@ static int peer_list(uint8_t (*out)[32], int max, const char *need_ver)
     for (int pass = 0; pass < 2; pass++)                 /* Reachable nodes first, then regular members */
         for (int i = 0; i < G.nr && n < max; i++) {
             rec_t *r = &G.r[i];
-            if (ver_cmp(r->ver, need_ver) < 0 || !member_by_ed(r->ed) || !memcmp(r->ed, G.id.ed, 32) || (pass == 0) != (ed_relay(r->ed) != 0)) continue;
+            if (has_feat(r->ed, "leaf") || ver_cmp(r->ver, need_ver) < 0 || !member_by_ed(r->ed) || !memcmp(r->ed, G.id.ed, 32) || (pass == 0) != (ed_relay(r->ed) != 0)) continue;
             memcpy(out[n++], r->ed, 32);
         }
     return n;
@@ -214,8 +214,10 @@ static int peer_list(uint8_t (*out)[32], int max, const char *need_ver)
 static int64_t keep_since;
 static int keeping;                                      /* This machine has room to keep packages for others (advertised as "keep") */
 int rel_keeps(void) { return keeping; }
+static int installer;
+int rel_installer(void) { return installer; }
 
-static int counts(const rec_t *r) { return member_by_ed(r->ed) && memcmp(r->ed, G.id.ed, 32) && (conn_by_peer(r->ed) >= 0 || now_ms() - r->rx_ms < env_s("CUSTHUB_REL_GONE_S", GONE_S)); }
+static int counts(const rec_t *r) { return !has_feat(r->ed, "leaf") && member_by_ed(r->ed) && memcmp(r->ed, G.id.ed, 32) && (conn_by_peer(r->ed) >= 0 || now_ms() - r->rx_ms < env_s("CUSTHUB_REL_GONE_S", GONE_S)); }
 
 static int runs(const rec_t *r, const relf_t *f)         /* Does it run exactly this package? (Android reports android-*, but runs linux-*) */
 {
@@ -531,12 +533,17 @@ static int room_small(const relf_t *f) { int64_t left = p_disk_free(G.dir); retu
 static void keeping_check(void)
 {
     int64_t left = p_disk_free(G.dir), all = 0, have = 0; int was = keeping;
+    int scripts = 0, cached = 0;
     for (int i = 0; i < R.nf; i++) {
         char asset[96], n[120], p[400];
-        if (R.f[i].size < SMALL || own_is(&R.f[i])) continue;
+        int script = !strcmp(R.f[i].plat, "join.sh") || !strcmp(R.f[i].plat, "join.ps1");
+        if (!script && (R.f[i].size < SMALL || own_is(&R.f[i]))) continue;
         asset_of(R.ver, R.f[i].plat, asset, sizeof asset); snprintf(n, sizeof n, "rel-%s", asset); path_in(p, sizeof p, n);
-        int64_t k = p_fsize(p); all += R.f[i].size; if (k > 0) have += k;
+        int64_t k = p_fsize(p);
+        if (script) { scripts++; cached += k == R.f[i].size; continue; }
+        all += R.f[i].size; if (k > 0) have += k;
     }
+    installer = scripts && scripts == cached;
     keeping = R.nf && (left < 0 || left + have >= own_room() + 2 * (int64_t)log_max() + all);
     if (keeping && !was) keep_since = now_ms();
     static int told; if (R.nf && !keeping && (was || !told)) { told = 1; logf_("only %lld KB free: not keeping packages for other machines", (long long)left / 1024); }
@@ -549,7 +556,7 @@ static const char *newer_in_net(const char *have)
 {
     const char *v = NULL;
     for (int i = 0; i < G.nr; i++)
-        if (member_by_ed(G.r[i].ed) && ver_cmp(G.r[i].ver, have) > 0 && (!v || ver_cmp(G.r[i].ver, v) < 0)) v = G.r[i].ver;
+        if (!has_feat(G.r[i].ed, "leaf") && member_by_ed(G.r[i].ed) && ver_cmp(G.r[i].ver, have) > 0 && (!v || ver_cmp(G.r[i].ver, v) < 0)) v = G.r[i].ver;
     return v;
 }
 
@@ -667,6 +674,7 @@ void rel_start(void)
 {
     char cur[400];
     load_manifest();
+    if (R.nf) keeping_check();
     drop_older();
     if (!p_self_path(cur, sizeof cur)) p_drop_aside(cur);
     relf_t *mine = my_file(&R);
@@ -854,7 +862,6 @@ static void slot_free(int k)
  *   /releases/latest/download/custhub3.release | custhub3.seed (generated on demand from this machine's current member list) | custhub3-join.ps1 | custhub3-join.sh
  *   /releases/download/v<version>/custhub3-<version>-<platform>[.exe]    Serve only assets in the latest manifest on hand
  * When serving join scripts, replace the GitHub address with the request's Host so all subsequent downloads come back to this machine. Read-only, close after sending. */
-void master_line(char *out, size_t cap);
 
 static char *script_for(const char *plat, const char *host, size_t *len)
 {
@@ -863,9 +870,17 @@ static char *script_for(const char *plat, const char *host, size_t *len)
     snprintf(n, sizeof n, "rel-%s", asset); path_in(p, sizeof p, n);
     static char t[65536];
     long k = m_read(p, t, sizeof t - 1);
-    if (k <= 0 || !G.github[0]) return NULL;
+    if (k <= 0) return NULL;
     t[k] = 0;
-    snprintf(from, sizeof from, "https://github.com/%s/releases", G.github);
+    /* Read the release base from the cached installer. The serving peer may
+     * have received it from another member and have no repository of its own. */
+    const char *prefix = !strcmp(plat, "join.sh") ? "${CUSTHUB_BASE:-" : "$base = '";
+    const char *base = strstr(t, prefix);
+    if (!base) return NULL;
+    base += strlen(prefix);
+    size_t width = strcspn(base, "}'\r\n");
+    if (!width || width >= sizeof from || (base[width] != '}' && base[width] != '\'')) return NULL;
+    memcpy(from, base, width); from[width] = 0;
     snprintf(to, sizeof to, "http://%s/releases", host);
     char *o = malloc((size_t)k * 2 + 1024); size_t ol = 0;
     if (!o) return NULL;
@@ -877,20 +892,6 @@ static char *script_for(const char *plat, const char *host, size_t *len)
         if (h) { memcpy(o + ol, to, strlen(to)); ol += strlen(to); s += strlen(from); }
     }
     *len = ol;
-    return o;
-}
-
-static char *seed_now(size_t *len)
-{
-    if (!G.trust.tlen) return NULL;
-    char ml[200]; master_line(ml, sizeof ml);
-    static char hs[MAXM * 200]; hints_text(hs, sizeof hs, NULL);   /* Reachable addresses: older versions of join recognize only master / github and ignore extra lines */
-    char *o = malloc(G.trust.tlen + 512 + strlen(hs));
-    if (!o) return NULL;
-    char dl[160] = ""; if (G.dnsseed[0]) snprintf(dl, sizeof dl, "dns %s\n", G.dnsseed);
-    int n = snprintf(o, 512 + strlen(hs), "custhub-seed v1\nmaster %s\ngithub %s\n%s%s--trust--\n", ml, G.github[0] ? G.github : "-", dl, hs);
-    memcpy(o + n, G.trust.text, G.trust.tlen);
-    *len = (size_t)n + G.trust.tlen;
     return o;
 }
 
@@ -928,7 +929,7 @@ void http_take(int fd, const char *req, size_t n, const char *peer)
     if (!strncmp(path, lat, strlen(lat))) {
         const char *nm = path + strlen(lat);
         if (!strcmp(nm, "custhub3.release")) path_in(file, sizeof file, "rel.release");
-        else if (!strcmp(nm, "custhub3.seed")) mem = seed_now(&mlen);
+        else if (!strcmp(nm, "custhub3.seed")) mem = seed_make(G.github, G.dnsseed, NULL, &mlen);
         else if (!strcmp(nm, "custhub3-join.ps1") && host[0]) mem = script_for("join.ps1", host, &mlen);
         else if (!strcmp(nm, "custhub3-join.sh") && host[0]) mem = script_for("join.sh", host, &mlen);
     } else if (!strcmp(path, "/ps1") && host[0]) { mem = script_for("join.ps1", host, &mlen);    /* Short address: the join command must fit in Win+R (259 characters) */

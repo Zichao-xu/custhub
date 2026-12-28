@@ -76,7 +76,17 @@ def until(pat, t=20):
 out = {}
 pump(3)
 out['list'] = screen()
-def language():
+def seed_hint(text):
+    # Check the raw PTY stream as screen() strips clipboard escape sequences.
+    begin = len(buf)
+    os.write(fd, b'n')
+    shown = until(re.escape(text), 3)
+    copied = b'\x1b]52;' in buf[begin:]
+    if copied:  # Leave the download pager on older builds.
+        os.write(fd, b' '); pump(0.3)
+    return shown and not copied
+out['seed_en'] = seed_hint('Use custhub join --seed custhub3.seed with a trusted file')
+def language(unlocked=False):
     os.write(fd, b'g')
     if not until('System default', 3): return False
     os.write(fd, b'j'); pump(0.2); os.write(fd, b'\x1b')
@@ -86,11 +96,13 @@ def language():
     for key in (b'j', b'j', b'\r'):
         os.write(fd, key); pump(0.2)
     changed = until('g \u8bed\u8a00', 3)
+    if unlocked:
+        out['seed_zh'] = seed_hint('请使用可信的入网文件运行 custhub join --seed custhub3.seed')
     os.write(fd, b'g'); pump(0.3)
     for key in (b'k', b'k', b'\r'):
         os.write(fd, key); pump(0.2)
     return changed and until('g Language', 3)
-out['lang_open'] = language()
+out['lang_open'] = language(unlocked=True)
 # Select Waiting for approval (last): keep pressing j
 until(r'Waiting for approval', 15)
 for _ in range(6): os.write(fd, b'j'); pump(0.2)
@@ -183,6 +195,9 @@ j(){ python3 -c 'import json,sys; v=json.loads(sys.argv[1])[sys.argv[2]]; print(
 
 for mode in lang_open lang_locked; do
   [ -n "$(j "$mode")" ] && ok "$mode" || ng "$mode"
+done
+for lang in en zh; do
+  [ -n "$(j "seed_$lang")" ] && ok "n: local seed hint without a clipboard write ($lang)" || ng "n: seed hint or clipboard ($lang)"
 done
 [ -n "$(j anchored)" ] && ok "details expand upward above fixed shortcuts" || ng "footer position"
 [ -n "$(j grid)" ] && ok "Tab expands and closes the aligned details without changing selection" || ng "Tab detail grid"

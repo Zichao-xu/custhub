@@ -6,6 +6,13 @@
 #include <stdarg.h>
 #include <time.h>
 
+int member_name_ok(const char *s)
+{
+    size_t n = strlen(s);
+    return n && n < sizeof ((member_t *)0)->name &&
+           strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == n;
+}
+
 int buf_add(buf_t *b, const void *d, size_t n)
 {
     if (b->len + n > b->cap) {

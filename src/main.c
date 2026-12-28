@@ -66,6 +66,10 @@ static int fwd_lanid(const char *dir, const char *who, const char *svc)
 int cmd_mesh(int argc, char **argv)
 {
     argv = p_args_utf8(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "mcp")) {
+        p_private_files();
+        return cmd_mcp(argc - 2, argv + 2);
+    }
     int JSON = 0;                                        /* --json (except exec, which handles it itself): structured output for scripts / AI */
     if (argc > 1 && strcmp(argv[1], "exec")) {
         int w = 1;
@@ -76,13 +80,30 @@ int cmd_mesh(int argc, char **argv)
     if (!js && !(argc > 1 && !strcmp(argv[1], "run"))) lang_init();       /* the daemon and --json speak English */
     p_private_files();                                   /* Keys, tokens, passes, logs: only the owner can read and write */
     const char *c = argc > 1 ? argv[1] : "";
+    if (!strcmp(c, "send") || !strcmp(c, "pull")) {
+        int w = 2;
+        for (int r = 2; r < argc; r++) {
+            if (!strcmp(argv[r], "--wait")) {
+                char *end = NULL;
+                long s = ++r < argc ? strtol(argv[r], &end, 10) : 0;
+                if (file_wait_seconds || s <= 0 || s > INT32_MAX || *end) { fprintf(stderr, T("bad arguments\n")); return 2; }
+                file_wait_seconds = (int)s; continue;
+            }
+            if (strcmp(argv[r], "--grant") && strcmp(argv[r], "--task")) { argv[w++] = argv[r]; continue; }
+            const char **field = !strcmp(argv[r], "--task") ? &file_task_id : &file_grant_id;
+            if (*field || ++r >= argc || !grant_id_ok(argv[r])) { fprintf(stderr, "%s\n", T("bad grant")); return 2; }
+            *field = argv[r];
+        }
+        if (file_wait_seconds && !file_grant_id) { fprintf(stderr, "%s\n", T("bad grant")); return 2; }
+        argc = w; argv[w] = NULL;
+    }
     if (!strcmp(c, "lang")) {
         if (JSON) lang_init();
         return cmd_lang(argc, argv, JSON);
     }
     /* The node directory is optional for sh / connect / ls / code: if the first argument is not a node directory, use the default (prefer the user-mode installation if present) */
     static char *av2[64];
-    if (argc >= 2 && argc < 62 && (!strcmp(c, "sh") || !strcmp(c, "connect") || !strcmp(c, "ls") || !strcmp(c, "code") || !strcmp(c, "line") || !strcmp(c, "ping") || !strcmp(c, "netcheck") || !strcmp(c, "bench") || !strcmp(c, "send") || !strcmp(c, "pull") || !strcmp(c, "inventory") || !strcmp(c, "exec") || !strcmp(c, "log") || !strcmp(c, "watch") || !strcmp(c, "wait") || !strcmp(c, "alerts") || !strcmp(c, "expose") || !strcmp(c, "forward") || !strcmp(c, "dht") || !strcmp(c, "dns") || !strcmp(c, "alias")) &&
+    if (argc >= 2 && argc < 62 && (!strcmp(c, "sh") || !strcmp(c, "connect") || !strcmp(c, "ls") || !strcmp(c, "code") || !strcmp(c, "line") || !strcmp(c, "ping") || !strcmp(c, "netcheck") || !strcmp(c, "bench") || !strcmp(c, "send") || !strcmp(c, "pull") || !strcmp(c, "capabilities") || !strcmp(c, "files") || !strcmp(c, "receipt") || !strcmp(c, "device") || !strcmp(c, "hash") || !strcmp(c, "inventory") || !strcmp(c, "exec") || !strcmp(c, "log") || !strcmp(c, "watch") || !strcmp(c, "wait") || !strcmp(c, "alerts") || !strcmp(c, "expose") || !strcmp(c, "forward") || !strcmp(c, "dht") || !strcmp(c, "dns") || !strcmp(c, "alias")) &&
         (argc == 2 || !is_node_dir(argv[2]))) {
         av2[0] = argv[0]; av2[1] = argv[1]; av2[2] = (char *)node_default();
         for (int i = 2; i < argc; i++) av2[i + 1] = argv[i];
@@ -111,7 +132,7 @@ int cmd_mesh(int argc, char **argv)
     if (argc == 5 && !strcmp(c, "connect")) return cmd_connect(argv[2], argv[3], argv[4]);
     if (argc == 4 && !strcmp(c, "ctl")) return cmd_ctl(argv[2], argv[3]);
     if (argc == 8 && !strcmp(c, "passcheck")) return cmd_passcheck(argv + 2);
-    if (!strcmp(c, "pass")) return cmd_pass_local(argc - 2, argv + 2);
+    if (!strcmp(c, "pass")) return cmd_pass_local(argc - 2, argv + 2, JSON);
     if (argc == 8 && !strcmp(c, "scrypt")) {             /* For tests: scrypt password salt N r p length -> hex */
         uint8_t o[128]; size_t dk = (size_t)atoi(argv[7]);
         if (dk > sizeof o || scrypt_kdf((const uint8_t *)argv[2], strlen(argv[2]), (const uint8_t *)argv[3], strlen(argv[3]),
@@ -127,11 +148,10 @@ int cmd_mesh(int argc, char **argv)
         printf("ssh-ed25519 %s custhub-master\n", b); return 0;
     }
     if (argc == 3 && !strcmp(c, "line")) {               /* One-line join command for a new machine (ask the daemon, which knows who is currently reachable) */
-        static char b[1024]; int fd = ctl_open_raw(argv[2]);
-        if (fd < 0 || p_send(fd, "LINE\n", 5) != 5) { fprintf(stderr, T("cannot reach the local daemon\n")); return 1; }
-        size_t n = 0; long r; while (n < sizeof b - 1 && (r = p_recv(fd, b + n, sizeof b - 1 - n)) > 0) n += (size_t)r;
-        p_close(fd); b[n] = 0;
+        static char b[1024];
+        if (ctl_req(argv[2], "LINE", b, sizeof b) < 0) { fprintf(stderr, T("cannot reach the local daemon\n")); return 1; }
         char *nl = strchr(b, '\n'); if (!nl) { fprintf(stderr, T("the daemon gave none (old version?)\n")); return 1; }
+        if (!nl[1]) { fprintf(stderr, "%s\n", T("Use custhub join --seed custhub3.seed with a trusted file")); return 1; }
         *nl = 0; fprintf(stderr, "%s\n", strcmp(b, "-") ? b : T("(no reachable machine on 0.3.11 or later, using GitHub; does not work on Win7)"));
         fputs(nl + 1, stdout); return 0;
     }
@@ -169,10 +189,8 @@ int cmd_mesh(int argc, char **argv)
         if (argc == 3) return cmd_ctl(argv[2], "DHT");
         if (argc == 4 && !strcmp(argv[3], "selftest")) return cmd_dht_selftest();
         if (argc == 5 && !strcmp(argv[3], "get")) {
-            static char t[MAXTEXT]; int fd = ctl_open_raw(argv[2]); size_t n = 0; long r;
-            if (fd < 0 || p_send(fd, "TRUST\n", 6) != 6) return 1;
-            while (n < sizeof t - 1 && (r = p_recv(fd, t + n, sizeof t - 1 - n)) > 0) n += (size_t)r;
-            p_close(fd); t[n] = 0;
+            static char t[MAXTEXT];
+            if (ctl_req(argv[2], "TRUST", t, sizeof t) < 0) return 1;
             char *sv = NULL;
             for (char *ln = m_tok(t, "\n", &sv); ln; ln = m_tok(NULL, "\n", &sv)) {
                 char k[8], nm[32], kb[48]; uint8_t ed[32];
@@ -235,10 +253,18 @@ int cmd_mesh(int argc, char **argv)
                  "       custhub forward del <local port | list | IP:port | machine | sunshine>   remove\n"
                  "       custhub forward            list\n")); return 2;
     }
+    if (!strcmp(c, "netcheck") || !strcmp(c, "log")) {
+        for (int i = 3; i < argc; i++) if (!strcmp(argv[i], "--grant")) {
+            if (i != 4 || argc != 6 || !grant_id_ok(argv[5])) {
+                fprintf(stderr, "%s\n", T("bad grant")); return 2;
+            }
+            return grant_query(argv[2], argv[3], !strcmp(c, "log") ? GA_LOGS : GA_NET, argv[5], NULL, JSON, NULL);
+        }
+    }
     if (argc == 3 && !strcmp(c, "netcheck")) return cmd_ctl(argv[2], JSON ? "NETCHECK json" : "NETCHECK");
     if (argc == 4 && !strcmp(c, "netcheck")) return cmd_info(argv[2], argv[3], JSON ? "info:netcheck:json" : "info:netcheck");   /* View another machine's netcheck (read-only; requires an info or sh pass) */
     if (argc >= 3 && !strcmp(c, "log")) {                /* custhub log [name] [--grep keyword] [--lines count]: no name = this machine */
-        const char *who = NULL, *key = ""; int lines = 100;
+        const char *who = NULL, *key = ""; int lines = LOG_DEFAULT_LINES;
         for (int k = 3; k < argc; k++) {
             if (!strcmp(argv[k], "--grep") && k + 1 < argc) key = argv[++k];
             else if (!strcmp(argv[k], "--lines") && k + 1 < argc) lines = atoi(argv[++k]);
@@ -266,6 +292,23 @@ int cmd_mesh(int argc, char **argv)
         if (k + 1 < argc && !strcmp(argv[k], "--timeout")) { tmo = atoi(argv[k + 1]); k += 2; }
         if (k != argc || (!strcmp(argv[4], "version") && !val)) { fprintf(stderr, T("usage: custhub wait <name> <online|offline|reachable|direct|version X> [--timeout seconds]\n")); return 2; }
         return cmd_wait(argv[2], argv[3], argv[4], val, tmo);
+    }
+    if (!strcmp(c, "files")) {
+        if (argc < 5 || argc > 6 || !grant_id_ok(argv[4]) ||
+            (argc == 6 && !grant_cursor(argv[5]))) {
+            fprintf(stderr, T("usage: custhub files <name> <grant> [cursor]\n")); return 2;
+        }
+        return grant_query(argv[2], argv[3], GA_LIST, argv[4], argc == 6 ? argv[5] : NULL, JSON, NULL);
+    }
+    if (!strcmp(c, "capabilities") || !strcmp(c, "device") || !strcmp(c, "receipt") || !strcmp(c, "hash")) {
+        int hash = !strcmp(c, "hash"), receipt = !strcmp(c, "receipt");
+        if (argc < 5 || argc > 6 || !grant_id_ok(argv[4]) ||
+            (argc == 6 && !(receipt || hash)) || (hash && argc != 6) ||
+            (receipt && argc == 6 && !grant_id_ok(argv[5]))) {
+            fprintf(stderr, T("usage: custhub capabilities|device|receipt|hash <name> <grant> [task|file]\n")); return 2;
+        }
+        int action = hash ? GA_HASH : receipt ? GA_RECEIPT : !strcmp(c, "device") ? GA_STATUS : GA_CAPS;
+        return grant_query(argv[2], argv[3], action, argv[4], argc == 6 ? argv[5] : receipt ? argv[4] : NULL, JSON, NULL);
     }
     if (argc == 6 && !strcmp(c, "send")) return cmd_send(argv[2], argv[3], argv[4], argv[5], JSON);   /* custhub send local_file A-2 remote_path */
     if (argc == 6 && !strcmp(c, "pull")) return cmd_pull(argv[2], argv[3], argv[4], argv[5], JSON);   /* custhub pull local_path A-2 remote_file */
@@ -374,6 +417,24 @@ int cmd_mesh(int argc, char **argv)
                  "  custhub version | code | help [all]\n"
                  "  CUSTHUB_LANG=en|zh|es|pt|fr|ru|ja   display language (default: the system language; logs and --json are always English)\n");
     if (all) T_LINES(o, "\n"
+                 "Scoped access for devices and agents (use --json to read results)\n"
+                 "  custhub inventory --json\n"
+                 "  custhub pass --json\n"
+                 "  custhub mcp --grant ID [--grant ID ...] [--dir DIR] [--max-bytes N]\n"
+                 "              [--http PORT --token-file FILE [--origin https://HOST]]\n"
+                 "  custhub capabilities|device <name> <grant>\n"
+                 "  custhub files <name> <grant> [cursor]\n"
+                 "  custhub netcheck|log <name> --grant <grant>\n"
+                 "  custhub send <local> <name> <remote> --grant <grant> [--task <task>] [--wait <seconds>]\n"
+                 "  custhub pull <local> <name> <remote> --grant <grant> [--wait <seconds>]\n"
+                 "  custhub receipt <name> <grant> [<task>]\n"
+                 "  custhub hash <name> <grant> <file>\n"
+                 "  custhub key pass --to <name> --path <dir> --grant read|write|rw|once\n"
+                 "  custhub key pass --to <name> --svc photos --grant read|write\n"
+                 "  custhub key pass --to <name> --svc status|info --grant read\n"
+                 "  custhub key pass --to <name> --svc compute --grant hash\n"
+                 "  custhub key revoke <name> <grant>\n"
+                 "\n"
                  "Rarely needed\n"
                  "  custhub join --github repository | --seed file [--user]   choose the seed; --user = user mode (home directory, no root)\n"
                  "  custhub run [node directory]           what the system service runs\n"
@@ -385,7 +446,7 @@ int cmd_mesh(int argc, char **argv)
 }
 
 /* custhub pass [--dir dir] [file]: with a file = install a pass sent by someone else; without one = list passes on this machine. Both go through this machine's daemon (also available to accounts in the custhub group) */
-int cmd_pass_local(int argc, char **argv)
+int cmd_pass_local(int argc, char **argv, int json)
 {
     const char *dir = NULL, *file = NULL;
     for (int i = 0; i < argc; i++) {
@@ -402,7 +463,7 @@ int cmd_pass_local(int argc, char **argv)
         if (n <= 0) { fprintf(stderr, T("cannot read %s\n"), file); return 1; }
         int k = snprintf(line, sizeof line, "PASSPUT ");
         b64_encode((const uint8_t *)t, (size_t)n, line + k);
-    } else snprintf(line, sizeof line, "PASSLS");
+    } else snprintf(line, sizeof line, "PASSLS%s", json ? " json" : "");
     return cmd_ctl(dir, line);
 }
 int cmd_passcheck(char **a)

@@ -122,7 +122,7 @@ PW=$((base+30)); (cd "$T/web" && exec python3 -m http.server $PW --bind 127.0.0.
 sleep 0.5
 CUSTHUB_MESH_LONELY_S=2 CUSTHUB_REL_URL="http://127.0.0.1:$PW/" $M run "$T/adm" &
 wait_for 20 up adm b
-ok "Address book gone and member list address unreachable: automatically fetches the published seed and reconnects to b" 'up adm b && grep -q "isolated: [1-9][0-9]* new reachable addresses from the published seed" "$T/adm.log"'
+ok "Address book gone and member list address unreachable: automatically fetches the published seed and reconnects to b" 'up adm b && grep -q "[1-9][0-9]* new reachable addresses from the published seed" "$T/adm.log"'
 
 echo "== 7 Restart during the observation period: resume without starting over"
 kill -9 $(pgrep -f "$M run $T/b") 2>/dev/null; sleep 1

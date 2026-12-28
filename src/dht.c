@@ -4,7 +4,7 @@
  *         Use the BEP44 signature itself (signed with the node's key). Readers verify it against the public key in the member list to reject forgeries. Ignore records whose t is more than 3 hours old.
  *   Publish: Nodes with an entry (static public IP / mapped public IP / reachable IPv6) publish it immediately on change (seq = current time in seconds, strictly increasing), otherwise refresh every 45 minutes (DHT records expire in about 2 hours).
  *         If the entry disappears, publish an empty record to overwrite the old one.
- *   Lookup: When this machine is isolated (no links for one minute), look up a few members' entries, add them to the address book and dial them. Use custhub dht get <name> for manual lookup.
+ *   Lookup: During isolation or a suspected partition, look up members' entries, add them to the address book and dial them. Use custhub dht get <name> for manual lookup.
  *   Implementation: Client only (all queries include ro=1 so other DHT nodes will not treat this machine as a routing node). One lookup at a time: iterate get from bootstrap nodes, following returned nodes toward the target.
  *         Once all results are in, get selects the latest valid record and put sends to the closest 8 nodes (with their tokens). IPv4 only. Custom SHA1 / bencode implementations, no external libraries. */
 #include "mesh.h"
@@ -118,6 +118,7 @@ static void gn_save(void)
     for (int i = 0; i < ngn; i++) { for (int k = 0; k < 20; k++) l += (size_t)snprintf(t + l, sizeof t - l, "%02x", GN[i].id[k]); l += (size_t)snprintf(t + l, sizeof t - l, " %s %d\n", GN[i].ip, GN[i].port); }
     m_write(p, t, l);
 }
+#define DHT_REPLY_MS 1500
 static char boot_ip[12][16]; static int boot_port[12], nboot; static int64_t boot_at;
 
 static void dist(const uint8_t a[20], const uint8_t b[20], uint8_t o[20]) { for (int i = 0; i < 20; i++) o[i] = a[i] ^ b[i]; }
@@ -141,8 +142,13 @@ static void add_cand(const uint8_t id[20], const char *ip, int port)
 
 static void boot(void)
 {
-    if (!nboot || now_ms() - boot_at > 3600000) {         /* Bootstrap nodes: public Mainline DHT routing nodes (not ours), resolved hourly. */
-        nboot = 0; boot_at = now_ms();
+    /* Synchronous DNS must never stall a live link. Reuse cached routers
+     * and numeric bootstrap addresses until isolated or running the CLI. */
+    int live = 0;
+    for (int i = 0; i < MAXC; i++) if (G.c[i].state == C_UP) { live = 1; break; }
+    if (!nboot || (!live && (!boot_at || now_ms() - boot_at > 3600000))) {
+        nboot = 0;
+        if (!live) boot_at = now_ms();
         const char *e = getenv("CUSTHUB_DHT_BOOT");      /* Test: "IP:port,IP:port" */
         /* Try domain names first. Local DNS often poisons these names, so include their current IPs as fallbacks (all public BT community infrastructure). */
         static const char *pub[] = { "router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "router.utorrent.com:6881", "dht.libtorrent.org:25401",
@@ -152,7 +158,7 @@ static void boot(void)
         char *sv = NULL;
         for (char *t = m_tok(list, ",", &sv); t && nboot < 12; t = m_tok(NULL, ",", &sv)) {
             char h[64]; int p, dup = 0;
-            if (hostport(t, h, sizeof h, &p) || p_resolve4(h, boot_ip[nboot], sizeof boot_ip[0])) continue;
+            if (hostport(t, h, sizeof h, &p) || p_resolve4(h, boot_ip[nboot], sizeof boot_ip[0], live)) continue;
             for (int k = 0; k < nboot; k++) if (!strcmp(boot_ip[k], boot_ip[nboot]) && boot_port[k] == p) dup = 1;
             if (!dup) boot_port[nboot++] = p;
         }
@@ -269,8 +275,8 @@ void dht_step(void)
         return;
     }
     for (int i = 0; i < D.nc; i++) {
-        if (D.c[i].st == 1 && now - D.c[i].at > 1500) D.c[i].st = 3;
-        if (D.c[i].gst == 1 && now - D.c[i].gat > 1500) D.c[i].gst = 3;
+        if (D.c[i].st == 1 && now - D.c[i].at > DHT_REPLY_MS) D.c[i].st = 3;
+        if (D.c[i].gst == 1 && now - D.c[i].gat > DHT_REPLY_MS) D.c[i].gst = 3;
     }
     /* Sort by distance: simple insertion sort (up to 96 nodes). */
     for (int i = 1; i < D.nc; i++) for (int j = i; j > 0 && closer(&D.c[j], &D.c[j - 1]); j--) { cand_t t = D.c[j]; D.c[j] = D.c[j - 1]; D.c[j - 1] = t; }
@@ -311,8 +317,8 @@ static int start(const uint8_t k[32], int op, void (*done)(int))
     uint8_t m[64]; memcpy(m, k, 32); memcpy(m + 32, SALT, strlen(SALT)); dht_sha1(m, 32 + strlen(SALT), D.target);
     D.op = op; D.done = done; D.got = 0; D.seq = -1; D.vlen = 0; D.put_at = 0; D.puts_ok = D.puts_sent = 0;
     uint8_t r[2]; rnd(r, 2); D.tid = (uint16_t)((r[0] << 8 | r[1]) & 0xfffc);
-    D.deadline = now_ms() + 15000;
     boot();
+    D.deadline = now_ms() + 15000;
     if (!D.nc) { p_close(D.fd); D.fd = -1; D.op = 0; return -1; }
     return 0;
 }
@@ -333,7 +339,7 @@ int dht_put_start(const uint8_t k[32], const uint8_t sk[64], const char *v, int6
 }
 int dht_puts_ok(void) { return D.puts_ok; }
 
-/* ---------- Daemon: publish this machine's entry / look up others when isolated ---------- */
+/* ---------- Daemon: publish this machine's entry / look up missing members ---------- */
 static char pubbed[300], last_put[300], dstate[300];
 static int64_t next_pub, pub_wall, next_find; static int put_n, fidx;
 
@@ -345,7 +351,7 @@ static void my_value(char *o, size_t cap)
 static void put_done(int ok)
 {
     put_n = dht_puts_ok();
-    if (ok) { snprintf(last_put, sizeof last_put, "%s", pubbed); pub_wall = wall_ms(); next_pub = now_ms() + 45 * 60000; logf_("DHT: entry published (stored by %d DHT nodes): %s", put_n, pubbed); snprintf(dstate, sizeof dstate, N_("published")); }
+    if (ok) { snprintf(last_put, sizeof last_put, "%s", pubbed); pub_wall = wall_ms(); next_pub = now_ms() + DHT_REFRESH_MS; logf_("DHT: entry published (stored by %d DHT nodes): %s", put_n, pubbed); snprintf(dstate, sizeof dstate, N_("published")); }
     else { next_pub = now_ms() + 5 * 60000; snprintf(dstate, sizeof dstate, N_("publish failed (DHT unreachable?), retrying in 5 minutes")); }   /* When dht_tick sees "failure", wait until next_pub. */
 }
 
@@ -364,15 +370,15 @@ static void find_done(int ok)
     char b64[48], line[300]; b64_encode(find_ed, 32, b64);
     snprintf(line, sizeof line, "%s %s %s", b64, v4, strcmp(v6, "-") ? v6 : "");
     (void)m;
-    if (hint_import(line)) { logf_("DHT: found entry of %s v4=%s v6=%s (published %lld s ago), added to the address book", name_of(find_ed), v4, v6, (long long)(wall_ms() / 1000 - t)); targets_sync(); }
+    if (hint_import(line, seq)) { logf_("DHT: found entry of %s v4=%s v6=%s (published %lld s ago), added to the address book", name_of(find_ed), v4, v6, (long long)(wall_ms() / 1000 - t)); targets_sync(); }
 }
 
-void dht_tick(int lonely)
+int64_t dht_tick(int lonely, const member_t *target)
 {
     static int64_t last_try, retry_at;
-    if (getenv("CUSTHUB_DHT_OFF") || !member_by_ed(G.id.ed)) return;
+    if (getenv("CUSTHUB_DHT_OFF") || !member_by_ed(G.id.ed)) return 0;
     dht_step();
-    if (D.op) return;
+    if (D.op) return now_ms() + DHT_REPLY_MS;
     int64_t now = now_ms();
     char v[300]; my_value(v, sizeof v);
     int empty = !strcmp(v, "custhub1 v4=- m=0 v6=-"), changed = strcmp(v, last_put) != 0;
@@ -382,21 +388,26 @@ void dht_tick(int lonely)
         char full[340]; int64_t seq = wall_ms() / 1000; snprintf(full, sizeof full, "%s t=%lld", v, (long long)seq);
         if (!dht_put_start(G.id.ed, G.id.edsk, full, seq, put_done)) snprintf(dstate, sizeof dstate, N_("publishing"));
         else retry_at = now + 60000;
-        return;
+        return now + DHT_REPLY_MS;
     }
     if (dstate[0] && strstr(dstate, "failed") && !D.op) retry_at = next_pub;
-    if (lonely && now >= next_find) {                    /* Isolated: look up members in the member list in round-robin order. */
-        int n = G.trust.n; if (!n) return;
+    if (now < next_find) return next_find;
+    if (lonely) {  /* Fully isolated: keep the existing round-robin search. */
+        int n = G.trust.n;
         for (int k = 0; k < n; k++) {
             member_t *mm = &G.trust.m[(fidx + k) % n];
             if (!memcmp(mm->ed, G.id.ed, 32)) continue;
             fidx = (fidx + k + 1) % n;
-            memcpy(find_ed, mm->ed, 32);
-            if (!dht_get_start(mm->ed, find_done)) snprintf(dstate, sizeof dstate, N_("isolated: looking up the entry of %s in the DHT"), mm->name);
+            target = mm;
             break;
         }
-        next_find = now + 20000;
     }
+    if (!target) return 0;
+    memcpy(find_ed, target->ed, 32);
+    if (!dht_get_start(find_ed, find_done) && lonely)
+        snprintf(dstate, sizeof dstate, N_("isolated: looking up the entry of %s in the DHT"), target->name);
+    next_find = now + DHT_FIND_MS;
+    return 0;
 }
 
 void dht_text(buf_t *o)

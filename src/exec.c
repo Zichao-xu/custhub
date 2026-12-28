@@ -57,14 +57,9 @@ static void finish(xt_t *x, const char *err)
 /* Target -> space-separated names (the daemon has position records and knows each machine's platform and online status). 0 success; 1 cannot query the daemon; 2 daemon rejected the request (out contains the reason) */
 static int ask_names(const char *dir, const char *expr, char *out, size_t cap)
 {
-    char rq[1100]; int rl = snprintf(rq, sizeof rq, "TARGETS %s\n", expr);
-    if (rl >= (int)sizeof rq) { snprintf(out, cap, T("target expression too long")); return 2; }
-    int fd = ctl_open_raw(dir);
-    if (fd < 0) return 1;
-    if (p_send(fd, rq, (size_t)rl) != rl) { p_close(fd); return 1; }
-    size_t n = 0; long r;
-    while (n < cap - 1 && (r = p_recv(fd, out + n, cap - 1 - n)) > 0) n += (size_t)r;
-    p_close(fd); out[n] = 0;
+    char rq[1100]; int rl = snprintf(rq, sizeof rq, "TARGETS %s", expr);
+    if (rl < 0 || rl >= (int)sizeof rq - 1) { snprintf(out, cap, T("target expression too long")); return 2; }
+    if (ctl_req(dir, rq, out, cap) < 0) return 1;
     char *nl = strchr(out, '\n'); if (nl) *nl = 0;
     if (!out[0]) { snprintf(out, cap, T("no answer from the daemon (old version?)")); return 2; }
     if (!strncmp(out, "ERR ", 4)) { memmove(out, out + 4, strlen(out + 4) + 1); return 2; }

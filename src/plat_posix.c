@@ -35,6 +35,7 @@
 #include <net/if.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
+#include <TargetConditionals.h>
 #endif
 
 static int would(int e) { return e == EAGAIN || e == EWOULDBLOCK || e == EINTR; }
@@ -257,12 +258,59 @@ void rnd(uint8_t *out, size_t n)
 
 int64_t p_disk_free(const char *dir) { struct statvfs s; return statvfs(dir, &s) ? -1 : (int64_t)s.f_bavail * (int64_t)s.f_frsize; }
 int p_replace(const char *from, const char *to) { return rename(from, to) ? -1 : 0; }
+int p_publish_new(const char *from, const char *to)
+{
+    if (link(from, to)) return -1;
+    unlink(from);
+    return 0;
+}
+void *p_part_open(const char *path, int resume)
+{
+    int fd = open(path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | (resume ? O_APPEND : O_CREAT), 0600);
+    if (fd < 0) return NULL;
+    struct stat st;
+    FILE *f = NULL;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+        (resume || !ftruncate(fd, 0))) f = fdopen(fd, resume ? "ab" : "wb");
+    if (!f) close(fd);
+    return f;
+}
 void *p_fopen(const char *path, const char *mode) { return fopen(path, mode); }
 int p_fseek64(void *f, int64_t off) { return fseeko((FILE *)f, (off_t)off, SEEK_SET) ? -1 : 0; }
 int64_t p_fsize(const char *path) { struct stat st; return !stat(path, &st) && S_ISREG(st.st_mode) ? (int64_t)st.st_size : -1; }
+int p_files_next(void **scan, const char *root, char *name, size_t cap, int64_t *size)
+{
+    DIR *d = *scan;
+    if (!d) {
+        int fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return -1;
+        d = fdopendir(fd);
+        if (!d) { close(fd); return -1; }
+        *scan = d;
+    }
+    errno = 0;
+    struct dirent *e = readdir(d);
+    if (!e) return errno ? -1 : 0;
+    name[0] = 0;
+    struct stat st;
+    if (*e->d_name == '.' || strlen(e->d_name) >= cap ||
+        fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) return 1;
+#ifdef UF_HIDDEN
+    if (st.st_flags & UF_HIDDEN) return 1;
+#endif
+    strcpy(name, e->d_name);
+    *size = (int64_t)st.st_size;
+    return 1;
+}
+void p_files_close(void *scan) { if (scan) closedir((DIR *)scan); }
 int p_stderr_tty(void) { return isatty(2); }
 void p_hide_console(void) { }
 
+#if TARGET_OS_IOS
+int p_autostart_on(const char *name) { return 0; }
+int p_autostart(const char *name, int on, const char *args, char *why, size_t wcap) { return -1; }
+void p_notify(const char *title, const char *msg) { }
+#else
 static int as_write(const char *p, const char *t, size_t n)
 {
     FILE *f = fopen(p, "wb");
@@ -328,6 +376,7 @@ void p_notify(const char *title, const char *msg)
 #endif
     if (system(cmd)) { /* No notification service: nonfatal */ }
 }
+#endif
 int p_isdir(const char *path) { struct stat st; return !stat(path, &st) && S_ISDIR(st.st_mode); }
 int p_remove(const char *path) { return remove(path); }
 char p_sep(void) { return '/'; }
@@ -387,6 +436,14 @@ int p_pair(int fd[2])
     return 0;
 }
 
+#if TARGET_OS_IOS
+/* No terminal or child processes on a sandboxed node. */
+int p_pty_open(const char *cmd, int rows, int cols, const char *term, int *fd, char *why, size_t wcap) { return -1; }
+void p_pty_resize(int h, int rows, int cols) { }
+int p_pty_exit(int h, int *code) { return -1; }
+void p_pty_close(int h) { }
+void p_pty_eof(int h) { }
+#else
 #define MAXPTY 32
 static struct { int used, mfd, exited, code; pid_t pid; } PT[MAXPTY];
 
@@ -527,6 +584,7 @@ void p_pty_eof(int h)
     if (write(PT[h].mfd, &eot, 1) < 0) { /* Ignore write failures */ }
 }
 
+#endif
 int p_stdin_fd(void) { return 0; }
 
 int p_stdout_write(const void *b, size_t n)
@@ -544,10 +602,11 @@ int p_stdout_write(const void *b, size_t n)
 char **p_args_utf8(int argc, char **argv) { (void)argc; return argv; }
 
 /* ---------- UDP ---------- */
-int p_resolve4(const char *host, char *ip, size_t cap)
+int p_resolve4(const char *host, char *ip, size_t cap, int numeric)
 {
     struct addrinfo hints, *ai = NULL;
     memset(&hints, 0, sizeof hints); hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
+    if (numeric) hints.ai_flags = AI_NUMERICHOST;
     if (getaddrinfo(host, NULL, &hints, &ai) || !ai) return -1;
     int r = inet_ntop(AF_INET, &((struct sockaddr_in *)ai->ai_addr)->sin_addr, ip, (socklen_t)cap) ? 0 : -1;
     freeaddrinfo(ai);
@@ -631,7 +690,7 @@ int p_lo_addr(const char *ips, int ask, char *why, size_t wcap)
 #endif
         nl += (size_t)snprintf(need + nl, sizeof need - nl, "%s%s", nl ? " " : "", ip);
     }
-#ifdef __APPLE__                                        /* macOS loopback has only 127.0.0.1 / ::1; add other addresses as individual aliases (lost on reboot), then install a boot task to restore them */
+#if defined(__APPLE__) && !TARGET_OS_IOS                /* macOS loopback has only 127.0.0.1 / ::1; add other addresses as individual aliases (lost on reboot), then install a boot task to restore them */
     if (!need[0]) return bad ? -1 : 0;
     int root = geteuid() == 0;
     if (!root && !(ask && isatty(0))) { snprintf(why, wcap, N_("macOS needs an administrator to add the address %s once: run custhub forward ip in a terminal (asks for your password)"), need); return -1; }
@@ -784,6 +843,16 @@ int p_self_path(char *out, size_t cap)
 #endif
 }
 
+#if TARGET_OS_IOS
+/* Updates are installed by iOS. The portable network loop never runs programs. */
+int p_run(const char *const *argv, char *out, size_t cap, int timeout_s) { return -1; }
+void p_make_exec(const char *path) { }
+void p_drop_aside(const char *exe) { }
+void p_exec_self(const char *exe, const char *const *argv) { }
+int p_fetch_start(const char *url, const char *out) { return -1; }
+int p_fetch_poll(int h) { return -1; }
+void p_fetch_kill(int h) { }
+#else
 int p_run(const char *const *argv, char *out, size_t cap, int timeout_s)
 {
     int fd[2];
@@ -873,6 +942,7 @@ void p_fetch_kill(int h)
     kill(FP[h], SIGKILL); waitpid(FP[h], NULL, 0); FP[h] = 0;
 }
 
+#endif
 /* ---------- Deployment ---------- */
 static int is_file(const char *p) { struct stat st; return stat(p, &st) == 0 && S_ISREG(st.st_mode); }
 #ifdef __linux__
@@ -986,6 +1056,7 @@ const char *p_service_kind(void)
     return "";
 }
 
+#if !TARGET_OS_IOS
 #define SD_UNIT "/etc/systemd/system/custhub.service"
 #define PROCD   "/etc/init.d/custhub"
 #define PLIST   "/Library/LaunchDaemons/com.custhub.run.plist"
@@ -1019,6 +1090,7 @@ static int put_file(const char *dir, const char *path, const char *text, int exe
     return ok ? 0 : -1;
 }
 
+#endif
 /* ---------- Android startup at boot ----------
  * With root (Magisk / KernelSU / APatch all support /data/adb/service.d): install a boot script that waits for boot to complete, starts custhub and restarts it 5 seconds after a crash; custhub drops privileges to adb before running
  * Without root: the system provides no boot hook, so custhub can only run in the background and someone must start it again after a reboot
@@ -1136,6 +1208,9 @@ int p_sys_proxy(char *out, size_t cap)
 }
    /* Phones default to outbound connections only, with no listening or router changes */
 
+#if TARGET_OS_IOS
+void p_group_share(const char *path, int dir) { }
+#else
 int p_service_ready(char *why, size_t wcap) { (void)why; (void)wcap; return 0; }
 
 int p_service_install(const char *exe, const char *dir, char *why, size_t wcap)
@@ -1444,6 +1519,7 @@ int p_elevate(int argc, char **argv)
     return -1;
 }
 
+#endif
 /* ---------- Identify this machine ---------- */
 #ifndef __APPLE__
 static void read_line_file(const char *p, char *out, size_t cap)
@@ -1469,9 +1545,9 @@ void p_machine(char *os, size_t ocap, char *model, size_t mcap)
     os[0] = model[0] = 0;
 #ifdef __APPLE__
     char v[64] = "", m[96] = ""; size_t n = sizeof v;
-    if (!sysctlbyname("kern.osproductversion", v, &n, NULL, 0)) snprintf(os, ocap, "macOS %s", v);
+    if (!sysctlbyname("kern.osproductversion", v, &n, NULL, 0)) snprintf(os, ocap, TARGET_OS_IOS ? "iOS %s" : "macOS %s", v);
     n = sizeof m;
-    if (!sysctlbyname("hw.model", m, &n, NULL, 0)) snprintf(model, mcap, "Apple %s", m);
+    if (!sysctlbyname(TARGET_OS_IOS ? "hw.machine" : "hw.model", m, &n, NULL, 0)) snprintf(model, mcap, "Apple %s", m);
 #else
 #ifdef __linux__
     if (is_android()) {                                 /* "Android 12 (version number)", "manufacturer model" */

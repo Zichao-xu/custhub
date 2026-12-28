@@ -26,7 +26,7 @@ void log_tail(buf_t *o, int lines, const char *key)
     char *start = from ? strchr(b, '\n') : b;           /* Start with the next line after the truncation point */
     if (!start) return;
     if (from) start++;
-    if (lines <= 0 || lines > 5000) lines = 100;
+    if (lines <= 0 || lines > 5000) lines = LOG_DEFAULT_LINES;
     /* Count backward to find lines lines containing the keyword, then output them in forward order */
     char *e = b + n; int cnt = 0; char *cut = start;
     while (e > start) {
@@ -41,10 +41,65 @@ void log_tail(buf_t *o, int lines, const char *key)
     }
 }
 
+/* A scoped grant sees only event types and local times. No free-form fields
+ * such as peer names, paths, service arguments or error text leave the node. */
+static const char *event_type(const char *msg)
+{
+    if (!strncmp(msg, "start: ", 7)) return "start";
+    if (!strncmp(msg, "listening on ", 13)) return "listening";
+    if (!strncmp(msg, "cannot listen on ", 17)) return "listen.failed";
+    if (!strncmp(msg, "local network changed: ", 23)) return "network.changed";
+    if (!strncmp(msg, "link up ", 8)) return "link.up";
+    if (!strncmp(msg, "link down ", 10)) return "link.down";
+    if (!strncmp(msg, "connect ", 8)) return "connect.failed";
+    if (!strncmp(msg, "access start: ", 14)) return "access.start";
+    if (!strncmp(msg, "access end: ", 12)) return "access.end";
+    if (!strncmp(msg, "access denied: ", 15)) return "access.denied";
+    if (!strncmp(msg, "file: receiving ", 16)) return "file.receiving";
+    if (!strncmp(msg, "file: received ", 15)) return "file.received";
+    if (!strncmp(msg, "file: sent ", 11)) return "file.sent";
+    if (!strncmp(msg, "shell started ", 14)) return "shell.started";
+    if (!strncmp(msg, "shell failed to start: ", 23)) return "shell.failed";
+    if (!strncmp(msg, "shell exited ", 13)) return "shell.exited";
+    if (!strncmp(msg, "UPnP: not mapped ", 17)) return "upnp.failed";
+    return NULL;
+}
+
+static int log_events(buf_t *out)
+{
+    buf_t tail = { 0 };
+    int rc = -1, first = 1;
+    log_tail(&tail, LOG_DEFAULT_LINES, "");
+    if (buf_add(&tail, "", 1) || buf_add(out, "{\"events\":[", 11)) goto done;
+    char *save = NULL;
+    for (char *s = m_tok((char *)tail.p, "\n", &save); s; s = m_tok(NULL, "\n", &save)) {
+        /* Match logf_ timestamps exactly before including them in JSON. */
+        static const char stamp[] = "00-00 00:00:00.000 [";
+        size_t k = 0;
+        while (stamp[k] && (stamp[k] == '0' ? s[k] >= '0' && s[k] <= '9' : s[k] == stamp[k])) k++;
+        if (stamp[k]) continue;
+        const char *msg = strstr(s + k, "] ");
+        if (!msg) continue;
+        const char *type = event_type(msg + 2);
+        if (!type) continue;
+        char item[96];
+        int n = snprintf(item, sizeof item, "%s{\"time\":\"%.*s\",\"type\":\"%s\"}", first ? "" : ",", (int)k - 2, s, type);
+        if (n < 0 || (size_t)n >= sizeof item || buf_add(out, item, (size_t)n)) goto done;
+        first = 0;
+    }
+    rc = buf_add(out, "]}\n", 3);
+done:
+    buf_free(&tail);
+    return rc;
+}
+
 int info_accept(const char *req, char *why, size_t wcap)
 {
     buf_t o = { 0 };
-    if (!strcmp(req, "info:netcheck")) netcheck_text(&o);
+    if (!strncmp(req, "net:", 4) && grant_req(req)) netcheck_scoped_json(&o);
+    else if (!strncmp(req, "logs:", 5) && grant_req(req)) {
+        if (log_events(&o)) { buf_free(&o); snprintf(why, wcap, N_("cannot open a channel")); return -1; }
+    } else if (!strcmp(req, "info:netcheck")) netcheck_text(&o);
     else if (!strcmp(req, "info:netcheck:json")) netcheck_json(&o);
     else if (!strcmp(req, "info:ls")) ls_text(&o, 0);
     else if (!strncmp(req, "info:log:", 9)) {
@@ -57,6 +112,11 @@ int info_accept(const char *req, char *why, size_t wcap)
         log_tail(&o, lines, key);
     } else if (!strncmp(req, "lanid:", 6)) { if (fwd_lanid_text(&o, req + 6, why, wcap)) { buf_free(&o); return -1; } }   /* Guest requests the LAN device's number (fwd.c) */
     else { snprintf(why, wcap, N_("unknown info request")); return -1; }
+    return info_reply(o, why, wcap);
+}
+
+int info_reply(buf_t o, char *why, size_t wcap)
+{
     for (int k = 0; k < MAXI; k++) if (!I[k].used) {
         int sp[2];
         if (p_pair(sp)) { buf_free(&o); snprintf(why, wcap, N_("cannot open a channel")); return -1; }

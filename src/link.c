@@ -34,7 +34,11 @@ static int conn_alloc(int fd, int initiator)
     return -1;
 }
 
-int addr_fam(const char *a) { return a && a[0] == '[' ? 6 : 4; }
+int addr_fam(const char *a)
+{
+    if (!a || !a[0] || !strcmp(a, "-")) return 0;
+    return a[0] == '[' ? 6 : 4;
+}
 
 int local_ip6(char *out, size_t cap)
 {
@@ -83,6 +87,8 @@ static int raw_send(conn_t *c, const uint8_t *m, size_t n)
 int conn_send(int i, int type, uint32_t sid, const void *pl, size_t n)
 {
     conn_t *c = &G.c[i];
+    if (c->guest && *c->gp.grant && type != F_PING && type != F_PONG &&
+        type != F_DATA && type != F_FIN && type != F_CLOSE && type != F_CREDIT) return -1;
     if (c->state != C_UP || n > MAXMSG - 5 - 16) return -1;
     static uint8_t f[MAXMSG], ct[MAXMSG];
     f[0] = (uint8_t)type;
@@ -106,7 +112,6 @@ void conn_close(int i, const char *why)
     for (int t = 0; t < G.nt; t++) if (G.t[t].conn == i) {
         target_t *tg = &G.t[t];
         tg->conn = -1;
-        if (c->state != C_UP) tg->dfail++;               /* Connection failed (direct or via proxy): use this to rotate proxies if configured */
         snprintf(tg->why, sizeof tg->why, "%s", pending ? N_("registered, waiting for approval") : why);
         tg->next_try = now_ms() + (pending ? PENDING_BACKOFF : tg->backoff);   /* Backoff has already doubled in dial */
         if (pending) logf_("registered with %s, waiting for approval (again in %lld s)", tg->name, (long long)(PENDING_BACKOFF / 1000));
@@ -164,7 +169,7 @@ static void on_up(int i)
         return;
     }
     logf_("link up %s (%s, %s%s%s)", name_of(c->peer), c->udp ? "UDP" : c->punch ? "punched" : c->initiator ? "outbound" : "inbound", c->addr, c->proxy ? ", via proxy" : "", c->guest ? ", guest" : "");
-    for (int t = 0; t < G.nt; t++) if (G.t[t].conn == i) { G.t[t].backoff = 1000; snprintf(G.t[t].why, sizeof G.t[t].why, "%s", c->proxy ? N_("up via proxy") : "up"); if (!c->proxy) G.t[t].dfail = 0; }
+    for (int t = 0; t < G.nt; t++) if (G.t[t].conn == i) { G.t[t].backoff = 1000; snprintf(G.t[t].why, sizeof G.t[t].why, "%s", c->proxy ? N_("up via proxy") : "up"); G.t[t].attempt = 0; }
     for (int t = 0; t < G.nt; t++) if (G.t[t].conn6 == i) { G.t[t].back6 = 1000; snprintf(G.t[t].why6, sizeof G.t[t].why6, "up"); }
     G.last_up_ms = now_ms();
     dedupe(i);
@@ -177,6 +182,9 @@ static void on_frame(int i, const uint8_t *f, size_t n)
     int type = f[0];
     uint32_t sid = (uint32_t)f[1] << 24 | (uint32_t)f[2] << 16 | (uint32_t)f[3] << 8 | f[4];
     const uint8_t *pl = f + 5; size_t pn = n - 5;
+    if (G.c[i].guest && *G.c[i].gp.grant && (type < F_PING || type > F_CREDIT || type == F_REC || type == F_TRUST)) {
+        conn_close(i, N_("bad request")); return;
+    }
     switch (type) {
     case F_PING:  conn_send(i, F_PONG, 0, pl, pn < 16 ? pn : 0); break;   /* Echo the timestamp unchanged */
     case F_PONG:
@@ -251,6 +259,8 @@ static int guest_admit(conn_t *c, const uint8_t *pl, long n)
         logf_("pass of guest ?%.8s rejected (%s), treated as a registration", edb, why);
         return 0;
     }
+    if (c->web_mode && (!c->gp.grant[0] || !c->gp.target[0] || !strcmp(c->gp.svc, "revoke"))) return 0;
+    if (c->web_mode == WEB_DROP && (strcmp(c->gp.svc, "drop") || !(c->gp.rights & GR_ONCE))) return 0;
     c->guest = 1; c->pm = NULL; memcpy(c->peer, ed, 32);
     return 1;
 }
@@ -263,6 +273,7 @@ static void on_msg(int i, uint8_t *m, size_t n)
         long r = hs_read1(&c->hs, m, n, pl, sizeof pl);
         if (r < 0) { conn_close(i, N_("handshake failed")); return; }
         member_t *pm = member_by_x(c->hs.rs);
+        if (pm && c->web_mode) { conn_close(i, N_("bad grant")); return; }
         if (pm && r >= 6 && !memcmp(pl + r - 6, " probe", 6)) {   /* A member connected to test this machine's port: the handshake authenticated this machine; disconnect after replying */
             long w = hs_write2(&c->hs, (const uint8_t *)HELLO, sizeof HELLO - 1, out, &c->tx, &c->rx);
             raw_send(c, out, (size_t)w);
@@ -275,6 +286,10 @@ static void on_msg(int i, uint8_t *m, size_t n)
             raw_send(c, out, (size_t)w);
             on_up(i);
             return;
+        }
+        if (!pm && (c->web_mode || memchr(pl, '\n', (size_t)r) || mesh_host)) {
+            /* A presented but rejected pass is not a check-in. */
+            conn_close(i, N_("bad grant")); return;
         }
         if (!pm) {
             /* Unlisted node checking in: record it, finish the handshake, send the current member list, then disconnect (once approved, it can use this list to join as a full member) */
@@ -356,7 +371,18 @@ void conn_feed(int i, const uint8_t *tmp, size_t r)
         conn_write(i);
         return;
     }
-    if (c->state == C_HS && !c->initiator && !c->udp && c->in.len >= 4 && !memcmp(c->in.p, "GET ", 4)) {   /* Regular HTTP download (rel.c): the first handshake message's length prefix cannot be "GE" */
+    /* A browser bridge always writes this prefix before forwarding any bytes.
+     * It only narrows admission. The holder still proves possession in Noise. */
+    if (c->state == C_HS && !c->initiator && !c->udp && !c->web_mode) {
+        if (c->in.len >= sizeof WEB_DROP_PREFIX - 1 && !memcmp(c->in.p, WEB_DROP_PREFIX, sizeof WEB_DROP_PREFIX - 1)) {
+            c->web_mode = WEB_DROP;
+            buf_eat(&c->in, sizeof WEB_DROP_PREFIX - 1);
+        } else if (c->in.len >= sizeof WEB_SCOPE_PREFIX - 1 && !memcmp(c->in.p, WEB_SCOPE_PREFIX, sizeof WEB_SCOPE_PREFIX - 1)) {
+            c->web_mode = WEB_SCOPED;
+            buf_eat(&c->in, sizeof WEB_SCOPE_PREFIX - 1);
+        }
+    }
+    if (c->state == C_HS && !c->initiator && !c->udp && !c->web_mode && c->in.len >= 4 && !memcmp(c->in.p, "GET ", 4)) {   /* Regular HTTP download (rel.c): the first handshake message's length prefix cannot be "GE" */
         if (c->in.len > 4096) { conn_close(i, N_("HTTP request too long")); return; }
         if (!memmem_(c->in.p, c->in.len, "\r\n\r\n", 4) && !memmem_(c->in.p, c->in.len, "\n\n", 2)) return;   /* Wait for all request headers */
         static char rq[4097]; size_t rn = c->in.len; memcpy(rq, c->in.p, rn); rq[rn] = 0;
@@ -412,7 +438,7 @@ static void hs_start(int i)                             /* Initiator: send the f
         int pn = snprintf(pl, sizeof pl, "%s %s %s", HELLO, edb, c->probe_for ? "probe" : G.hello[0] ? G.hello : G.name);
         if (!member_by_ed(G.id.ed) && !c->probe_for) {                    /* Unlisted: attach a pass if available; join as a guest if the reachable node accepts it */
             pl[pn++] = '\n';
-            int k = pass_load(NULL, NULL, pl + pn, sizeof pl - (size_t)pn);
+            int k = pass_load(NULL, NULL, pl + pn, sizeof pl - (size_t)pn, NULL, 0);
             if (k) pn += k; else pn--;
         }
         long n = hs_write1(&c->hs, (const uint8_t *)pl, (size_t)pn, m1);
@@ -426,6 +452,7 @@ static void dial(int t, int six)
     char host[64]; int port;
     char *why = six ? tg->why6 : tg->why; size_t wc = six ? sizeof tg->why6 : sizeof tg->why;
     const char *addr;
+    int via = 0;
     if (six) {
         tg->next6 = now_ms() + tg->back6; tg->back6 = tg->back6 < 8000 ? tg->back6 * 2 : 8000;
         addr = tg->addr6;
@@ -445,18 +472,20 @@ static void dial(int t, int six)
         }
         int cap = tg->direct ? 60000 : 8000;            /* Nodes with only LAN endpoints (probably on a different LAN): use a longer backoff */
         if (!nc) { tg->next_try = now_ms() + cap; snprintf(why, wc, N_("no address to try")); return; }
-        int round = tg->flip++ % nc;
+        /* Try direct twice first. Then alternate whole passes, so every
+         * address gets both paths even when the candidate count is even. */
+        unsigned attempt = tg->attempt++;
+        int round = (int)(attempt % nc);
+        via = G.proxy[0] && attempt >= 2 && ((attempt - 2) / nc) % 2 == 0;
         addr = cand[round];
         if (round + 1 < nc) tg->next_try = now_ms() + 1000;   /* More candidates left this round: try the next one in one second */
         else { tg->next_try = now_ms() + tg->backoff; tg->backoff = tg->backoff < cap ? tg->backoff * 2 : cap; }
     }
     if (hostport(addr, host, sizeof host, &port)) { snprintf(why, wc, N_("bad address: %s"), addr); return; }
-    /* Proxy configured: switch to the proxy after 2 consecutive direct dial failures, then alternate direct / proxy (so direct dialing can resume when the network recovers); IPv4 only */
-    int via = !six && G.proxy[0] && tg->dfail >= 2 && tg->dfail % 2 == 0;
     char ph[64]; int pp = 0;
     if (via && hostport(G.proxy, ph, sizeof ph, &pp)) { snprintf(why, wc, N_("bad proxy in conf: %s"), G.proxy); via = 0; }
     int fd = via ? p_dial(ph, pp, 1, why, wc) : p_dial(host, port, 1, why, wc);
-    if (fd < 0) { if (!six) tg->dfail++; return; }
+    if (fd < 0) return;
     int i = conn_alloc(fd, 1);
     if (i < 0) { p_close(fd); return; }
     conn_t *c = &G.c[i];
@@ -490,7 +519,7 @@ void net_watch(void)
     snprintf(last, sizeof last, "%s", cur);
     G.net_gen++; G.net_changed = now;
     for (int i = 0; i < MAXC; i++) if (G.c[i].state == C_UP) { G.c[i].ping_at = 0; G.c[i].last_tx = 0; }
-    for (int t = 0; t < G.nt; t++) { G.t[t].next_try = G.t[t].next6 = 0; G.t[t].backoff = G.t[t].back6 = 1000; }
+    for (int t = 0; t < G.nt; t++) { G.t[t].attempt = 0; G.t[t].next_try = G.t[t].next6 = 0; G.t[t].backoff = G.t[t].back6 = 1000; }
     G.probe_next = G.probe6_next = 0; G.mypub_ms = 0;
     punch_reset(); upnp_reset(); nat_reset(); map_reset();
 }
@@ -599,7 +628,7 @@ static void tick(void)
         if (c->state == C_FREE) continue;
         if (c->state != C_UP && now - c->born > (c->punch && c->state == C_CONNECTING ? 3000 : 8000)) { conn_close(i, N_("connect / handshake timeout")); continue; }
         if (c->state != C_UP) continue;
-        if (c->guest && !c->initiator && wall_ms() / 1000 - PASSSKEW >= c->gp.until) { conn_close(i, N_("guest pass expired")); continue; }
+        if (c->guest && !c->initiator && wall_ms() / 1000 - (*c->gp.grant ? 0 : PASSSKEW) >= c->gp.until) { conn_close(i, N_("guest pass expired")); continue; }
         if (c->closing == 3 && now - c->born > 5000) conn_finish(i);    /* No test request will arrive on the check-in link: close it after sending */
         if (c->closing) { if (now - c->born > (c->probe_in ? 3000 : 20000)) conn_close(i, N_("registration done")); continue; }
         if (now - c->last_rx > 9000) { conn_diag(i); conn_close(i, N_("no reply for 9 seconds")); continue; }
@@ -699,6 +728,7 @@ int mesh_run(const char *dir)
 {
     p_init();
     if (mesh_conf_load(dir)) return 1;
+    if (mesh_host) { G.relay_off = G.upnp_off = 1; G.ctl[0] = 0; }
     G.lfd = G.cfd = G.lfd6 = G.ufd = -1;
     relay_sync();
     if (G.ctl[0]) {
@@ -718,10 +748,18 @@ int mesh_run(const char *dir)
         p_group_share(tp, 0);                            /* Allow accounts in the custhub group to read it (do nothing if the group does not exist / not running as root) */
     }
     targets_sync();
-    rel_start();
+    if (!mesh_host) rel_start();
     static pfd_t p[MAXC + MAXS + MAXQ + 2 * 16 + 8 + 8 + 8 + 8 + 8 + 8 + 16];
     static int map[MAXC + MAXS + MAXQ + 2 * 16 + 8 + 8 + 8 + 8 + 8 + 8 + 16];
     for (;;) {
+        if (mesh_host && mesh_host->running && mesh_host->running() <= 0) {
+            for (int i = 0; i < MAXC; i++) conn_close(i, N_("offline"));
+            int state;
+            while ((state = mesh_host->running()) == 0) p_sleep_ms(250);
+            if (state < 0) return 0;
+            G.net_gen++; G.net_changed = now_ms(); G.mypub_ms = 0;
+            for (int t = 0; t < G.nt; t++) G.t[t].next_try = G.t[t].next6 = 0;
+        }
         int n = 0;
         if (G.lfd >= 0) { p[n].fd = G.lfd; p[n].ev = P_IN; map[n++] = -1; }
         if (G.lfd6 >= 0) { p[n].fd = G.lfd6; p[n].ev = P_IN; map[n++] = -3; }
@@ -774,6 +812,6 @@ int mesh_run(const char *dir)
         bench_tick();
         file_tick();
         info_tick();
-        rel_tick();
+        if (!mesh_host) rel_tick();
     }
 }

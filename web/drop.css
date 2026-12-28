@@ -1,0 +1,56 @@
+:root {font: 16px/1.6 system-ui,-apple-system,sans-serif; color: #11141a; background: #f6f7f6; --line: #dce1df; --green: #00685d}
+* {box-sizing: border-box}
+[hidden] {display: none !important}
+body {margin: 0}
+header,.row,strong,.copy,h2 {display: flex; align-items: center; gap: 12px}
+header,.row {justify-content: space-between}
+header {max-width: 1120px; margin: auto; padding: 24px}
+strong {font-size: 22px; letter-spacing: -.8px; gap: 9px}
+main {width: min(592px,100% - 32px); margin: clamp(16px,5vh,68px) auto 50px}
+h1 {margin: 0; font-size: clamp(28px,5vw,36px); line-height: 1.3; letter-spacing: -1px}
+p {font-size: 14px; color: #525c62; margin: 8px 0}
+#intro {margin: 10px 0 26px; font-size: 16px}
+:where(main) > section {padding: 30px; border-radius: 20px; background: white; border: 1px solid var(--line); box-shadow: 0 8px 24px #122c2510}
+h2 {font-size: 17px; line-height: 1.45; margin: 0; overflow-wrap: anywhere}
+h2 span {font-size: 14px; display: grid; place-items: center; background:#d5faf3; color: var(--green); width: 26px; height: 26px; border-radius: 100%}
+.copy,textarea {background: #f6f7f6; width: 100%; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin: 16px 0 0}
+.copy {justify-content: space-between}
+textarea,output,code {font: 14px/1.6 ui-monospace,monospace; overflow-wrap: anywhere}
+code {display: block; padding: 10px; background: #f6f7f6}
+textarea {resize: vertical; display: block; margin-bottom: 18px}
+textarea::placeholder {color: #687077}
+hr {border: none; border-top: 1px solid var(--line); margin: 26px 0}
+button,.picker,summary {font: inherit; font-weight: 600; font-size: 14px; cursor: pointer}
+button {border: 1px solid var(--line); color: #151819; background: #fff; border-radius: 9px; white-space: nowrap; padding: 9px 14px}
+button:hover {background: #eef2f1}
+button:disabled {opacity: .46; cursor: not-allowed}
+button.primary {background: #11151a; color: white; border: none; padding: 13px 21px}
+button.primary:hover:enabled {background: #20322e}
+.quiet {border: 0; background: transparent; color:#505959}
+.picker,summary {color:var(--green)}
+#open-console {font-size:14px; color: var(--green); text-decoration:none; font-weight:600}
+#open-console:hover {text-decoration:underline}
+@media(max-width:450px) {header {flex-wrap:wrap} header .row {flex-wrap:wrap}}
+.picker {position: relative}
+.picker input {position: absolute; opacity: 0; width: 100%; height: 100%; inset: 0; cursor: pointer}
+:focus-visible,.picker:focus-within {outline: 3px solid #00867b; outline-offset: 3px}
+#status {min-height: 1.6em; margin-top: 18px; color: var(--green); text-align:center}
+#status.error {color: #ae3321}
+#state {white-space: nowrap; font-size: 14px; color:var(--green)}
+dl {display:grid; grid-template-columns: max-content 1fr; font-size: 14px; margin: 20px 0; gap:8px 16px}
+dt,small {color:#5a6568}
+dd {margin:0; overflow-wrap: anywhere}
+.field {display:grid; justify-items: center; padding: 28px 12px; gap: 6px; border: 1px dashed #70aba2; background: #f0fbf8; border-radius: 12px; margin-bottom: 20px}
+.field b {max-width: 100%; overflow-wrap: anywhere}
+.field.over {background: #d5faf3}
+progress {display:block; width:100%; margin: -6px 0 14px; accent-color: var(--green)}
+details {margin-top: 22px; border-top:1px solid var(--line); padding-top:18px}
+summary {font-weight:500; color:#505959}
+#receipt {margin: 20px 0; padding: 16px; border-radius: 12px; background:#f0fbf8}
+#receipt h2 {color: var(--green)}
+#delivered {display: block; margin-top: 10px; overflow-wrap: anywhere}
+#digest {display:block; font:12px/1.6 ui-monospace,monospace; max-width:32ch; word-break:break-all}
+#state {flex-shrink:0}
+h2 span {flex-shrink:0}
+@media(max-height:800px) {header {padding-block:12px} main {margin-top:12px} #intro {margin-bottom:14px} section {padding-block:22px}}
+@media(max-width:560px) {header {padding:16px} section {padding: 20px 16px} .copy {flex-wrap:wrap} output {font-size:13px} .row {gap: 6px} textarea {font-size:16px} #intro {font-size:15px}}

@@ -39,6 +39,7 @@ static void s_free(int si)
     if (s->win > WIN) win_extra -= s->win - WIN;
     if (s->fd >= 0) p_close(s->fd);
     buf_free(&s->lout);
+    buf_free(&s->proof);
     memset(s, 0, sizeof *s);
 }
 
@@ -66,7 +67,7 @@ int route(const uint8_t dst[32], const int *avoid, int na)
         int best = -1, bs = 0;
         for (char *t = m_tok(tmp, ",", &sv); t; t = m_tok(NULL, ",", &sv)) {
             member_t *m = member_by_name(t);
-            if (!m || !memcmp(m->ed, G.id.ed, 32)) continue;
+            if (!m || !memcmp(m->ed, G.id.ed, 32) || has_feat(m->ed, "leaf")) continue;
             int c = conn_by_peer(m->ed);
             if (c < 0 || avoided(c, avoid, na)) continue;
             int s = G.c[c].rtt ? G.c[c].rtt : 500;
@@ -77,7 +78,7 @@ int route(const uint8_t dst[32], const int *avoid, int na)
     if (!G.me_relay)
         for (int t = 0; t < G.nt; t++) {
             int c = conn_by_peer(G.t[t].ed);
-            if (c >= 0 && !avoided(c, avoid, na)) return c;
+            if (c >= 0 && !avoided(c, avoid, na) && !has_feat(G.t[t].ed, "leaf")) return c;
         }
     return -1;
 }
@@ -105,15 +106,20 @@ static void init_try(int si)
     stream_t *s = &G.s[si];
     member_t *m = member_by_ed(s->dst);
     if (!m) { init_fail(si, N_("not in the member list")); return; }
-    if (s->ntried >= 8) { init_fail(si, N_("every known path failed")); return; }
+    if (s->ntried >= 8) { init_fail(si, grant_req(s->req) ? N_("offline") : N_("every known path failed")); return; }
     int r = route(s->dst, s->tried, s->ntried);
-    if (r < 0) { init_fail(si, N_("no path (no reachable node connected)")); return; }
+    if (r < 0) { init_fail(si, grant_req(s->req) ? N_("offline") : N_("no path (no reachable node connected)")); return; }
     s->tried[s->ntried++] = r;
     s->conn = r; s->sid = conn_new_sid(r);
     hs_init(&s->hs, 1, G.id.xsec, G.id.x, m->x);
-    static uint8_t m1[PASSMAX + 256]; static char pl[PASSMAX + 32];
+    static uint8_t m1[PASSMAX + 256]; static char pl[PASSMAX + sizeof s->req];
     int pn = snprintf(pl, sizeof pl, "%s\n", s->req);              /* One request line + this machine's pass (empty if absent, in which case the peer will reject it) */
-    pn += pass_load(s->dst, s->req, pl + pn, sizeof pl - (size_t)pn);
+    if (s->proof.len) { memcpy(pl + pn, s->proof.p, s->proof.len); pn += (int)s->proof.len; }
+    else {
+        int len = pass_load(s->dst, s->req, pl + pn, sizeof pl - (size_t)pn, NULL, 0);
+        if (!len && grant_req(s->req)) { init_fail(si, N_("no pass")); return; }
+        pn += len;
+    }
     long n = hs_write1(&s->hs, (const uint8_t *)pl, (size_t)pn, m1);
     send_open(r, s->sid, s->dst, G.id.ed, 3);
     conn_send(r, F_DATA, s->sid, m1, (size_t)n);
@@ -121,8 +127,15 @@ static void init_try(int si)
 
 int hop_open_local(int fd, const uint8_t dst[32], const char *req)
 {
+    return hop_open_proof(fd, dst, req, NULL, 0);
+}
+
+int hop_open_proof(int fd, const uint8_t dst[32], const char *req, const void *proof, size_t n)
+{
+    if (n > PASSMAX || strlen(req) >= sizeof G.s[0].req) return -1;
     int si = s_alloc(S_INIT);
     if (si < 0) return -1;
+    if (n && buf_add(&G.s[si].proof, proof, n)) { s_free(si); return -1; }
     G.s[si].fd = fd; snprintf(G.s[si].req, sizeof G.s[si].req, "%s", req); memcpy(G.s[si].dst, dst, 32);
     init_try(si);
     return 0;
@@ -219,7 +232,7 @@ void hop_tick(void)
 static void resp_first(int si, const uint8_t *pl, size_t n)
 {
     stream_t *s = &G.s[si];
-    static uint8_t txt[PASSMAX + 32]; uint8_t m2[128];
+    static uint8_t txt[PASSMAX + sizeof s->req]; uint8_t m2[128];
     long r = hs_read1(&s->hs, pl, n, txt, sizeof txt - 1);
     if (r < 0) { st_close(si, N_("end-to-end handshake failed")); return; }
     txt[r] = 0;
@@ -309,6 +322,10 @@ void hop_frame(int i, int type, uint32_t sid, const uint8_t *pl, size_t n)
     if (type == F_OPEN) {
         if (n != 65 || s_find(i, sid) >= 0) return;
         const uint8_t *dst = pl, *src = pl + 32; int ttl = pl[64];
+        if (mesh_host && memcmp(dst, G.id.ed, 32)) {
+            conn_send(i, F_CLOSE, sid, ROUTE_ERR " unavailable", sizeof(ROUTE_ERR " unavailable") - 1);
+            return;
+        }
         if (!memcmp(dst, G.id.ed, 32)) {
             int si = s_alloc(S_RESP);
             if (si < 0) { conn_send(i, F_CLOSE, sid, "full", 4); return; }

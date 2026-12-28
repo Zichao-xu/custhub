@@ -1,0 +1,100 @@
+body {min-height:100vh; background:linear-gradient(#ecf4f0 0,#f6f8f7 335px)}
+header,main {width:min(1110px,100% - 56px); margin:auto; padding:0}
+header {padding:26px 0; border-bottom:1px solid #ccdcd6}
+.brand {display:flex; align-items:center; gap:18px}
+.brand span {color:#425851; font-weight:500; font-size:15px; padding-left:18px; border-left:1px solid #b5c8c0}
+header a,a.download {font-size:14px; color:var(--green); font-weight:600; text-decoration:none}
+header a:hover,a.download:hover {text-decoration:underline}
+header button {background:transparent; border-color:#b5c8c0}
+main {margin:clamp(24px,5vh,64px) auto 42px; padding:0}
+main #access {display:grid; grid-template-columns: .92fr 1.35fr; gap:6%; padding:0; border:0; box-shadow:none; background:transparent; align-items:center}
+.welcome {padding:16px}
+.welcome svg {color:#156d60; width:min(270px,95%); height:auto; margin:0 0 26px}
+.welcome h1 {font-size:clamp(28px,3.8vw,42px); letter-spacing:-.035em}
+.welcome p {font-size:17px; max-width:36ch; margin:14px 0 0}
+.hint,.welcome p.hint {font-size:14px; color:#5f716d}
+#back {margin-top:20px}
+.authorize,#panel,aside {min-width:0; padding:32px; border-radius:18px; border:1px solid var(--line); background:white; box-shadow:0 5px 20px #1a403705}
+#workspace {display:grid; grid-template-columns: minmax(220px, 27%) minmax(0, 1fr); align-items:start; gap:24px}
+aside {padding:20px 14px}
+aside .row {padding:0 6px 14px}
+#add {padding:6px 10px; color:var(--green); font-size:13px}
+aside p.hint {margin:16px 6px 0; padding-top:16px; border-top:1px solid var(--line); font-size:13px}
+#devices {display:grid; gap:5px}
+#devices button {border-color:transparent; display:flex; align-items:center; gap:12px; width:100%; text-align:left; padding:12px; white-space:normal; overflow-wrap:anywhere; min-width:0}
+#devices b,#devices small {display:block; font-size:15px}
+#devices small {font-weight:500; font-size:13px; padding-top:2px}
+#devices button::before {content:""; width:10px; height:10px; flex-shrink:0; border-radius:50%; background:#9ba6ac}
+#devices [data-code=ok]::before {background:#07876e; box-shadow:0 0 0 4px #10896c15}
+#devices [aria-pressed=true],#grants [aria-pressed=true] {border-color:#9dcfc1; background:#e6f7f2; color:#005549}
+#name {font-size:30px; margin:0; overflow-wrap:anywhere; letter-spacing:-.03em}
+#state {display:inline-block; margin-top:3px; color:#50605c; font-weight:500}
+#state[data-code=ok] {color:var(--green)}
+#state[data-code=revoked],#state[data-code=expired],#notice.error {color:#a53922}
+#notice {text-align:center; font-size:15px; color:var(--green); margin:16px 0 0; overflow-wrap:anywhere}
+#notice:empty {display:none}
+#grants {display:flex; gap:8px; flex-wrap:wrap; margin:22px 0 0}
+#grants button {font-size:14px; white-space:normal; overflow-wrap:anywhere; text-align:left; padding:8px 12px}
+#grants small {font-weight:400; display:block; overflow-wrap:anywhere}
+dl {margin:20px 0; overflow-wrap:anywhere}
+#scope {padding:18px 0; border-block:1px solid var(--line)}
+#scope:last-child {margin-bottom:0}
+#actions {display:grid; gap:20px}
+.buttons {justify-content:flex-start; flex-wrap:wrap}
+.input {gap:10px; align-items:stretch; margin:8px 0 0; flex-wrap:wrap}
+#read label {font-size:14px; font-weight:600}
+#remote {font:inherit; font-size:15px; padding:11px 14px; min-width:0; flex:1 1 165px; color:inherit; border:1px solid #bfcac5; border-radius:9px}
+#listing {margin:10px 0 14px}
+#files {list-style:none; padding:0; margin:0 0 8px; max-height:260px; overflow:auto; font-size:14px}
+#files button {display:flex; align-items:center; justify-content:space-between; width:100%; text-align:left; gap:10px; color:var(--green); border-color:transparent; white-space:normal; overflow-wrap:anywhere}
+#files small {font-weight:400; white-space:nowrap}
+#files li+li {border-top:1px solid var(--line)}
+#device {justify-self:start}
+#working {display:flex; gap:16px; align-items:center; margin-top:18px}
+progress {margin:0}
+#receipt {padding:20px; overflow-wrap:anywhere}
+#receipt output {margin:6px 0; font-size:13px; max-width:64ch; width:100%}
+#receipt data {display:block; font-size:14px; margin:6px 0}
+#receipt details {margin-top:10px; padding-top:8px}
+#receipt summary {font-size:13px}
+.download {display:inline-block; padding:8px 16px; color:var(--green); background:white; border:1px solid #b4d6cf; border-radius:8px; margin:8px 0 0}
+#manage {margin-top:24px; padding-top:16px}
+#remove {margin-top:12px; color:#9b331e}
+#events,#health,#network {padding:18px; border-radius:12px; background:#f6f8f7; font-size:14px; margin:20px 0 0}
+#events {list-style:none; max-height:340px; overflow:auto}
+#events li {display:flex; gap:16px; flex-wrap:wrap; padding:6px 0}
+#events time {font-variant-numeric:tabular-nums; color:#65716b}
+#events li+li {border-top:1px solid var(--line)}
+@media(max-width:840px) {
+  header,main {width:calc(100% - 32px)}
+  header {padding:18px 0}
+  main {margin-top:24px}
+  main #access,#workspace {grid-template-columns:minmax(0,1fr); gap:16px}
+  .welcome {padding:0 4px}
+  .welcome svg,.brand span,aside p.hint {display:none}
+  .welcome p {font-size:15px; margin:6px 0; max-width:none}
+  #devices {display:flex; flex-wrap:wrap}
+  #devices button {width:auto; max-width:100%; padding:8px 12px}
+  #devices b,#devices small {font-size:13px}
+  aside {padding:14px 10px 10px}
+  aside .row {padding-bottom:10px}
+  #panel,.authorize {padding:20px}
+  .input #remote {font-size:16px}
+}
+@media(max-width:480px) {
+  .brand strong {font-size:18px; gap:6px}
+  .brand img {width:26px; height:26px}
+  header a,header button {font-size:13px}
+  header button {padding:7px 10px}
+  .heading button {font-size:13px; padding:7px 9px}
+  #name {font-size:24px}
+  #grants {margin-top:14px}
+  #grants button {padding:6px 10px; font-size:13px}
+  #scope {margin:14px 0; padding:14px 0}
+  #panel,.authorize {padding:16px}
+  #receipt output {max-width:32ch; font-size:12px}
+  #network,#health,#events {padding:12px}
+  #events li {gap:3px 9px}
+  .buttons button {font-size:13px; padding:10px 12px}
+  #remote {width:100%}
+}

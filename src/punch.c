@@ -47,7 +47,7 @@ static const char *pick(void)
 {
     for (int i = 0; i < G.nr; i++) {
         rec_t *r = &G.r[i];
-        if (!r->relay || addr_fam(r->addr) != 4 || !strcmp(r->addr, "-") || !member_by_ed(r->ed)) continue;
+        if (!r->relay || addr_fam(r->addr) != 4 || !member_by_ed(r->ed)) continue;
         int dup = 0; for (int k = 0; k < nask; k++) if (!strcmp(asked[k], r->addr)) dup = 1;
         if (!dup) return r->addr;
     }
@@ -132,7 +132,7 @@ static void ustun_tick(int64_t now)
     if (!hostport(G.pub_addr, mh, sizeof mh, &mp) || !hostport(G.upunch, mh, sizeof mh, &mp) || !hostport(G.punch, mh, sizeof mh, &mp)) snprintf(me, sizeof me, "%s", mh);
     for (int i = 0; i < G.nr && nua < 8; i++) {
         rec_t *r = &G.r[i]; char rh[64]; int rp;
-        if (!r->relay || addr_fam(r->addr) != 4 || !strcmp(r->addr, "-") || !member_by_ed(r->ed)) continue;
+        if (!r->relay || addr_fam(r->addr) != 4 || !member_by_ed(r->ed)) continue;
         if (me[0] && strncmp(me, "127.", 4) && !hostport(r->addr, rh, sizeof rh, &rp) && !strcmp(rh, me)) continue;   /* Exclude loopback (local testing) */
         snprintf(ua[nua++], sizeof ua[0], "%s", r->addr);
     }
@@ -174,7 +174,7 @@ static void udp_links(int64_t now)
             if (!own) { snprintf(eps[ne], sizeof eps[0], "%s", e); cand[nc++] = eps[ne++]; }
         }
         if (r->upunch[0] && !hostport(r->upunch, h, sizeof h, &port) && !ip_priv(h)) cand[nc++] = r->upunch;   /* Try the measured UDP mapping first */
-        if (r->relay && addr_fam(r->addr) == 4 && strcmp(r->addr, "-") && strcmp(r->addr, r->upunch)) cand[nc++] = r->addr;
+        if (r->relay && addr_fam(r->addr) == 4 && strcmp(r->addr, r->upunch)) cand[nc++] = r->addr;
         if (!nc) continue;
         const char *a = cand[UB[b].rr++ % nc];
         uint8_t m[33]; m[0] = 'P'; memcpy(m + 1, G.id.ed, 32);

@@ -11,19 +11,20 @@
 #include "plat.h"
 
 #define MESH_VER  "0.0.1"            /* Network protocol version (reported in the handshake); program version CH_VERSION and platform name CH_PLAT are both set via -D at build time */
-#define MAXC      128            /* Link */
+#define MAXM      128            /* Signed members, one position and one dial target per member */
+#define MAXC      (2 * MAXM)     /* A member can have both IPv4 and IPv6 links */
 #define MAXS      256            /* Stream (one at each end of a forwarded connection) */
-#define MAXT      64             /* Peers this machine should connect to: reachable nodes + members advertising LAN endpoints */
 #define MAXQ      16             /* Control port connections that have yet to specify a request */
-#define MAXM      128            /* Member list entry */
-#define MAXR      128            /* Position record */
 #define MAXTEXT   (32 * 1024)    /* Member list file */
+#define MAXSEED   (MAXTEXT + MAXM * 200 + 1024) /* Signed list, address hints and optional sources */
+#define WEB_DROP_PREFIX "CHDROP1\n"
+#define WEB_SCOPE_PREFIX "CHSCOPE\n"
 #define MAXMSG    65535          /* One Noise message */
 #define RECBODY   640            /* Maximum position record body length: full record = "rec " (4) + public key (44) + sequence number (up to 20) + signature (88) + spaces + body <= 799 (rec_t.line 800, same across all versions) */
 #define CHUNK     16000          /* Maximum plaintext per DATA frame */
 /* Features supported by this machine (advertised in position records via |f=): check peer support before using a feature instead of guessing from the version number (avoids misjudgments during mixed-version upgrades)
  * who: F_WHO mapping lookup  uprobe: inbound UDP verification  natf: test NAT filtering for peers (F_UPROBE with alt = send from a newly opened port)  lanport: port:<LAN IP:port> service (connect guests to devices on this machine's LAN)  mprobe: run a connect-back test on a peer's mapped entry (F_MPROBE)  fresume: reconnect and resume interrupted file transfers within the same invocation (close the old receiver before resending PUT; with again, return DONE immediately if the destination already matches)  udpfwd: UDP forwarding (udp:<port> / udp:<LAN IP:port> service)  bench: speed test service  file: file transfer service  info: read-only remote inspection  events: events */
-#define FEATURES  "who,uprobe,bench,file,info,events,natf,lanport,mprobe,fresume,udpfwd,lanid"
+/* The service table in svc.c also determines which of these features may open. */
 #define WIN       (256 * 1024)   /* Initial in-flight allowance per stream per direction (plaintext bytes) */
 #define WINMAX    (8 * 1024 * 1024)   /* Maximum window size the receiver can grow to (high-latency links: latency x bandwidth) */
 #define WINBUDGET (64L * 1024 * 1024) /* Total extra window allowance across all streams (prevents memory exhaustion) */
@@ -62,6 +63,10 @@ long cs_open(cs_t *c, const uint8_t *in, size_t n, uint8_t *out);             /*
 
 /* ---------- Identity ---------- */
 typedef struct { uint8_t seed[32], edsk[64], ed[32], xsec[32], x[32]; } ident_t;
+int  ident_from_seed(ident_t *id);
+int  seed_hints(const char *node, const char *seed);
+char *seed_make(const char *repo, const char *dns, const char *entry, size_t *len);
+int  seed_parse(char *t, char *master_line, size_t mc, char *repo, size_t rc, const char **trust);
 int  ident_load(const char *path, ident_t *id);
 int  ident_new(const char *path, ident_t *id);
 void ed_to_x(const uint8_t ed[32], uint8_t x[32]);
@@ -69,9 +74,13 @@ void ed_to_x(const uint8_t ed[32], uint8_t x[32]);
 /* ---------- Member list / position records (disc.c) ---------- */
 typedef struct { char name[32]; uint8_t ed[32], x[32]; int relay; char addr[64], host[64]; } member_t;   /* host: hostname recorded at approval (host=... at the end of the member list entry, for reference only) */
 typedef struct { long ver; int n; member_t m[MAXM]; char text[MAXTEXT]; size_t tlen; } trust_t;
-typedef struct { uint8_t ed[32]; char addr[64], addr6[80]; } hint_t;   /* addr6: reachable IPv6 address ("" if none) */   /* Address book: previously seen reachable addresses (including this machine's), stored in <directory>/peers to find peers after restart */
+typedef struct {
+    uint8_t ed[32]; char addr[64], addr6[80];       /* Persisted in <directory>/peers */
+    int64_t dht_until;                              /* Local precedence over unsigned replies, never persisted */
+} hint_t;
 typedef struct {
     uint8_t ed[32]; uint64_t seq; int64_t rx_ms;
+    int observed;                 /* Direct peer or more than one signed position seen locally */
     int relay; char addr[64], relays[160], status[320], ver[16], info[200];
     char addr6[80];               /* "" = no IPv6 advertised; "-" = outbound IPv6 available but inbound connections fail; "[...]:port" = reachable over IPv6 */
     char feats[160];              /* Self-reported supported features (comma-separated; empty for older versions that omit this field) */
@@ -91,8 +100,49 @@ typedef struct {
 #define PASSNEVER INT64_MAX      /* until never: valid indefinitely */
 #define PASSSKEW  300            /* Clock tolerance: +/- 5 minutes */
 typedef struct { uint8_t key[32]; int to_all, nto; uint8_t to[PASSTO][32]; char svc[160]; int64_t from, until;
+                 char grant[33], target[32]; int rights;
                  char cmd[PASSLINE], dir[PASSLINE]; } pass_t;   /* cmd: if svc includes cmd, the shell can run only this command; dir: file services (file / drop) are restricted to this directory */
 enum { PG_FULL = 0, PG_CMD, PG_DIR, PG_DROP };           /* pass_grant: access level granted (<0 = access denied) */
+
+enum { GR_READ = 1, GR_WRITE = 2, GR_ONCE = 4 };
+int grant_id_ok(const char *id);
+const char *grant_mode(const pass_t *p);
+int grant_photo(const pass_t *p, int write, const char *task, const char *path, char *why, size_t cap);
+int grant_active(const pass_t *p, char *why, size_t wcap);
+int grant_open(const pass_t *p, const char *req, char *why, size_t wcap);
+int grant_req(const char *req);
+/* Preserve the operation numbers used by the WebAssembly API. */
+enum { GA_NONE, GA_CAPS, GA_STATUS, GA_GET, GA_PUT, GA_RECEIPT, GA_HASH, GA_NET, GA_LOGS, GA_LIST, GA_COUNT };
+typedef struct { const char *name, *prefix; } grant_spec_t;
+extern const grant_spec_t grant_ops[GA_COUNT];
+int grant_supports(int op, const char *service, const char *mode);
+int grant_cursor(const char *arg);
+int grant_line(int op, const char *arg, char *line, size_t cap);
+int grant_query(const char *dir, const char *target, int op, const char *grant, const char *arg, int json, buf_t *dest);
+int file_leaf_ok(const char *name);
+const char *mcp_protocol(const char *version);
+int cmd_mcp(int argc, char **argv);
+int mcp_http(int port, const char *origin, const char *token_file, size_t limit,
+             int (*request)(const char *input, size_t n, buf_t *out));
+void grant_result(buf_t *o, const char *error, int pending);
+int hop_open_proof(int fd, const uint8_t dst[32], const char *req, const void *proof, size_t n);
+int info_reply(buf_t o, char *why, size_t wcap);
+int grant_mark_revoked(const pass_t *p);
+int grant_revoke(const char *dir, const char *target, const char *id);
+extern const char *file_grant_id, *file_task_id;
+
+/* A host drives one embedded node. Callbacks run on the mesh worker. */
+typedef struct {
+    int (*running)(void); /* foreground / suspended / stop: 1 / 0 / -1 */
+    int (*resource)(const char *name, int rights, int64_t issued, char *root, size_t cap);
+    int (*status)(char *json, size_t cap);
+    int (*photo)(int write, const char *task, const char *path, char *why, size_t cap);
+} mesh_host_t;
+extern const mesh_host_t *mesh_host;
+void mesh_embed(const mesh_host_t *host);
+int peer_online(const uint8_t ed[32], const rec_t *r);
+const char *service_features(void);
+int service_enabled(const char *req);
 
 /* ---------- Links / streams ---------- */
 enum { C_FREE, C_CONNECTING, C_HS, C_UP };
@@ -110,6 +160,7 @@ typedef struct {
     int hold;                     /* Link to keep the mapping (map.c): persistent connection dialed from the punching port to a reachable node, excluded from deduplication */
     int proxy;                    /* Dialed via HTTP proxy (conf proxy): 1 = connecting to proxy, 2 = awaiting proxy's CONNECT response, 3 = connected; this link hides this machine's actual egress address, so skip it for mapping discovery */
     member_t *pm;                 /* Peer's entry in the member list (after handshake); NULL on the reachable node's side of a guest link */
+    enum { WEB_NONE, WEB_DROP, WEB_SCOPED } web_mode;  /* Browser links must present a signed, limited grant. */
     int guest;                    /* Guest link (design-v3 section 0, item 11: a pass grants entry): reachable node side = peer holds a pass but is outside the member list; initiator side = this machine connected as a guest */
     pass_t gp;                    /* Reachable node side: pass presented by the guest (forward only to machines in its to field, disconnect on expiry) */
     uint8_t peer[32];             /* Peer's ed25519 public key */
@@ -129,6 +180,7 @@ typedef struct {
     uint32_t sid;
     uint8_t dst[32];
     hs_t hs; cs_t tx, rx;
+    buf_t proof;                  /* Optional explicit signed revocation for this open */
     buf_t lout;                   /* Pending writes to the local connection */
     long credit, unacked;         /* Remaining send credit / bytes written locally for which credit has not yet been returned */
     long win;                     /* Receive window this machine grants the peer: starts at WIN, doubles while local consumption keeps up, capped at WINMAX */
@@ -143,8 +195,7 @@ typedef struct {
 
 typedef struct {
     uint8_t ed[32]; char name[32], addr[64], alt[64], why[96];   /* addr: reachable node's self-reported address (fallback to member list); alt: address hint from the member list (alternate attempts if different from addr) */
-    int conn, flip; int64_t next_try, backoff;
-    int dfail;                    /* Consecutive direct dial failures (with proxy configured, switch to the proxy after 2 failures, then alternate direct and proxy attempts) */
+    int conn; unsigned attempt; int64_t next_try, backoff;   /* IPv4 address and proxy rotation share one cursor */
     char addr6[80], why6[96]; int conn6; int64_t next6, back6;   /* IPv6 link (only if the peer is reachable over IPv6), kept connected alongside the IPv4 link */
     char ep[4][64]; int nep, direct;  /* Peer's reported LAN endpoint; direct = peer is unreachable, try only the endpoint (longer backoff) */
 } target_t;
@@ -163,8 +214,8 @@ typedef struct {
     int lfd, cfd;
     char lspec[80]; int64_t lretry_ms;  /* Reachable node listener (determined by the member list) */
     int pq_fd, pq_wait; int64_t pq_deadline; buf_t pq_out;   /* Outstanding "pending approval" queries on the control port */
-    conn_t c[MAXC]; stream_t s[MAXS]; target_t t[MAXT]; int nt; ctlq_t q[MAXQ];
-    rec_t r[MAXR]; int nr;
+    conn_t c[MAXC]; stream_t s[MAXS]; target_t t[MAXM]; int nt; ctlq_t q[MAXQ];
+    rec_t r[MAXM]; int nr;
     uint64_t myseq; char mybody[900]; int64_t mypub_ms;
     int64_t last_up_ms, last_fb_ms;
     int dump;                     /* Debug: reachable node appends forwarded DATA verbatim to dir/dump */
@@ -232,7 +283,7 @@ void conn_finish(int i);                                 /* Half-close after sen
 int  conn_by_peer(const uint8_t ed[32]);                 /* Link to the peer: prefer IPv6 when available */
 int  conn_by_peer_fam(const uint8_t ed[32], int fam);
 int  local_ip6(char *out, size_t cap);                   /* This machine's outbound IPv6 address (override with CUSTHUB_IP6 for testing); 0 if available */
-int  addr_fam(const char *a);                            /* "[...]:port" -> 6, otherwise -> 4 */
+int  addr_fam(const char *a);                            /* Missing or "-" -> 0, "[...]:port" -> 6, otherwise -> 4 */
 const char *relay_addr6(void);                           /* This machine's reachable IPv6 address, "" if none */
 uint32_t conn_new_sid(int i);
 /* hop.c */
@@ -267,6 +318,7 @@ int  route(const uint8_t dst[32], const int *avoid, int navoid);
 int  mesh_conf_load(const char *dir);
 int  mtrust_parse(const char *text, size_t len, trust_t *t, const uint8_t master[32]);
 int  mtrust_apply(const char *text, size_t len, const char *from);
+int member_name_ok(const char *s);
 member_t *member_by_ed(const uint8_t ed[32]);
 member_t *member_by_x(const uint8_t x[32]);
 member_t *member_by_name(const char *name);
@@ -289,9 +341,10 @@ const char *hint_addr(const uint8_t ed[32]);
 const char *hint_addr6(const uint8_t ed[32]);
 void hint_note6(const uint8_t ed[32], const char *addr6);   /* Same as above for IPv6 */
 size_t hints_text(char *o, size_t cap, const char *only);   /* only: include only these names (space- or comma-separated), NULL = all */
-int  hint_import(const char *line);                       /* Add "<public key> <v4|-> [<v6>]" to the address book; return the number added / changed */                  /* "hint <public key> <address>" lines in the seed (member list entries only) */
+int  hint_import(const char *line, int64_t seq);                       /* Import changed fallback addresses for a missing member */
+int  rel_installer(void);                                /* Current manifest's join scripts are cached */
 int  rel_keeps(void);                                    /* Room to keep packages for other machines */
-const char *my_feats(void);                              /* Features advertised by this machine (FEATURES, one may be omitted for testing) */
+const char *my_feats(void);                              /* Features advertised by this machine (one may be omitted for testing) */
 int  has_feat(const uint8_t ed[32], const char *f);      /* The peer (or this machine) advertised support for this feature */
 int  ed_relay(const uint8_t ed[32]);                      /* Reachable node: declared itself reachable in its record or has an address in the member list (seed hint) */
 /* qual.c: reachability self-check */
@@ -332,7 +385,7 @@ void pkg_poll_add(pfd_t *p, int *np, int *map);          /* map starts at 5000 *
 void pkg_io(int k, short rev);
 void http_take(int fd, const char *req, size_t n, const char *peer);       /* Read-only HTTP: GET received on the listening port */
 void http_tick(void);
-void join_line(char *out, size_t cap);                    /* app.c: one-line join command (first line is the address, - = fall back to the code hosting service) */
+void join_line(char *out, size_t cap);                    /* app.c: source and join command, - for configured repository, empty if neither is available */
 const char *upnp_lan_ip(void);
 void qual_probe_in(int from, const uint8_t *pl, size_t n);   /* A peer asked this machine to test its port */
 void qual_probe_ans(int from, const uint8_t *pl, size_t n);  /* Result of a test this machine requested from a peer */
@@ -341,8 +394,10 @@ int  link_hold(int fd, const uint8_t ed[32], const char *addr);   /* link.c: out
 void link_accept(int lfd);                                /* link.c: accept an inbound connection (also used by the mapped entry listener) */
 /* map.c: public mapping (a node behind full-cone NAT maintains its own IPv4 mapping as a public entry point) */
 /* dht.c: DHT fallback (BEP44) */
-void dht_tick(int lonely);
-void dns_tick(int lonely);                              /* dnsseed.c: when isolated, query TXT records for the conf dnsseed domain */
+#define DHT_FIND_MS    20000
+#define DHT_REFRESH_MS (45 * 60000)
+int64_t dht_tick(int lonely, const member_t *target);    /* Retry time if a lookup was deferred, otherwise 0 */
+void dns_tick(int discover);                              /* dnsseed.c: on loss of connectivity, query TXT records for the conf dnsseed domain */
 void dns_text(buf_t *o);
 int  dns_parse_txt(const uint8_t *b, size_t n, uint16_t id, void (*cb)(const char *txt, void *u), void *u);
 void dht_step(void);
@@ -390,12 +445,17 @@ void info_io(int k, short rev);
 void info_tick(void);
 void log_tail(buf_t *o, int lines, const char *key);
 /* file.c: file transfer */
-int  file_accept(const char *root, int drop, char *why, size_t wcap);   /* root: restrict access to this directory (NULL = unrestricted); drop: only allow uploading new files into it */
+enum { FILE_NAME_CAP = 300 };  /* File service header, including the terminating NUL */
+int  file_accept(const char *root, int drop, const pass_t *scope, char *why, size_t wcap);   /* root: restrict access to this directory (NULL = unrestricted); drop: only allow uploading new files into it */
 void file_poll_add(pfd_t *p, int *np, int *map);         /* map IDs start at 8000 */
 void file_io(int k, short rev);
 void file_tick(void);
 int  cmd_send(const char *dir, const char *local, const char *who, const char *rpath, int json);
 int  cmd_pull(const char *dir, const char *local, const char *who, const char *rpath, int json);
+/* A non-NULL send_data uploads bytes, including an empty file. Otherwise
+ * include the verified content as base64. out replaces CLI stdout. */
+int  file_agent(const char *dir, const char *who, const char *grant, const char *task, const char *name,
+                const uint8_t *send_data, size_t send_size, size_t limit, buf_t *out);
 /* bench.c: speed test service */
 int  bench_accept(const char *req, char *why, size_t wcap);
 void bench_poll_add(pfd_t *p, int *np, int *map);        /* map IDs start at 7000 */
@@ -404,6 +464,8 @@ void bench_tick(void);
 void sh_io(int code, short rev);
 void sh_tick(void);
 int  cmd_sh(int argc, char **argv);
+int  ctl_open_detail(const char *dir, const char *target, const char *req, int64_t deadline, char *why, size_t cap);
+extern int file_wait_seconds;
 int  ctl_open(const char *dir, const char *target, const char *req);   /* app.c: open a stream to the peer's service via the daemon on this machine, return fd; reason already printed on failure */
 int  ctl_open_raw(const char *dir);                      /* app.c: connect to the daemon's control port on this machine */
 /* join.c: deployment */
@@ -421,12 +483,12 @@ const char *my_info(void);                               /* disc.c: this machine
 int  cmd_remove3(int argc, char **argv);
 const char *node_default(void);                          /* Default node directory (use the user-mode directory if installed in user mode) */
 #define PASSSLOTS 8              /* Passes stored on this machine: <directory>/pass, pass.1 ... pass.7 */
-int  pass_load(const uint8_t *dst, const char *svc, char *buf, size_t cap);   /* Initiator: pick a pass valid for dst + service (dst NULL: any unexpired pass); return 0 if none */
+int  pass_load(const uint8_t *dst, const char *svc, char *buf, size_t cap, char *reason, size_t rcap);   /* Initiator: pick a pass valid for dst + service (dst NULL: any unexpired pass); return 0 if none */
 int  pass_store(const char *text, size_t len, char *slot, size_t scap);       /* Save in <directory>: replace a pass with the same subject and scope, otherwise use an empty slot / expired pass / earliest-expiring pass; 0 = success */
-size_t pass_sign(const uint8_t who[32], const char *tos, const char *svc, const char *cmd, const char *dir, double hours, char *text, size_t cap, int64_t *until, char *why, size_t wcap);   /* key.c: ask the master key in ssh-agent to sign a pass, then verify it locally; return 0 if signing is unavailable */
+size_t pass_sign(const uint8_t who[32], const char *tos, const char *svc, const char *cmd, const char *dir, const char *mode, double hours, char *text, size_t cap, int64_t *until, char *why, size_t wcap);   /* key.c: ask the master key in ssh-agent to sign a pass, then verify it locally; return 0 if signing is unavailable */
 #define PASSAUTO_H 0             /* Validity in hours of a pass automatically signed for this machine when the master key is unlocked and no suitable pass exists (0 = forever) */
-int  cmd_pass_local(int argc, char **argv);              /* custhub pass [file]: install / list passes on this machine (via the daemon on this machine) */
-void pass_text(buf_t *o, const char *one, size_t olen);  /* Pass overview (used by the daemon) */
+int  cmd_pass_local(int argc, char **argv, int json);              /* custhub pass [file]: install / list passes on this machine (via the daemon on this machine) */
+void pass_text(buf_t *o, const char *one, size_t olen, int json);  /* Pass overview (used by the daemon) */
 /* app.c */
 void ctl_accept(void);
 void ctl_io(int qi);
@@ -438,6 +500,8 @@ void ping_text(buf_t *o, const uint8_t ed[32]);          /* custhub ping: all li
 void netcheck_text(buf_t *o);
 const char *cap_name(int v4, int v6, int punch, int json);   /* app.c: capability name (v4: 0 = none / 1 = static public IP / 2 = mapped public IP) */
 void netcheck_json(buf_t *o);
+void netcheck_scoped_json(buf_t *o);
+#define LOG_DEFAULT_LINES 100
 void ping_json(buf_t *o, const uint8_t ed[32]);
 void inventory_text(buf_t *o, int json);
 int  targets_resolve(const char *expr, char *out, size_t cap);   /* app.c: target expression -> list of names */

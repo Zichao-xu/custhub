@@ -217,7 +217,7 @@ long cs_open(cs_t *c, const uint8_t *in, size_t n, uint8_t *out)
 /* ---------- Identity: ed25519 seed; Noise uses x25519 derived from it ---------- */
 void ed_to_x(const uint8_t ed[32], uint8_t x[32]) { crypto_eddsa_to_x25519(x, ed); }
 
-static int ident_from_seed(ident_t *id)
+int ident_from_seed(ident_t *id)
 {
     uint8_t seed[32], hsh[64];
     memcpy(seed, id->seed, 32);

@@ -41,17 +41,34 @@ static int ok_svc(const char *s)
     return n > 0;
 }
 
-size_t pass_sign(const uint8_t who[32], const char *tos, const char *svc, const char *cmd, const char *dir, double hours, char *text, size_t cap, int64_t *until, char *why, size_t wcap)
+size_t pass_sign(const uint8_t who[32], const char *tos, const char *svc, const char *cmd, const char *dir, const char *mode, double hours, char *text, size_t cap, int64_t *until, char *why, size_t wcap)
 {
-    static char body[PASSMAX], extra[2 * PASSLINE + 16]; static pass_t P;
+    static char body[PASSMAX], extra[2 * PASSLINE + 128]; static pass_t P;
     char whob[48], fs[24], us[24];
     b64_encode(who, 32, whob);
-    int64_t now = wall_ms() / 1000, from = now - 60, u = hours > 0 ? now + (int64_t)(hours * 3600) : PASSNEVER;
+    int64_t now = wall_ms() / 1000, from = mode ? now : now - 60, u = hours > 0 ? now + (int64_t)(hours * 3600) : PASSNEVER;
     utc_fmt(from, fs); utc_fmt(u, us);
     int el = 0;                                           /* Two optional restriction lines: cmd limits commands, dir limits directories */
     if (cmd && *cmd) el += snprintf(extra + el, sizeof extra - (size_t)el, "cmd %s\n", cmd);
     if (dir && *dir) el += snprintf(extra + el, sizeof extra - (size_t)el, "dir %s\n", dir);
     extra[el] = 0;
+    if (mode) {
+        uint8_t dst[32], id[16]; char grant[33];
+        member_t *m = b64_decode(tos, strlen(tos), dst, 32) == 32 ? member_by_ed(dst) : NULL;
+        if (!m || !hours || strchr(tos, ' ')) { snprintf(why, wcap, N_("bad grant")); return 0; }
+        if (!strcmp(svc, "revoke")) {
+            if (!grant_id_ok(mode)) { snprintf(why, wcap, N_("bad grant")); return 0; }
+            memcpy(grant, mode, sizeof grant);
+            mode = "revoke";
+        } else {
+            if (strlen(mode) > 5 || strspn(mode, "abcdefghijklmnopqrstuvwxyz") != strlen(mode)) {
+                snprintf(why, wcap, N_("bad grant")); return 0;
+            }
+            rnd(id, sizeof id);
+            for (size_t i = 0; i < sizeof id; i++) snprintf(grant + i * 2, 3, "%02x", id[i]);
+        }
+        snprintf(extra + el, sizeof extra - (size_t)el, "grant %s %s\ntarget %s\n", grant, mode, m->name);
+    }
     int bl = snprintf(body, sizeof body, "custhub-pass v1\nkey %s\nto %s\nsvc %s\n%sfrom %s\nuntil %s\n--end--\n", whob, tos, svc, extra, fs, us);
     if (bl <= 0 || (size_t)bl >= sizeof body || (size_t)bl >= cap) { snprintf(why, wcap, N_("pass too long")); return 0; }
 
@@ -74,7 +91,7 @@ size_t pass_sign(const uint8_t who[32], const char *tos, const char *svc, const 
 
 int cmd_pass(int argc, char **argv)
 {
-    const char *dir = NULL, *to = NULL, *svc = NULL, *forw = NULL, *out = NULL, *cmd = NULL, *rdir = NULL; double hours = 2;
+    const char *dir = NULL, *to = NULL, *svc = NULL, *forw = NULL, *out = NULL, *cmd = NULL, *rdir = NULL, *mode = NULL; double hours = 2;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--to") && v) { to = v; i++; }
@@ -83,6 +100,7 @@ int cmd_pass(int argc, char **argv)
         else if (!strcmp(a, "--out") && v) { out = v; i++; }
         else if (!strcmp(a, "--hours") && v) { hours = atof(v); i++; }
         else if (!strcmp(a, "--cmd") && v) { cmd = v; i++; }
+        else if (!strcmp(a, "--grant") && !mode && i + 1 < argc) mode = argv[++i];
         else if (!strcmp(a, "--path") && v) { rdir = v; i++; }
         else if (!dir && a[0] != '-') dir = a;
         else { dir = NULL; break; }
@@ -95,16 +113,29 @@ int cmd_pass(int argc, char **argv)
     }
     G.quiet = 1;
     if (mesh_conf_load(dir)) { fprintf(stderr, T("cannot read the node configuration in %s (needs node.key, master in conf, trust)\n"), dir); return 2; }
-    if (hours < 0 || hours > 1e6) { fprintf(stderr, T("--hours must be 0 (permanent) or a positive number\n")); return 2; }
+    if (!(hours >= 0 && hours <= 1e6)) { fprintf(stderr, T("--hours must be 0 (permanent) or a positive number\n")); return 2; }
+    if (mode && !svc) svc = !strcmp(mode, "once") ? "drop" : "file";
     if (!svc) svc = cmd ? "cmd" : "sh";
-    if (!ok_svc(svc)) { fprintf(stderr, T("bad --svc: only sh, file, info, cmd, drop, port:*, port:22,3389 (separated by spaces)\n")); return 2; }
+    if (mode) {
+        if (!hours || cmd || !strcmp(to, "all") || strchr(to, ',') ||
+            (!rdir && (!strcmp(svc, "file") || !strcmp(svc, "drop"))) ||
+            (rdir && strcmp(svc, "file") && strcmp(svc, "drop")) ||
+            (strcmp(svc,"file") && strcmp(svc,"drop") && strcmp(svc,"status") && strcmp(svc,"photos") && strcmp(svc,"compute") && strcmp(svc,"info"))) {
+            fprintf(stderr, T("usage: custhub key pass --to <name> --grant read|write|rw|once --path <directory> [--for <name|key>] [--hours <n>]\n"));
+            return 2;
+        }
+        if (!strcmp(svc, "info") && strcmp(mode, "read")) { fprintf(stderr, "%s\n", T("bad grant")); return 2; }
+        if (!strcmp(svc, "photos")) rdir = "photos";
+        if (!strcmp(svc, "compute")) rdir = "inbox";
+    }
+    if (!mode && !ok_svc(svc)) { fprintf(stderr, T("bad --svc: only sh, file, info, cmd, drop, port:*, port:22,3389 (separated by spaces)\n")); return 2; }
     {
         char b[200]; snprintf(b, sizeof b, " %s ", svc);
         int hcmd = strstr(b, " cmd ") != NULL, hdrop = strstr(b, " drop ") != NULL, hfile = strstr(b, " file ") != NULL, hsh = strstr(b, " sh ") != NULL;
         if (hcmd != !!cmd) { fprintf(stderr, T("--cmd and cmd in svc go together\n")); return 2; }
         if (cmd && (strchr(cmd, '\n') || strchr(cmd, '\r') || strlen(cmd) >= PASSLINE)) { fprintf(stderr, T("--cmd must be a single line of at most %d bytes\n"), PASSLINE - 1); return 2; }
         if (hdrop && !rdir) { fprintf(stderr, T("svc drop (drop box) needs --path\n")); return 2; }
-        if (rdir && !hdrop && !hfile) { fprintf(stderr, T("--path only applies to files: svc must have file or drop\n")); return 2; }
+        if (rdir && !mode && !hdrop && !hfile) { fprintf(stderr, T("--path only applies to files: svc must have file or drop\n")); return 2; }
         if (rdir && hsh) fprintf(stderr, T("Note: svc contains sh; a shell reaches the whole disk, so --path restricts nothing\n"));
         if (rdir && (strchr(rdir, '\n') || strchr(rdir, '\r') || strlen(rdir) >= PASSLINE)) { fprintf(stderr, T("--path must be a single line of at most %d bytes\n"), PASSLINE - 1); return 2; }
     }
@@ -129,8 +160,13 @@ int cmd_pass(int argc, char **argv)
         }
     }
     static char text[PASSMAX]; char why[160], us[24], ex[48]; int64_t until;
-    size_t len = pass_sign(who, tos, svc, cmd, rdir, hours, text, sizeof text, &until, why, sizeof why);
+    size_t len = pass_sign(who, tos, svc, cmd, rdir, mode, hours, text, sizeof text, &until, why, sizeof why);
     if (!len) { fprintf(stderr, T("cannot sign: %s\n"), Tx(why)); return 1; }
+    if (mode) {
+        pass_t p;
+        if (pass_parse(text, len, G.master, &p, why, sizeof why)) return 1;
+        fprintf(stderr, "  --grant %s  (%s)\n", p.grant, grant_mode(&p));
+    }
     utc_fmt(until, us);
     if (until == PASSNEVER) snprintf(ex, sizeof ex, T("permanent")); else snprintf(ex, sizeof ex, T("until %s"), us);
     char path[1300];
@@ -180,32 +216,37 @@ long agent_sshsig(const char *ns, const uint8_t *msg, size_t n, char *armor, siz
     return (long)al;
 }
 
-long ctl_req(const char *dir, const char *line, char *out, size_t cap)   /* Send one message to this machine's node and collect all replies */
-{
-    int fd = ctl_open_raw(dir);
-    if (fd < 0) return -1;
-    size_t l = strlen(line);
-    if (p_send(fd, line, l) != (long)l || p_send(fd, "\n", 1) != 1) { p_close(fd); return -1; }
-    size_t n = 0; long r;
-    while (n < cap - 1 && (r = p_recv(fd, out + n, cap - 1 - n)) > 0) n += (size_t)r;
-    p_close(fd);
-    out[n] = 0;
-    return (long)n;
-}
-
-static int name_ok(const char *s)
-{
-    size_t n = strlen(s);
-    if (!n || n > 31) return 0;
-    for (; *s; s++) if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || (*s >= '0' && *s <= '9') || *s == '_' || *s == '-')) return 0;
-    return 1;
-}
-
-void master_line(char *out, size_t cap)
+static void master_line(char *out, size_t cap)
 {
     uint8_t kb[51]; char b[100];
     b64_encode(kb, ssh_keyblob(G.master, kb), b);
     snprintf(out, cap, "ssh-ed25519 %s custhub-master", b);
+}
+
+/* The CLI and peer downloads export the same signed list. Neither a release
+ * repository nor a DNS fallback is needed to bootstrap from a trusted file. */
+char *seed_make(const char *repo, const char *dns, const char *entry, size_t *len)
+{
+    if (!G.trust.tlen) return NULL;
+    char ml[200]; master_line(ml, sizeof ml);
+    if (!repo || !strcmp(repo, "-")) repo = "";
+    if (!dns || !strcmp(dns, "-")) dns = "";
+    if (strlen(repo) >= sizeof G.github || strlen(dns) >= sizeof G.dnsseed ||
+        strpbrk(repo, "\r\n") || strpbrk(dns, "\r\n")) return NULL;
+    static char hs[MAXM * 200];
+    size_t hn = hints_text(hs, sizeof hs, entry);
+    if (entry && !hn) return NULL;
+    char gh[sizeof G.github + sizeof "github \n"] = "", dl[sizeof G.dnsseed + sizeof "dns \n"] = "";
+    if (*repo) snprintf(gh, sizeof gh, "github %s\n", repo);
+    if (*dns) snprintf(dl, sizeof dl, "dns %s\n", dns);
+    size_t cap = sizeof ml + sizeof gh + sizeof dl + sizeof "custhub-seed v1\nmaster \n--trust--\n" + hn + G.trust.tlen;
+    char *s = malloc(cap);
+    if (!s) return NULL;
+    int n = snprintf(s, cap, "custhub-seed v1\nmaster %s\n%s%s%s--trust--\n", ml, gh, dl, hs);
+    if (n < 0 || (size_t)n + G.trust.tlen > cap) { free(s); return NULL; }
+    memcpy(s + n, G.trust.text, G.trust.tlen);
+    *len = (size_t)n + G.trust.tlen;
+    return s;
 }
 
 /* Member list: remove / add one line, increment version by 1, sign, and hand to this machine's node */
@@ -394,11 +435,9 @@ int cmd_key(int argc, char **argv)
     for (int i = 1; i + 1 < k; i++) { if (!strcmp(av[i], "--master")) mopt = av[i + 1]; else if (!strcmp(av[i], "--trust")) topt = av[i + 1]; }
     if (mopt && ssh_pub(mopt, G.master)) { fprintf(stderr, T("bad --master (expected \"ssh-ed25519 AAAA...\")\n")); return 2; }
     if (!strcmp(c, "sign-trust") || (!strcmp(c, "seed") && topt)) {
-        char ml[200];
         if (!mopt) { char p[1300], t[4096]; snprintf(p, sizeof p, "%s/conf", dir);
                      char *m = m_read(p, t, sizeof t) > 0 ? strstr(t, "master ") : NULL;
                      if (!m || ssh_pub(m + 7, G.master)) { fprintf(stderr, T("--master \"ssh-ed25519 ...\" needed (or master in the local node's conf)\n")); return 2; } }
-        master_line(ml, sizeof ml);
         if (!strcmp(c, "sign-trust")) {
             const char *in = k > 1 ? av[1] : NULL, *out = NULL;
             for (int i = 1; i + 1 < k; i++) if (!strcmp(av[i], "--out")) out = av[i + 1];
@@ -415,17 +454,10 @@ int cmd_key(int argc, char **argv)
             else fwrite(text, 1, (size_t)n + (size_t)al, stdout);
             return 0;
         }
-        static char t[MAXTEXT], s[MAXTEXT + 512]; const char *repo = NULL, *out = NULL;
-        for (int i = 1; i + 1 < k; i++) { if (!strcmp(av[i], "--github")) repo = av[i + 1]; else if (!strcmp(av[i], "--out")) out = av[i + 1]; }
+        static char t[MAXTEXT];
         long tn = m_read(topt, t, sizeof t);
-        static trust_t tt;
-        if (tn <= 0 || mtrust_parse(t, (size_t)tn, &tt, G.master)) { fprintf(stderr, T("%s is not a member list signed by the master key\n"), topt); return 1; }
-        if (!repo) { fprintf(stderr, T("--github repository needed\n")); return 2; }
-        int n = snprintf(s, sizeof s, "custhub-seed v1\nmaster %s\ngithub %s\n--trust--\n", ml, repo);
-        memcpy(s + n, t, (size_t)tn);
-        if (out) { if (m_write(out, s, (size_t)n + (size_t)tn)) return 1; fprintf(stderr, T("Seed -> %s (member list v%ld)\n"), out, tt.ver); }
-        else fwrite(s, 1, (size_t)n + (size_t)tn, stdout);
-        return 0;
+        if (tn <= 0 || mtrust_parse(t, (size_t)tn, &G.trust, G.master)) { fprintf(stderr, T("%s is not a member list signed by the master key\n"), topt); return 1; }
+        goto loaded;
     }
     int agent_only = !strcmp(c, "unlock") || !strcmp(c, "lock") || !strcmp(c, "status");
     if (mopt && (agent_only || !strcmp(c, "release"))) goto loaded;   /* Operations requiring only the master public key: no node needed if --master is given */
@@ -443,6 +475,10 @@ loaded:
     if (!strcmp(c, "unlock")) return key_unlock(k > 1 && av[1][0] != '-' ? atof(av[1]) : 0, 0);
     if (!strcmp(c, "lock")) return key_lock();
     if (!strcmp(c, "status")) return key_status();
+    if (!strcmp(c, "revoke")) {
+        if (k != 3 || !grant_id_ok(av[2])) { fprintf(stderr, T("usage: custhub key revoke <name> <grant>\n")); return 2; }
+        return grant_revoke(dir, av[1], av[2]);
+    }
     if (!strcmp(c, "release")) return key_release(k - 1, av + 1);
     if (!strcmp(c, "ls")) {
         printf(T("Member list v%ld (%d members)\n"), G.trust.ver, G.trust.n);
@@ -455,21 +491,22 @@ loaded:
     if (!strcmp(c, "seed")) {
         const char *repo = G.github[0] ? G.github : NULL, *out = NULL, *dns = G.dnsseed[0] ? G.dnsseed : NULL, *entry = NULL;
         for (int i = 1; i + 1 < k; i++) { if (!strcmp(av[i], "--github")) repo = av[++i]; else if (!strcmp(av[i], "--out")) out = av[++i]; else if (!strcmp(av[i], "--dns")) dns = av[++i]; else if (!strcmp(av[i], "--entry")) entry = av[++i]; }
-        if (!repo) { fprintf(stderr, T("--github repository needed (none in the local conf either)\n")); return 2; }
-        char ml[200]; master_line(ml, sizeof ml);
-        static char s[MAXTEXT + 512 + MAXM * 200], hs[MAXM * 200]; hs[0] = 0; hints_text(hs, sizeof hs, entry);   /* Include reachable addresses from this machine's address book; --entry: include only these machines when publishing publicly */
-        if (entry && !hs[0]) { fprintf(stderr, T("%s: no reachable address, the seed would have no entry\n"), entry); return 1; }
-        char dl[160] = ""; if (dns && strcmp(dns, "-")) snprintf(dl, sizeof dl, "dns %s\n", dns);   /* Domain for the DNS TXT fallback (older versions of join ignore extra lines) */
-        int n = snprintf(s, sizeof s, "custhub-seed v1\nmaster %s\ngithub %s\n%s%s--trust--\n", ml, repo, dl, hs);
-        memcpy(s + n, G.trust.text, G.trust.tlen);
-        size_t tl = (size_t)n + G.trust.tlen;
-        if (out) { if (m_write(out, s, tl)) { fprintf(stderr, T("cannot write %s\n"), out); return 1; } fprintf(stderr, T("Seed -> %s (member list v%ld)\n"), out, G.trust.ver); }
-        else fwrite(s, 1, tl, stdout);
+        size_t len;
+        char *s = seed_make(repo, dns, entry, &len);
+        if (!s) {
+            if (entry) fprintf(stderr, T("%s: no reachable address, the seed would have no entry\n"), entry);
+            else fprintf(stderr, T("bad arguments\n"));
+            return 1;
+        }
+        int failed = out ? m_write(out, s, len) != 0 : fwrite(s, 1, len, stdout) != len;
+        free(s);
+        if (failed) { if (out) fprintf(stderr, T("cannot write %s\n"), out); return 1; }
+        if (out) fprintf(stderr, T("Seed -> %s (member list v%ld)\n"), out, G.trust.ver);
         return 0;
     }
     if (!strcmp(c, "pending") || !strcmp(c, "approve")) {
         static char t[65536];
-        if (!strcmp(c, "approve") && (k < 2 || k > 3 || (k == 3 && !name_ok(av[2])))) { fprintf(stderr, T("usage: custhub key approve <join code> [name (letters, digits, _ -, at most 31; omitted = numbered %sN)]\n"), NUMPFX); return 2; }
+        if (!strcmp(c, "approve") && (k < 2 || k > 3 || (k == 3 && !member_name_ok(av[2])))) { fprintf(stderr, T("usage: custhub key approve <join code> [name (letters, digits, _ -, at most 31; omitted = numbered %sN)]\n"), NUMPFX); return 2; }
         if (pending_text(dir, t, sizeof t) < 0) return 1;
         char want[8] = "";
         if (k >= 2) { for (int i = 0, o = 0; av[1][i] && o < 7; i++) { char ch = av[1][i]; if (ch == '-') continue; if (ch >= 'a' && ch <= 'z') ch -= 32; want[o++] = ch; if (o == 3) want[o++] = '-'; } }
@@ -496,7 +533,7 @@ loaded:
     }
     if (!strcmp(c, "rename")) {                          /* Rename: public key unchanged */
         member_t *m = k == 3 ? member_find(av[1]) : NULL;
-        if (!m || !name_ok(av[2])) { fprintf(stderr, T("usage: custhub key rename <member name or alias> <new name (letters, digits, _ -, at most 31)>\n")); return 2; }
+        if (!m || !member_name_ok(av[2])) { fprintf(stderr, T("usage: custhub key rename <member name or alias> <new name (letters, digits, _ -, at most 31)>\n")); return 2; }
         if (member_by_name(av[2])) { fprintf(stderr, T("the name %s is already taken\n"), av[2]); return 1; }
         char was[32]; snprintf(was, sizeof was, "%s", m->name); av[1] = was;
         char kb[48], line[240]; b64_encode(m->ed, 32, kb);

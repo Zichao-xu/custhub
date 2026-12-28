@@ -7,7 +7,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 [ -n "${CUSTHUB_PREBUILT:-}" ] && [ "${1:-}" != release ] && [ -z "${OUT:-}${VER:-}${PLAT:-}" ] && [ -x mesh ] && exit 0   # Parallel tests: already built in the container, skip rebuilding per suite(concurrent writes to the same file cause corruption)
-CORE=(src/main.c src/util.c src/b64.c src/noise.c src/link.c src/hop.c src/disc.c src/qual.c src/punch.c src/nat.c src/map.c src/fwd.c src/dht.c src/dnsseed.c src/udp.c src/bench.c src/file.c src/exec.c src/info.c src/events.c src/upnp.c src/app.c src/pass.c src/svc.c src/rel.c src/join.c src/kdf.c src/sh.c src/sig.c src/key.c src/sshsig.c src/tui.c src/alias.c src/l10n.c src/vendor/monocypher.c src/vendor/monocypher-ed25519.c src/vendor/ikcp.c)
+CORE=(src/main.c src/util.c src/b64.c src/noise.c src/link.c src/hop.c src/disc.c src/qual.c src/punch.c src/nat.c src/map.c src/fwd.c src/dht.c src/dnsseed.c src/udp.c src/bench.c src/file.c src/exec.c src/info.c src/events.c src/upnp.c src/app.c src/pass.c src/grant.c src/mcp.c src/mcp_json.c src/mcp_http.c src/svc.c src/rel.c src/join.c src/kdf.c src/sh.c src/sig.c src/key.c src/sshsig.c src/tui.c src/alias.c src/l10n.c src/vendor/monocypher.c src/vendor/monocypher-ed25519.c src/vendor/ikcp.c)
+[ "${1:-}" != sources ] || { printf '%s\n' "${CORE[@]}"; exit 0; }
 CF=(-std=c99 -Wall -Wextra -Wno-unused-parameter)
 
 if [ "${1:-}" != release ]; then

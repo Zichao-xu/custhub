@@ -91,29 +91,36 @@ int mtrust_parse(const char *text, size_t len, trust_t *t, const uint8_t master[
 
 static void recompute_role(void) { }                  /* The member list no longer determines which nodes are reachable (self-test in qual.c) */
 
-/* Features this machine advertises to others: FEATURES; use CUSTHUB_TEST_NOFEAT=feature in tests to pretend it is unsupported (simulate an older peer) */
+/* Features this machine advertises to others: service_features(); use CUSTHUB_TEST_NOFEAT=feature in tests to pretend it is unsupported (simulate an older peer) */
 const char *my_feats(void)
 {
     static char b[200], out[210]; static int done;
     if (done) goto end;
-    done = 1; snprintf(b, sizeof b, "%s", FEATURES);
+    done = 1; snprintf(b, sizeof b, "%s", service_features());
     const char *e = getenv("CUSTHUB_TEST_NOFEAT"); size_t n = e ? strlen(e) : 0;
     char *p = n ? strstr(b, e) : NULL;
     if (p && (p == b || p[-1] == ',') && (p[n] == ',' || !p[n])) { if (p[n]) memmove(p, p + n + 1, strlen(p + n + 1) + 1); else if (p > b) p[-1] = 0; else *p = 0; }
 end:
-    snprintf(out, sizeof out, "%s%s", b, rel_keeps() ? ",keep" : "");   /* The only one that comes and goes: free disk space */
+    /* Older peers have no installer flag. Only exclude a known unavailable source. */
+    snprintf(out, sizeof out, "%s%s%s", b, !mesh_host && rel_keeps() ? ",keep" : "",
+             !mesh_host && G.me_relay && !rel_installer() ? ",nojoin" : "");
     return out;
+}
+
+static int list_has(const char *list, const char *item)
+{
+    size_t n = strlen(item);
+    if (!n || !strcmp(list, "-")) return 0;
+    for (const char *p = list; (p = strstr(p, item)); p += n)
+        if ((p == list || p[-1] == ',') && (p[n] == ',' || !p[n])) return 1;
+    return 0;
 }
 
 int has_feat(const uint8_t ed[32], const char *f)
 {
-    const char *list = !memcmp(ed, G.id.ed, 32) ? my_feats() : NULL;
-    rec_t *r = list ? NULL : rec_by_ed(ed);
-    if (!list) list = r ? r->feats : "";
-    size_t n = strlen(f);
-    for (const char *p = list; (p = strstr(p, f)); p += n)
-        if ((p == list || p[-1] == ',') && (p[n] == ',' || !p[n])) return 1;
-    return 0;
+    if (!memcmp(ed, G.id.ed, 32)) return list_has(my_feats(), f);
+    rec_t *r = rec_by_ed(ed);
+    return r && list_has(r->feats, f);
 }
 
 int ed_relay(const uint8_t ed[32])
@@ -123,6 +130,8 @@ int ed_relay(const uint8_t ed[32])
     rec_t *r = rec_by_ed(ed);
     return (r && r->relay) || (m->relay && m->addr[0]);
 }
+
+static void hints_save(void);
 
 int mtrust_apply(const char *text, size_t len, const char *from)
 {
@@ -155,6 +164,9 @@ int mtrust_apply(const char *text, size_t len, const char *from)
         c->peer_relay = ed_relay(c->peer);
     }
     for (int i = 0; i < G.nr; i++) if (!member_by_ed(G.r[i].ed)) { G.r[i] = G.r[--G.nr]; i--; }
+    int before = G.nh;
+    for (int i = 0; i < G.nh; i++) if (!member_by_ed(G.h[i].ed)) { G.h[i] = G.h[--G.nh]; i--; }
+    if (before != G.nh) hints_save();
     targets_sync();
     for (int t = 0; t < G.nt; t++) if (G.t[t].conn < 0) { G.t[t].next_try = 0; G.t[t].backoff = 1000; }   /* New member list = new hints, retry immediately */
     for (int i = 0; i < MAXC; i++) if (G.c[i].state == C_UP) conn_send(i, F_TRUST, 0, G.trust.text, G.trust.tlen);
@@ -178,48 +190,65 @@ static void hints_save(void)
 /* One line "<public key> <IPv4 address or -> [<IPv6 address>]" -> address book (seed hint lines and the peers file share this format; older versions read only the first two fields) */
 static int hint_line(const char *l, hint_t *h)
 {
-    char kb[64], a4[64] = "", a6[80] = "";
+    char kb[64], a4[64] = "", a6[80] = "", host[64]; int port;
     memset(h, 0, sizeof *h);
     if (sscanf(l, "%63s %63s %79s", kb, a4, a6) < 2 || b64_decode(kb, strlen(kb), h->ed, 32) != 32) return -1;
-    if (strcmp(a4, "-") && addr_fam(a4) == 4) snprintf(h->addr, sizeof h->addr, "%s", a4);
-    if (addr_fam(a6) == 6) snprintf(h->addr6, sizeof h->addr6, "%s", a6);
+    if (addr_fam(a4) == 4 && !hostport(a4, host, sizeof host, &port)) snprintf(h->addr, sizeof h->addr, "%s", a4);
+    if (addr_fam(a6) == 6 && !hostport(a6, host, sizeof host, &port)) snprintf(h->addr6, sizeof h->addr6, "%s", a6);
     return h->addr[0] || h->addr6[0] ? 0 : -1;
 }
 
+static hint_t *hint_find(const uint8_t ed[32]) { for (int i = 0; i < G.nh; i++) if (!memcmp(G.h[i].ed, ed, 32)) return &G.h[i]; return NULL; }
+
 void hints_load(void)
 {
-    char p[300], t[MAXM * 200]; G.nh = 0;
+    char p[300], line[300]; G.nh = 0;
     snprintf(p, sizeof p, "%s/peers", G.dir);
-    long n = m_read(p, t, sizeof t - 1);
-    if (n > 0) {
-        t[n] = 0; char *sv = NULL;
-        for (char *l = m_tok(t, "\n", &sv); l && G.nh < MAXM; l = m_tok(NULL, "\n", &sv)) if (!hint_line(l, &G.h[G.nh])) G.nh++;
-        return;
+    FILE *f = p_fopen(p, "rb");
+    if (f) {
+        /* A merged book may have more lines than members. Count only
+         * current identities and keep the last address of each family. */
+        while (fgets(line, sizeof line, f)) {
+            if (!strchr(line, '\n') && !feof(f)) {
+                int c;
+                while ((c = fgetc(f)) != EOF && c != '\n') {}
+                continue;
+            }
+            hint_t h;
+            if (hint_line(line, &h) || !member_by_ed(h.ed)) continue;
+            hint_t *old = hint_find(h.ed);
+            if (!old) G.h[G.nh++] = h;
+            else {
+                if (h.addr[0]) memcpy(old->addr, h.addr, sizeof h.addr);
+                if (h.addr6[0]) memcpy(old->addr6, h.addr6, sizeof h.addr6);
+            }
+        }
+        fclose(f);
+        if (G.nh) return;
     }
-    for (int i = 0; i < G.trust.n && G.nh < MAXM; i++)   /* First run on an older machine: start with legacy addresses from the member list */
+    for (int i = 0; i < G.trust.n; i++)   /* First run on an older machine: start with legacy addresses from the member list */
         if (G.trust.m[i].relay && G.trust.m[i].addr[0]) { memset(&G.h[G.nh], 0, sizeof G.h[0]); memcpy(G.h[G.nh].ed, G.trust.m[i].ed, 32); snprintf(G.h[G.nh].addr, sizeof G.h[0].addr, "%s", G.trust.m[i].addr); G.nh++; }
     if (G.nh) hints_save();
 }
 
-static hint_t *hint_find(const uint8_t ed[32]) { for (int i = 0; i < G.nh; i++) if (!memcmp(G.h[i].ed, ed, 32)) return &G.h[i]; return NULL; }
 const char *hint_addr(const uint8_t ed[32]) { hint_t *h = hint_find(ed); return h && h->addr[0] ? h->addr : NULL; }
 const char *hint_addr6(const uint8_t ed[32]) { hint_t *h = hint_find(ed); return h && h->addr6[0] ? h->addr6 : NULL; }
 
-static void hint_set(const uint8_t ed[32], const char *addr, int six)
+static int hint_set(const uint8_t ed[32], const char *addr, int six)
 {
-    if (addr && (!addr[0] || !strcmp(addr, "-") || strchr(addr, ' ') || strchr(addr, ',') || addr_fam(addr) != (six ? 6 : 4))) return;
+    if (addr && (strchr(addr, ' ') || strchr(addr, ',') || addr_fam(addr) != (six ? 6 : 4))) return 0;
     hint_t *h = hint_find(ed);
     char *f = h ? (six ? h->addr6 : h->addr) : NULL; size_t fc = six ? sizeof G.h[0].addr6 : sizeof G.h[0].addr;
     if (!addr) {
-        if (!h || !f[0]) return;
+        if (!h || !f[0]) return 0;
         f[0] = 0;
         if (!h->addr[0] && !h->addr6[0]) *h = G.h[--G.nh];
-        hints_save(); return;
+        hints_save(); return 1;
     }
-    if (strlen(addr) >= fc || (h && !strcmp(f, addr))) return;
-    if (!h) { if (G.nh >= MAXM) return; h = &G.h[G.nh++]; memset(h, 0, sizeof *h); memcpy(h->ed, ed, 32); f = six ? h->addr6 : h->addr; }
+    if (strlen(addr) >= fc || (h && !strcmp(f, addr))) return 0;
+    if (!h) { if (G.nh >= MAXM) return 0; h = &G.h[G.nh++]; memset(h, 0, sizeof *h); memcpy(h->ed, ed, 32); f = six ? h->addr6 : h->addr; }
     snprintf(f, fc, "%s", addr);
-    hints_save();
+    hints_save(); return 1;
 }
 void hint_note(const uint8_t ed[32], const char *addr) { hint_set(ed, addr, 0); }
 void hint_note6(const uint8_t ed[32], const char *addr6) { hint_set(ed, addr6, 1); }
@@ -241,23 +270,48 @@ size_t hints_text(char *o, size_t cap, const char *only)
     return n;
 }
 
-int hint_import(const char *line) { hint_t h; if (hint_line(line, &h)) return 0;
-    int got = 0;
-    if (h.addr[0] && (!hint_addr(h.ed) || strcmp(hint_addr(h.ed), h.addr))) { hint_note(h.ed, h.addr); got++; }
-    if (h.addr6[0] && (!hint_addr6(h.ed) || strcmp(hint_addr6(h.ed), h.addr6))) { hint_note6(h.ed, h.addr6); got++; }
-    return got; }
+static int64_t recovery_wait(void)
+{
+    const char *e = getenv("CUSTHUB_MESH_LONELY_S");
+    return (int64_t)(e ? atoi(e) : 60) * 1000;
+}
+
+static int silent(const rec_t *r, int64_t now, int64_t wait)
+{
+    return now - r->rx_ms >= wait && conn_by_peer(r->ed) < 0;
+}
+
+/* Recheck at reply time. A link or fresh signed position may have
+ * arrived while DNS, DHT or the seed fetch was in flight. */
+int hint_import(const char *line, int64_t seq)
+{
+    hint_t h;
+    if (hint_line(line, &h) || !member_by_ed(h.ed) || !memcmp(h.ed, G.id.ed, 32)) return 0;
+    rec_t *r = rec_by_ed(h.ed);
+    int64_t now = now_ms();
+    if (r ? !silent(r, now, recovery_wait()) : conn_by_peer(h.ed) >= 0) return 0;
+    if (seq && r && seq < (int64_t)(r->seq / 1000)) return 0;
+    /* Let a verified DHT answer win over late static hints in this lookup
+     * round, without locking out another source on the next attempt. */
+    hint_t *old = hint_find(h.ed);
+    if (!seq && old && now < old->dht_until) return 0;
+    int got = h.addr[0] && hint_set(h.ed, h.addr, 0);
+    got += h.addr6[0] && hint_set(h.ed, h.addr6, 1);
+    if (seq && (old = hint_find(h.ed))) old->dht_until = now + DHT_FIND_MS;
+    return got;
+}
 
 void targets_sync(void)
 {
-    static target_t old[MAXT]; int no = G.nt;
-    memcpy(old, G.t, sizeof old);
+    static target_t old[MAXM]; int no = G.nt;
+    memcpy(old, G.t, (size_t)no * sizeof *old);
     G.nt = 0;
     /* Candidates = members advertising reachability in position records + address book entries (+ legacy member list entries with addresses); connect once directly before attaching, the handshake confirms reachability */
-    for (int i = 0; i < G.trust.n && G.nt < MAXT; i++) {
+    for (int i = 0; i < G.trust.n; i++) {
         member_t *m = &G.trust.m[i];
         const char *ha = hint_addr(m->ed), *h6 = hint_addr6(m->ed);
         rec_t *r = rec_by_ed(m->ed);
-        const char *a6 = r && r->addr6[0] == '[' ? r->addr6 : h6 ? h6 : "";   /* Reachable IPv6 address: prefer the one advertised in the record */
+        const char *a6 = h6 ? h6 : r && r->addr6[0] == '[' ? r->addr6 : "";
         int has_ep = r && r->eps[0];                     /* Also connect to members advertising LAN endpoints (multiple endpoints: try all and keep those that work) */
         if ((!ed_relay(m->ed) && !ha && !a6[0] && !has_ep) || !memcmp(m->ed, G.id.ed, 32)) continue;
         target_t *t = &G.t[G.nt++];
@@ -266,25 +320,29 @@ void targets_sync(void)
         if (!found) { memset(t, 0, sizeof *t); memcpy(t->ed, m->ed, 32); t->conn = t->conn6 = -1; t->backoff = t->back6 = 1000; snprintf(t->why, sizeof t->why, N_("not connected")); snprintf(t->why6, sizeof t->why6, T("not connected")); }
         snprintf(t->name, sizeof t->name, "%s", m->name);
         t->direct = !ed_relay(m->ed) && !ha && !a6[0];
-        int nep = 0; char eb[200]; snprintf(eb, sizeof eb, "%s", has_ep ? r->eps : "");
+        int nep = 0, ep_changed = 0; char eb[200]; snprintf(eb, sizeof eb, "%s", has_ep ? r->eps : "");
         char *esv = NULL;
-        for (char *e = m_tok(eb, ",", &esv); e && nep < 4; e = m_tok(NULL, ",", &esv)) if (addr_fam(e) == 4) snprintf(t->ep[nep++], sizeof t->ep[0], "%s", e);
-        if (nep != t->nep && t->conn < 0) { t->next_try = 0; t->backoff = 1000; }
+        for (char *e = m_tok(eb, ",", &esv); e && nep < 4; e = m_tok(NULL, ",", &esv)) if (addr_fam(e) == 4) {
+            if (strcmp(t->ep[nep], e)) ep_changed = 1;
+            snprintf(t->ep[nep++], sizeof t->ep[0], "%s", e);
+        }
+        if (nep != t->nep) ep_changed = 1;
         t->nep = nep;
         if (strcmp(t->addr6, a6)) {
             if (found && a6[0]) logf_("%s IPv6 address %s", m->name, a6);
             snprintf(t->addr6, sizeof t->addr6, "%s", a6);
-            if (t->conn6 < 0) { t->next6 = 0; t->back6 = 1000; }
+            t->next6 = 0; t->back6 = 1000;
         }
-        const char *addr = ha ? ha : m->addr;              /* Unreachable members have an empty addr; try endpoints only */
-        if (r && r->relay && strcmp(r->addr, "-") && addr_fam(r->addr) == 4) addr = r->addr;   /* Try the reachable node's self-reported address first */
-        /* The self-reported address may be stale (the reachable node moved again but the record remains), as may the address book / old member list entries: alternate between them if they differ */
-        const char *alt = ha && strcmp(addr, ha) ? ha : m->addr[0] && strcmp(addr, m->addr) ? m->addr : "";
-        snprintf(t->alt, sizeof t->alt, "%s", alt);
-        if (strcmp(t->addr, addr)) {
-            if (found) logf_("%s address %s -> %s", m->name, t->addr, addr);
+        /* Each new signed position also updates the book. A later fallback
+         * hint can therefore take precedence over a stale position. */
+        const char *reported = r && r->relay && addr_fam(r->addr) == 4 ? r->addr : "";
+        const char *addr = ha ? ha : *reported ? reported : m->addr;
+        const char *alt = *reported && strcmp(addr, reported) ? reported : strcmp(addr, m->addr) ? m->addr : "";
+        if (ep_changed || strcmp(t->addr, addr) || strcmp(t->alt, alt)) {
+            if (found && strcmp(t->addr, addr)) logf_("%s address %s -> %s", m->name, t->addr, addr);
             snprintf(t->addr, sizeof t->addr, "%s", addr);
-            if (t->conn < 0) { t->next_try = 0; t->backoff = 1000; }
+            snprintf(t->alt, sizeof t->alt, "%s", alt);
+            t->attempt = 0; t->next_try = 0; t->backoff = 1000;
         }
     }
     /* Links being dialed still hold old indices; remap them */
@@ -379,13 +437,15 @@ void disc_rec_in(int from, const char *line, size_t n)
     rec_t *cur = rec_by_ed(r.ed);
     if (cur && r.seq <= cur->seq) return;
     int fresh = !cur;
-    if (!cur) { if (G.nr >= MAXR) return; cur = &G.r[G.nr++]; }
+    if (!cur) { if (G.nr >= MAXM) return; cur = &G.r[G.nr++]; }
     int changed = fresh ? (r.relay || r.addr6[0] == '[' || r.eps[0]) : (r.relay != cur->relay || (r.relay && strcmp(cur->addr, r.addr)) || strcmp(cur->addr6, r.addr6) || strcmp(cur->eps, r.eps) || strcmp(cur->upunch, r.upunch));   /* Reachability advertisement / endpoints changed */
     r.rx_ms = now_ms();
+    r.observed = !fresh || conn_by_peer(r.ed) >= 0;
     *cur = r;
-    hint_note(r.ed, r.relay && addr_fam(r.addr) == 4 ? r.addr : NULL);   /* Keep the address book in sync with the node's own advertisement for restarts / seed distribution */
-    hint_note6(r.ed, r.addr6[0] == '[' ? r.addr6 : NULL);
-    rel_saw(r.ver);
+    /* A newer position can also undo a fallback hint without changing its own text. */
+    changed |= hint_set(r.ed, r.relay && addr_fam(r.addr) == 4 ? r.addr : NULL, 0);
+    changed |= hint_set(r.ed, r.addr6[0] == '[' ? r.addr6 : NULL, 1);
+    if (!mesh_host && !has_feat(r.ed, "leaf")) rel_saw(r.ver);
     if (changed) {
         targets_sync();
         for (int i = 0; i < MAXC; i++) if (G.c[i].state == C_UP && !memcmp(G.c[i].peer, r.ed, 32)) G.c[i].peer_relay = ed_relay(r.ed);
@@ -402,10 +462,10 @@ void disc_on_up(int i)
 
 static void clean(char *s) { for (; *s; s++) if (*s == ' ' || *s == ',' || *s == ':') *s = '_'; }
 
-/* Cannot connect to anyone (address book empty / entirely stale, no addresses in the member list either, e.g. after a long time offline or a member list change across an upgrade): fetch the seed from the distribution source and read its reachable addresses (and newer member list) */
+/* A configured distribution source can supply newer membership and addresses. */
 static void seed_import(const char *path)
 {
-    static char t[MAXTEXT + MAXM * 200 + 1024];
+    static char t[MAXSEED];
     long n = m_read(path, t, sizeof t - 1);
     if (n <= 0 || strncmp(t, "custhub-seed v1\n", 16)) return;
     t[n] = 0;
@@ -417,28 +477,88 @@ static void seed_import(const char *path)
     for (char *h = strstr(t, "\nhint "); h; h = strstr(h + 1, "\nhint ")) {
         char l[300]; size_t ll = strcspn(h + 6, "\n"); if (ll >= sizeof l) continue;
         memcpy(l, h + 6, ll); l[ll] = 0;
-        uint8_t ed[32]; char kb[64];
-        if (sscanf(l, "%63s", kb) != 1 || b64_decode(kb, strlen(kb), ed, 32) != 32 || !member_by_ed(ed) || !memcmp(ed, G.id.ed, 32)) continue;
-        got += hint_import(l);
+        got += hint_import(l, 0);
     }
-    logf_("isolated: %d new reachable addresses from the published seed", got);
-    if (got) { targets_sync(); for (int k = 0; k < G.nt; k++) if (G.t[k].conn < 0) { G.t[k].next_try = 0; G.t[k].backoff = 1000; } }
+    logf_("%d new reachable addresses from the published seed", got);
+    if (got) targets_sync();
 }
 
-static void lonely_tick(int any_up, int64_t now)
+/* A position has limited room for neighbors. Either endpoint's signed
+ * record can confirm the link, but both must have gone quiet together. */
+static int lost_group(const rec_t *const missing[], int i, int64_t wait)
+{
+    for (int j = 0; j < G.trust.n; j++) {
+        if (i == j || !missing[j] || llabs(missing[i]->rx_ms - missing[j]->rx_ms) > wait) continue;
+        if (list_has(missing[i]->relays, G.trust.m[j].name) ||
+            list_has(missing[j]->relays, G.trust.m[i].name)) return 1;
+    }
+    return 0;
+}
+
+/* Peers with the same view take turns in signed membership order. This
+ * only spreads lookup work. Different views never block a connection. */
+static const member_t *partition_probe(int64_t now, int64_t wait, int64_t *check, int64_t *served)
+{
+    if (mesh_host || now < *check) return NULL;
+    *check = now + (wait > 0 && wait < DHT_FIND_MS ? wait : DHT_FIND_MS);
+    const rec_t *missing[MAXM] = {0};
+    const member_t *entry[MAXM];
+    unsigned count = 0, active = 0, mine = MAXM;
+    int64_t newest = 0;
+    for (int i = 0; i < G.trust.n; i++) {
+        member_t *m = &G.trust.m[i];
+        if (!memcmp(m->ed, G.id.ed, 32)) { mine = active++; continue; }
+        rec_t *r = rec_by_ed(m->ed);
+        if (!r || list_has(r->feats, "leaf")) continue;
+        if (!silent(r, now, wait)) {
+            active++;
+            /* Wake at the actual silence threshold instead of waiting another turn. */
+            int64_t due = r->rx_ms + wait;
+            if (due > now && due < *check && conn_by_peer(r->ed) < 0) *check = due;
+            continue;
+        }
+        if (r->observed) missing[i] = r;
+    }
+    for (int i = 0; i < G.trust.n; i++) {
+        const rec_t *r = missing[i];
+        if (!r || !r->relay || !lost_group(missing, i, wait)) continue;
+        entry[count++] = &G.trust.m[i];
+        if (r->rx_ms > newest) newest = r->rx_ms;
+    }
+    if (!count || mine >= active) return NULL;
+    /* Derive the turn from the last position, so a busy publisher or
+     * a local cooldown cannot shift every subsequent turn. */
+    int64_t start = newest + wait, gap = DHT_FIND_MS;
+    unsigned turn = 0;
+    /* Try every missing entry before slowing down for a long outage. */
+    while (now - start >= gap * count && gap < DHT_REFRESH_MS) {
+        start += gap * count;
+        turn += count;
+        gap = gap * 2 < DHT_REFRESH_MS ? gap * 2 : DHT_REFRESH_MS;
+    }
+    int64_t elapsed = (now - start) / gap;
+    turn += (unsigned)elapsed;
+    start += elapsed * gap;
+    if (start + gap < *check) *check = start + gap;
+    unsigned pick = turn % count, owner = (pick + turn / count) % active;
+    if (mine != owner || *served == start) return NULL;
+    *served = start;
+    return entry[pick];
+}
+
+static void seed_tick(int discover, int64_t now, int64_t wait)
 {
     static int h = -1, k = 0; static int64_t next;
     char path[300]; snprintf(path, sizeof path, "%s/seed.tmp", G.dir);
     if (h >= 0) { int r = p_fetch_poll(h); if (r) { h = -1; if (r == 1) seed_import(path); remove(path); } return; }
-    long ls = atol(getenv("CUSTHUB_MESH_LONELY_S") ? getenv("CUSTHUB_MESH_LONELY_S") : "60");
-    if (any_up || now - G.last_up_ms < ls * 1000 || now < next) return;
+    if (!discover || now < next) return;
     char url[400]; const char *base = getenv("CUSTHUB_REL_URL");
     if (!base && G.relbase[0]) base = G.relbase;
     static const char *pre[] = { "", "https://ghfast.top/", "https://gh-proxy.com/" };
     if (base) snprintf(url, sizeof url, "%scusthub3.seed", base);
     else if (G.github[0]) snprintf(url, sizeof url, "%shttps://github.com/%s/releases/latest/download/custhub3.seed", pre[k++ % 3], G.github);
     else return;
-    next = now + ls * 2000;
+    next = now + wait * 2;
     h = p_fetch_start(url, path);
 }
 
@@ -448,8 +568,12 @@ void disc_tick(void)
     char relays[160] = "", status[320] = "", body[900], b64[48];
     int any_up = 0;
     for (int m = 0; m < G.trust.n; m++)                  /* Connected to = all members directly connected to this machine (outbound, inbound, punching, UDP): others can route through this machine as a relay */
-        if (memcmp(G.trust.m[m].ed, G.id.ed, 32) && conn_by_peer(G.trust.m[m].ed) >= 0 && strlen(relays) + strlen(G.trust.m[m].name) + 2 < sizeof relays) {
-            any_up = 1; if (relays[0]) strcat(relays, ","); strcat(relays, G.trust.m[m].name);
+        if (memcmp(G.trust.m[m].ed, G.id.ed, 32) && conn_by_peer(G.trust.m[m].ed) >= 0) {
+            any_up = 1;
+            /* Publish paths to this endpoint, but never offer a leaf as a transit hop. */
+            if (has_feat(G.trust.m[m].ed, "leaf") || strlen(relays) + strlen(G.trust.m[m].name) + 2 >= sizeof relays) continue;
+            if (relays[0]) strcat(relays, ",");
+            strcat(relays, G.trust.m[m].name);
         }
     for (int t = 0; t < G.nt; t++) {
         int up = conn_by_peer(G.t[t].ed) >= 0;
@@ -458,10 +582,17 @@ void disc_tick(void)
         strncat(status, item, sizeof status - strlen(status) - 1);
     }
     if (any_up) G.last_up_ms = now;
-    lonely_tick(any_up, now);
-    { const char *e = getenv("CUSTHUB_MESH_LONELY_S"); long ls = e ? atol(e) : 60;
-      dht_tick(!any_up && now - G.last_up_ms >= ls * 1000);     /* DHT: publish this machine's entry; look up others' entries when isolated (dht.c) */
-      dns_tick(!any_up && now - G.last_up_ms >= ls * 1000); }   /* DNS TXT: query when isolated (dnsseed.c) */
+    int64_t wait = recovery_wait();
+    int lonely = !any_up && now - G.last_up_ms >= wait;
+    static int64_t check, served;
+    const member_t *target = any_up ? partition_probe(now, wait, &check, &served) : NULL;
+    int64_t retry = dht_tick(lonely, target);
+    if (target && retry) {
+        served = 0;
+        if (retry < check) check = retry;
+    }
+    dns_tick(lonely || target);
+    seed_tick(lonely || target, now, wait);
     b64_encode(G.id.ed, 32, b64);
     /* Address: advertise IPv4 if reachable over IPv4, IPv6 if reachable only over IPv6; also append IPv6 to machine info (|6=address, IPv6 outbound access but no inbound connectivity = -) */
     static char v6[64]; static int has6, v6_gen; static int64_t v6_at;
@@ -594,7 +725,7 @@ int mesh_conf_load(const char *dir)
         else if (!strcmp(k, "relay")) G.relay_off = !strcmp(v, "off");
         else if (!strcmp(k, "upnp")) G.upnp_off = !strcmp(v, "off");
         else if (!strcmp(k, "proxy")) { const char *h = strncmp(v, "http://", 7) ? v : v + 7; snprintf(G.proxy, sizeof G.proxy, "%s", h); char *e = strchr(G.proxy, '/'); if (e) *e = 0; }
-        else if (!strcmp(k, "github")) snprintf(G.github, sizeof G.github, "%s", v);
+        else if (!strcmp(k, "github")) snprintf(G.github, sizeof G.github, "%s", strcmp(v, "-") ? v : "");
         else if (!strcmp(k, "dnsseed")) snprintf(G.dnsseed, sizeof G.dnsseed, "%s", v);
         else if (!strcmp(k, "dns_server")) snprintf(G.dns_server, sizeof G.dns_server, "%s", v);
         else if (!strcmp(k, "release_base")) snprintf(G.relbase, sizeof G.relbase, "%s", v);

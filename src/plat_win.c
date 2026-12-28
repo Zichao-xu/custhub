@@ -20,7 +20,16 @@ BOOLEAN NTAPI RtlGenRandom(PVOID buf, ULONG len);   /* advapi32 */
 
 static int would(int e) { return e == WSAEWOULDBLOCK || e == WSAEINTR; }
 
-int p_init(void) { WSADATA w; return WSAStartup(MAKEWORD(2, 2), &w); }
+int p_init(void)
+{
+    /* Long-lived clients can open many control connections per process. */
+    static int initialized;
+    if (initialized) return 0;
+    WSADATA w;
+    int rc = WSAStartup(MAKEWORD(2, 2), &w);
+    if (!rc) initialized = 1;
+    return rc;
+}
 
 int p_poll(pfd_t *p, int n, int ms)
 {
@@ -209,6 +218,31 @@ int p_replace(const char *from, const char *to)      /* UTF-8 path (Chinese supp
     free(a); free(b);
     return ok ? 0 : -1;
 }
+int p_publish_new(const char *from, const char *to)
+{
+    WCHAR *a = wide(from), *b = wide(to);
+    int ok = a && b && MoveFileW(a, b);
+    free(a); free(b);
+    return ok ? 0 : -1;
+}
+void *p_part_open(const char *path, int resume)
+{
+    WCHAR *p = wide(path);
+    if (!p) return NULL;
+    HANDLE h = CreateFileW(p, GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, NULL,
+                            resume ? OPEN_EXISTING : OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(p);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h, &info) || info.nNumberOfLinks != 1 ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        (!resume && !SetEndOfFile(h))) { CloseHandle(h); return NULL; }
+    int fd = _open_osfhandle((intptr_t)h, _O_BINARY | _O_WRONLY | (resume ? _O_APPEND : 0));
+    if (fd < 0) { CloseHandle(h); return NULL; }
+    FILE *f = _fdopen(fd, resume ? "ab" : "wb");
+    if (!f) _close(fd);
+    return f;
+}
 void *p_fopen(const char *path, const char *mode)
 {
     WCHAR *p = wide(path), *m = wide(mode);
@@ -276,6 +310,32 @@ int p_autostart(const char *name, int on, const char *args, char *why, size_t wc
     return 0;
 }
 int p_stderr_tty(void) { DWORD m; return GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &m) != 0; }
+int p_files_next(void **scan, const char *root, char *name, size_t cap, int64_t *size)
+{
+    WIN32_FIND_DATAW e;
+    if (!*scan) {
+        size_t len = strlen(root);
+        char *pattern = malloc(len + 3);
+        if (!pattern) return -1;
+        snprintf(pattern, len + 3, "%s%s*", root, len && root[len - 1] == '\\' ? "" : "\\");
+        WCHAR *w = wide(pattern);
+        free(pattern);
+        if (!w) return -1;
+        HANDLE h = FindFirstFileW(w, &e);
+        DWORD error = GetLastError();
+        free(w);
+        if (h == INVALID_HANDLE_VALUE) return error == ERROR_FILE_NOT_FOUND ? 0 : -1;
+        *scan = h;
+    } else if (!FindNextFileW(*scan, &e)) return GetLastError() == ERROR_NO_MORE_FILES ? 0 : -1;
+    name[0] = 0;
+    if (e.cFileName[0] == L'.' || (e.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE |
+        FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) return 1;
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, e.cFileName, -1, name, (int)cap, NULL, NULL)) name[0] = 0;
+    *size = (int64_t)(((uint64_t)e.nFileSizeHigh << 32) | e.nFileSizeLow);
+    return 1;
+}
+void p_files_close(void *scan) { if (scan) FindClose(scan); }
+
 int p_isdir(const char *path) { WCHAR *p = wide(path); DWORD a = p ? GetFileAttributesW(p) : INVALID_FILE_ATTRIBUTES; free(p); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
 int p_remove(const char *path) { WCHAR *p = wide(path); int r = p ? _wremove(p) : -1; free(p); return r; }
 char p_sep(void) { return '\\'; }
@@ -732,7 +792,8 @@ char **p_args_utf8(int argc, char **argv)
     UINT cp = GetConsoleOutputCP();
     int legacy = WINMOD.con_write != NULL;               /* Win7: the console lacks ANSI support and uses raster fonts, so forward UI and sh output too (translate control codes) */
     int plain = argc > 1 && strcmp(c, "sh") && strcmp(c, "connect") && strcmp(c, "tui") && strcmp(c, "run") && strcmp(c, "ctl");
-    if (strcmp(c, "run") && strcmp(c, "connect") && strcmp(c, "ctl") && ((legacy) || (cp && cp != CP_UTF8 && plain))) {
+    if (!strcmp(c, "mcp")) { _setmode(_fileno(stdin), _O_BINARY); _setmode(_fileno(stdout), _O_BINARY); }
+    if (strcmp(c, "mcp") && strcmp(c, "run") && strcmp(c, "connect") && strcmp(c, "ctl") && ((legacy) || (cp && cp != CP_UTF8 && plain))) {
         cp_hook(0, STD_OUTPUT_HANDLE, 1, stdout); cp_hook(1, STD_ERROR_HANDLE, 2, stderr);
         if (CP[0].th || CP[1].th) atexit(cp_flush);
     }
@@ -752,10 +813,11 @@ char **p_args_utf8(int argc, char **argv)
 }
 
 /* ---------- UDP ---------- */
-int p_resolve4(const char *host, char *ip, size_t cap)
+int p_resolve4(const char *host, char *ip, size_t cap, int numeric)
 {
     struct addrinfo hints, *ai = NULL;
     memset(&hints, 0, sizeof hints); hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
+    if (numeric) hints.ai_flags = AI_NUMERICHOST;
     if (getaddrinfo(host, NULL, &hints, &ai) || !ai) return -1;
     int r = inet_ntop(AF_INET, &((struct sockaddr_in *)ai->ai_addr)->sin_addr, ip, (size_t)cap) ? 0 : -1;
     freeaddrinfo(ai);

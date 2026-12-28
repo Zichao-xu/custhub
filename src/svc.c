@@ -6,6 +6,49 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* These short identifiers are advertised in the signed position record.
+ * Detailed resource rights are only disclosed to the authenticated holder. */
+static const struct { const char *request, *feature; int embedded; } services[] = {
+    { "sh", "sh", 0 }, { "port:", "lanport", 0 }, { "udp:", "udpfwd", 0 },
+    { "lanid:", "lanid", 0 }, { "bench:", "bench", 0 }, { "info:", "info", 0 },
+    { "net:", "info.read", 0 }, { "logs:", "", 0 },
+    { "pkg:", "", 0 }, { "file", "file", 0 }, { "file:", "grants", 1 },
+    { "status:", "device.status", 1 }, { "revoke:", "", 1 }, { "caps:", "", 1 }
+};
+
+static int enabled(size_t i)
+{
+    if (!strcmp(services[i].feature, "device.status")) return mesh_host && mesh_host->status;
+    return !mesh_host || services[i].embedded;
+}
+
+int service_enabled(const char *req)
+{
+    if (grant_req(req) && !has_feat(G.id.ed, "grants")) return 0;
+    for (size_t i = 0; i < sizeof services / sizeof *services; i++) {
+        const char *key = services[i].request;
+        if (strchr(key, ':') ? !strncmp(req, key, strlen(key)) : !strcmp(req, key)) return enabled(i);
+    }
+    return 0;
+}
+
+const char *service_features(void)
+{
+    static char list[sizeof ((rec_t *)0)->feats];
+    snprintf(list, sizeof list, "%s", mesh_host ? "leaf" : "who,uprobe,events,natf,mprobe");
+    for (size_t i = 0; i < sizeof services / sizeof *services; i++) {
+        if (enabled(i) && *services[i].feature) {
+            size_t n = strlen(list);
+            snprintf(list + n, sizeof list - n, ",%s", services[i].feature);
+        }
+    }
+    size_t n = strlen(list);
+    snprintf(list + n, sizeof list - n, ",fresume,file.read,file.write,file.list%s%s",
+             mesh_host && mesh_host->photo ? ",photos.read,photos.write" : "",
+             mesh_host && mesh_host->resource ? ",compute.hash" : "");
+    return list;
+}
+
 static int svc_port(int p, char *why, size_t wcap)
 {
     int ok = 0;
@@ -23,6 +66,7 @@ int svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t ple
     static pass_t P;
     char id[9]; uint8_t x[32];
     memset(who, 0, 32);
+    if (!service_enabled(req)) { snprintf(why, wcap, N_("unknown service")); goto deny; }
     if (!strncmp(req, "pkg:", 4)) {                    /* Fetch packages: Packages are already public, so no pass is required; only members on the member list have access (design-v3 section 0, item 15) */
         member_t *m = member_by_x(rs);
         if (!m) { snprintf(why, wcap, N_("not a member")); goto deny; }
@@ -38,9 +82,14 @@ int svc_open(const uint8_t rs[32], const char *req, const char *pass, size_t ple
     memcpy(who, P.key, 32);
     int g = pass_grant(&P, P.key, G.id.ed, req, wall_ms() / 1000, why, wcap);   /* Access level: full / restricted commands / restricted directory / upload only */
     if (g < 0) goto deny;
+    if (P.grant[0]) {
+        int fd = grant_open(&P, req, why, wcap);
+        if (fd >= 0) return fd;
+        goto deny;
+    }
     if (!strcmp(req, "sh")) { int fd = sh_accept(g == PG_CMD ? P.cmd : NULL, why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strncmp(req, "bench:", 6)) { int fd = bench_accept(req, why, wcap); if (fd >= 0) return fd; goto deny; }
-    if (!strcmp(req, "file")) { int fd = file_accept(g == PG_DIR || g == PG_DROP ? P.dir : NULL, g == PG_DROP, why, wcap); if (fd >= 0) return fd; goto deny; }
+    if (!strcmp(req, "file")) { int fd = file_accept(g == PG_DIR || g == PG_DROP ? P.dir : NULL, g == PG_DROP, NULL, why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strncmp(req, "info:", 5)) { int fd = info_accept(req, why, wcap); if (fd >= 0) return fd; goto deny; }
     if (!strncmp(req, "lanid:", 6)) { int fd = info_accept(req, why, wcap); if (fd >= 0) return fd; goto deny; }   /* LAN device ID: Query using the device's port pass */
     if (!strncmp(req, "udp:", 4)) {                    /* UDP forwarding (fwd.c): Temporary UDP socket, accepts only packets from the target (hop.c sends and receives by dg) */
@@ -86,7 +135,7 @@ static int pass_auto(char *buf, size_t cap)
     static char t[PASSMAX];
     char why[160], slot[1300];
     if (!member_by_ed(G.id.ed)) return 0;
-    size_t n = pass_sign(G.id.ed, "all", "sh file info port:*", NULL, NULL, PASSAUTO_H, t, sizeof t, NULL, why, sizeof why);
+    size_t n = pass_sign(G.id.ed, "all", "sh file info port:*", NULL, NULL, NULL, PASSAUTO_H, t, sizeof t, NULL, why, sizeof why);
     if (!n || n > cap) return 0;
     if (pass_store(t, n, slot, sizeof slot)) logf_("cannot store the auto-signed pass: %s", slot);
     else if (PASSAUTO_H > 0) logf_("master key unlocked and no matching pass: signed one for this machine (all machines, all services, %d hours)", PASSAUTO_H);
@@ -95,19 +144,24 @@ static int pass_auto(char *buf, size_t cap)
     return (int)n;
 }
 
-int pass_load(const uint8_t *dst, const char *svc, char *buf, size_t cap)
+int pass_load(const uint8_t *dst, const char *svc, char *buf, size_t cap, char *reason, size_t rcap)
 {
     static char t[PASSMAX + 1]; static pass_t P;
     char p[1300], why[120]; int fk = -1;
+    const char *id = svc && grant_req(svc) ? strchr(svc, ':') + 1 : NULL;
+    if (reason) snprintf(reason, rcap, N_("no pass"));
     int64_t now = wall_ms() / 1000;
     for (int k = 0; k < PASSSLOTS; k++) {
         pass_slot(k, p, sizeof p);
         long n = m_read(p, t, sizeof t);
         if (n <= 0 || (size_t)n > cap) continue;
         if (pass_parse(t, (size_t)n, G.master, &P, why, sizeof why)) { if (fk < 0) fk = k; continue; }   /* A pass that fails verification may be the only one: Let the peer explain why */
+        if (id && strcmp(id, P.grant)) continue;
         if (!svc ? !pass_allows(&P, G.id.ed, dst, NULL, now, why, sizeof why) : pass_grant(&P, G.id.ed, dst, svc, now, why, sizeof why) >= 0) { memcpy(buf, t, (size_t)n); return (int)n; }
+        if (reason && id) snprintf(reason, rcap, "%s", why);
         if (fk < 0) fk = k;
     }
+    if (id) return 0;   /* Never substitute a broad default pass. */
     if (dst) { int an = pass_auto(buf, cap); if (an) return an; }
     if (fk < 0) return 0;                      /* No suitable pass: Send the first one (the peer will explain the rejection; fetching packages requires no pass) */
     pass_slot(fk, p, sizeof p);
@@ -117,7 +171,7 @@ int pass_load(const uint8_t *dst, const char *svc, char *buf, size_t cap)
 
 static int same_scope(const pass_t *a, const pass_t *b)
 {
-    if (memcmp(a->key, b->key, 32) || a->to_all != b->to_all || a->nto != b->nto || strcmp(a->svc, b->svc) || strcmp(a->cmd, b->cmd) || strcmp(a->dir, b->dir)) return 0;
+    if (strcmp(a->grant, b->grant) || memcmp(a->key, b->key, 32) || a->to_all != b->to_all || a->nto != b->nto || strcmp(a->svc, b->svc) || strcmp(a->cmd, b->cmd) || strcmp(a->dir, b->dir)) return 0;
     for (int i = 0; i < a->nto; i++) if (memcmp(a->to[i], b->to[i], 32)) return 0;
     return 1;
 }

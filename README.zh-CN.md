@@ -22,6 +22,10 @@ custhub sh office
 
 两台机器优先直连。遇到网络限制，其他成员可以帮忙中转。整个网络无需中央协调服务器。
 
+也可以[让 iPhone 独立入网](ios/README.md)、[从浏览器投递文件](docs/guide.zh-CN.md#从浏览器投递一个文件)，或[用网页控制台操作多台设备](docs/guide.zh-CN.md#网页设备控制台)。用[限时通行证](docs/guide.zh-CN.md#限时通行证)指定谁能做什么。
+
+[接入 AI 助手](docs/guide.zh-CN.md#给-ai-用)时，本机或自管云主机都能直接运行 `custhub mcp`，无需公网域名。只接受远程网址的助手可选用 [HTTPS 接入](docs/guide.zh-CN.md#云端自动切换入口)。
+
 ## 接入一台机器
 
 第一次建网？先看[如何搭建自己的网络](docs/guide.zh-CN.md#第一次建网)。已有网络，按下面两步操作。

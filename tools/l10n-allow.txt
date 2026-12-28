@@ -27,7 +27,33 @@ text POST %s HTTP
 text text/plain; 
 text custhub sh: %s
 text sh file info port:*
+text custhub key pass --to
+# MCP tool schemas, JSON-RPC errors and HTTP headers are protocol data.
+text List only configured grants
+text Verify one device grant
+text List regular files in a shared folder
+text Get battery and free storage
+text Get a network summary
+text Get event categories
+text Compute a BLAKE2b-256 checksum
+text Upload to an approved folder
+text Get one verified file as base64
+text Check an upload by task ID
+text {\"type\":\"string\",
+text PASSLS json
+text Invalid params
+text Missing tool name
+text Unknown tool
+text Method not found
+text Local node unavailable
+text Parse error
+text Request too large
+text HTTP/1.1 %s
+text Content-Type: application/json
 file src/l10n.inc
+file ios/zh-Hans.lproj/Localizable.strings
+file ios/zh-Hans.lproj/InfoPlist.strings
+file web/zh-CN.json
 file README.zh-CN.md
 file docs/guide.zh-CN.md
 file tools/l10n.py
